@@ -36,7 +36,9 @@ pub(super) fn contains_word(haystack: &str, needle: &str) -> bool {
             if before_ok && after_ok {
                 return true;
             }
-            i = abs + 1;
+            // Step past the match's first character, not its first byte: a
+            // multi-byte first character would leave `i` mid-character.
+            i = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
         } else {
             break;
         }

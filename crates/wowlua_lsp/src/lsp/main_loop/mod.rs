@@ -3849,6 +3849,13 @@ mod tests {
         assert!(!file_unaffected_by("local ID = 1", &short), "ID at word boundary: match");
         assert!(!file_unaffected_by("---@type UI\nlocal x", &short), "UI after space: match");
         assert!(file_unaffected_by("local uiScale = 2", &short), "UI followed by letter: no boundary");
+        // Non-ASCII names: a failed match steps over its whole first character.
+        let cyrillic: HashSet<String> = ["Окно".to_string()].into_iter().collect();
+        assert!(!file_unaffected_by("---@class Frame_Окно : Окно\nlocal x", &cyrillic), "second occurrence matches");
+        assert!(file_unaffected_by("---@class Frame_Окно\nlocal x", &cyrillic), "only a failed match");
+        let wide: HashSet<String> = ["日本".to_string(), "𝔸".to_string()].into_iter().collect();
+        assert!(file_unaffected_by("local x_日本, y_𝔸", &wide));
+        assert!(!file_unaffected_by("local x_𝔸 = 𝔸", &wide));
     }
 
     #[test]

@@ -1135,18 +1135,15 @@ pub(super) fn block_comment_inner(text: &str) -> Option<&str> {
     let level = rest.bytes().take_while(|&b| b == b'=').count();
     let rest = rest.get(level..)?;
     let rest = rest.strip_prefix('[')?;
-    // Strip closing: ] + level*= + ]
-    if rest.len() < level + 2 {
+    // Strip closing: ] + level*= + ]. Peel it off from the end rather than
+    // splitting at a computed offset: an unterminated comment runs to the end of
+    // the file, where `len - (level + 2)` can land inside a multi-byte character.
+    let rest = rest.strip_suffix(']')?;
+    let (rest, equals) = rest.split_at_checked(rest.len().checked_sub(level)?)?;
+    if !equals.bytes().all(|b| b == b'=') {
         return None;
     }
-    let (inner, close) = rest.split_at(rest.len() - (level + 2));
-    if !close.starts_with(']') || !close.ends_with(']') {
-        return None;
-    }
-    if level > 0 && !close[1..level + 1].bytes().all(|b| b == b'=') {
-        return None;
-    }
-    Some(inner)
+    rest.strip_suffix(']')
 }
 
 /// Which writes type a slot field in a file writing it ([`Ir::slot_writes_choice`]),
@@ -5931,6 +5928,46 @@ mod stats_tests {
     fn coverage_counts_optional_any_as_unresolved() {
         let stats = analyze("---@type any?\nlocal maybe = nil\nlocal n = 1\n").stats();
         assert_eq!((stats.symbols, stats.resolved_symbols), (2, 1));
+    }
+}
+
+#[cfg(test)]
+mod block_comment_tests {
+    use super::*;
+
+    #[test]
+    fn block_comment_inner_strips_matching_brackets() {
+        assert_eq!(block_comment_inner("--[[@as Окно]]"), Some("@as Окно"));
+        assert_eq!(block_comment_inner("--[==[@as 日本]==]"), Some("@as 日本"));
+        assert_eq!(block_comment_inner("--[[]]"), Some(""));
+        assert_eq!(block_comment_inner("--[=[]=]"), Some(""));
+        assert_eq!(block_comment_inner("--[==[x]=]"), None);
+        assert_eq!(block_comment_inner("--[[]"), None);
+        assert_eq!(block_comment_inner("-- plain"), None);
+    }
+
+    /// An unterminated block comment runs to the end of the file, so it can end
+    /// in a multi-byte character where the closing bracket would be.
+    #[test]
+    fn block_comment_inner_rejects_unterminated_comment_ending_mid_character() {
+        assert_eq!(block_comment_inner("--[[@as any Ж]"), None);
+        assert_eq!(block_comment_inner("--[[@as any 日]"), None);
+        assert_eq!(block_comment_inner("--[=[@as any 𝔸]"), None);
+        assert_eq!(block_comment_inner("--[[Ж"), None);
+        assert_eq!(block_comment_inner("--[==[Ж]"), None);
+    }
+
+    /// The same comment in a file: the build reads `@as` casts from it, and hover
+    /// reads the annotation word under the cursor from it. Both panicked.
+    #[test]
+    fn unterminated_as_cast_ending_in_multibyte_character_analyses() {
+        let src = "local cast = 5 --[[@as any Ж]";
+        let tree = crate::syntax::parser::Parser::new(src).parse();
+        let mut analysis = Analysis::new_with_tree(&tree, Arc::new(PreResolvedGlobals::empty()), AnalysisConfig::default());
+        analysis.resolve_types();
+        let result = analysis.into_result();
+        result.run_diagnostics(&tree);
+        assert!(result.hover_at(&tree, src.find("any").unwrap() as u32).is_none());
     }
 }
 

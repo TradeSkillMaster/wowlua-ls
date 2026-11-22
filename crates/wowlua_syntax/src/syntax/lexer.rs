@@ -400,23 +400,28 @@ impl<'a> Lexer<'a> {
 
     // ── Non-ASCII handling ──
 
+    /// Decode the character starting at byte `pos`, or `None` if the bytes there
+    /// aren't valid UTF-8. Validates at most the 4 bytes one character can span:
+    /// validating the rest of the source at every non-ASCII character made
+    /// lexing quadratic in the size of a file with non-ASCII identifiers.
+    fn char_at(&self, pos: u32) -> Option<char> {
+        let start = pos as usize;
+        let window = &self.source[start..(start + 4).min(self.source.len())];
+        let valid = match std::str::from_utf8(window) {
+            Ok(s) => s,
+            // The window can end inside the character after this one.
+            Err(e) => std::str::from_utf8(&window[..e.valid_up_to()]).unwrap_or_default(),
+        };
+        valid.chars().next()
+    }
+
     fn scan_non_ascii(&mut self, start: u32) -> Token {
         // Decode the first UTF-8 character starting at `start`.
         // If the bytes are invalid UTF-8, emit an Invalid token.
-        let text = &self.source[start as usize..];
-        let s = match std::str::from_utf8(text) {
-            Ok(s) => s,
-            Err(e) => {
-                let valid_len = e.valid_up_to();
-                if valid_len == 0 {
-                    // First byte is invalid UTF-8 — already consumed by caller
-                    return Token::new(SK::Invalid, start, self.pos);
-                }
-                // Valid prefix exists — use it
-                std::str::from_utf8(&text[..valid_len]).unwrap()
-            }
+        let Some(ch) = self.char_at(start) else {
+            // First byte is invalid UTF-8 — already consumed by caller
+            return Token::new(SK::Invalid, start, self.pos);
         };
-        let ch = s.chars().next().unwrap();
         // A leading UTF-8 BOM (U+FEFF) isn't classified as Unicode whitespace,
         // so without this it would lex to an Invalid token and the parser would
         // report a spurious "unexpected token" at offset 0. Skip it as trivia,
@@ -436,13 +441,11 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 } else if b >= 0x80 {
                     // Try to decode another UTF-8 char
-                    let rest = &self.source[self.pos as usize..];
-                    if let Ok(s) = std::str::from_utf8(rest)
-                        && let Some(c) = s.chars().next()
-                            && c.is_alphanumeric() {
-                                self.pos += c.len_utf8() as u32;
-                                continue;
-                            }
+                    if let Some(c) = self.char_at(self.pos)
+                        && c.is_alphanumeric() {
+                            self.pos += c.len_utf8() as u32;
+                            continue;
+                        }
                     break;
                 } else {
                     break;
@@ -468,7 +471,7 @@ pub fn lex_all(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::lex_all;
+    use super::{lex_all, Lexer, SK};
 
     /// Regression: `--[` at EOF must not panic. The lexer consumed `--[` then
     /// called `scan_long_bracket_string` which tried to read a character past
@@ -478,5 +481,35 @@ mod tests {
         lex_all("--[");
         lex_all("--[=");
         lex_all("--[=[");
+    }
+
+    fn tokens(text: &str) -> Vec<(SK, &str)> {
+        let mut lexer = Lexer::new(text);
+        std::iter::from_fn(|| lexer.next_token())
+            .filter(|t| !matches!(t.kind, SK::Whitespace | SK::Newline))
+            .map(|t| (t.kind, &text[t.start as usize..t.end as usize]))
+            .collect()
+    }
+
+    /// A non-ASCII identifier runs through letters of any width, up to the end
+    /// of the file, and stops at a non-alphanumeric character.
+    #[test]
+    fn lex_non_ascii_identifiers() {
+        assert_eq!(
+            tokens("local Окно_2 = 名前𝔸x"),
+            [(SK::LocalKeyword, "local"), (SK::Name, "Окно_2"), (SK::Assign, "="), (SK::Name, "名前𝔸x")],
+        );
+        // `—` (U+2014) is neither alphanumeric nor whitespace.
+        assert_eq!(tokens("Ж—Ж"), [(SK::Name, "Ж"), (SK::Invalid, "—"), (SK::Name, "Ж")]);
+        assert_eq!(tokens("𝔸"), [(SK::Name, "𝔸")]);
+        assert_eq!(tokens("\u{3000}Ж"), [(SK::Name, "Ж")]);
+    }
+
+    /// Lexing a file of non-ASCII identifiers is linear in its size: each
+    /// character is decoded on its own, not by validating the rest of the file.
+    #[test]
+    fn lex_many_non_ascii_identifiers() {
+        let text = "local переменная = значение\n".repeat(20_000);
+        assert_eq!(tokens(&text).len(), 4 * 20_000);
     }
 }

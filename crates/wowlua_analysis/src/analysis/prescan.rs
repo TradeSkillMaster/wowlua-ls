@@ -2779,25 +2779,22 @@ impl<'a> Analysis<'a> {
 
     /// Check whether `word` appears in `text` as a whole word (not as a substring
     /// of a longer identifier).  Boundaries are any non-alphanumeric, non-`_` char,
-    /// or start/end of string.
+    /// or start/end of string. Alphanumeric is Unicode-aware, as annotation names
+    /// are: `Окно` is not a whole word inside `БОкно`.
     pub fn contains_word(text: &str, word: &str) -> bool {
-        let bytes = text.as_bytes();
+        let Some(first) = word.chars().next() else { return false };
+        let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
         let mut start = 0;
         while let Some(pos) = text[start..].find(word) {
             let abs = start + pos;
-            let before_ok = abs == 0 || {
-                let b = bytes[abs - 1];
-                !b.is_ascii_alphanumeric() && b != b'_'
-            };
-            let after = abs + word.len();
-            let after_ok = after >= bytes.len() || {
-                let b = bytes[after];
-                !b.is_ascii_alphanumeric() && b != b'_'
-            };
+            let before_ok = !text[..abs].chars().next_back().is_some_and(is_word_char);
+            let after_ok = !text[abs + word.len()..].chars().next().is_some_and(is_word_char);
             if before_ok && after_ok {
                 return true;
             }
-            start = abs + 1;
+            // Step past the match's first character, not its first byte: a
+            // multi-byte first character would leave `start` mid-character.
+            start = abs + first.len_utf8();
         }
         false
     }
@@ -2840,5 +2837,65 @@ impl<'a> Analysis<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::AnalysisConfig;
+    use crate::pre_globals::PreResolvedGlobals;
+
+    /// A failed match whose first character is multi-byte steps over the whole
+    /// character: `Окно` inside `Frame_Окно` fails the boundary check, and the
+    /// search resumes after `О`, not inside it.
+    #[test]
+    fn contains_word_steps_over_multibyte_characters() {
+        assert!(Analysis::contains_word("---@class Frame_Окно : Окно", "Окно"));
+        assert!(!Analysis::contains_word("---@class Frame_Окно", "Окно"));
+        assert!(Analysis::contains_word("---@generic T日本, 日本", "日本"));
+        assert!(!Analysis::contains_word("---@generic 𝔸𝔸", "𝔸"));
+        assert!(Analysis::contains_word("---@param 𝔸 𝔸𝔸", "𝔸"));
+        // A match overlapping a failed one is still found.
+        assert!(Analysis::contains_word("ba.a.a", "a.a"));
+        assert!(Analysis::contains_word("БЖ.Ж.Ж", "Ж.Ж"));
+        assert!(!Analysis::contains_word("anything", ""));
+    }
+
+    /// Word boundaries are Unicode-aware, as annotation names are.
+    #[test]
+    fn contains_word_boundaries_are_unicode_aware() {
+        assert!(!Analysis::contains_word("---@param БОкно string", "Окно"));
+        assert!(!Analysis::contains_word("---@param Окноы string", "Окно"));
+        assert!(Analysis::contains_word("---@param Окно string", "Окно"));
+        assert!(Analysis::contains_word("---@param Окно—string", "Окно"));
+        assert!(!Analysis::contains_word("---@param éx string", "x"));
+        assert!(!Analysis::contains_word("---@param xé string", "x"));
+    }
+
+    fn diagnostics(src: &str) -> Vec<crate::diagnostics::WowDiagnostic> {
+        let tree = crate::syntax::parser::Parser::new(src).parse();
+        let mut analysis = Analysis::new_with_tree(&tree, Arc::new(PreResolvedGlobals::empty()), AnalysisConfig::default());
+        analysis.resolve_types();
+        analysis.into_result().run_diagnostics(&tree)
+    }
+
+    /// A class with a non-ASCII name inheriting an undefined non-ASCII parent
+    /// reports the parent on its `@class` line.
+    #[test]
+    fn non_ascii_class_parent_is_reported() {
+        let diags = diagnostics("---@class Frame_Окно : Окно\nlocal x = 1\n");
+        let d = diags.iter().find(|d| d.code == "undefined-doc-class").expect("undefined-doc-class");
+        assert_eq!(d.start, 0);
+    }
+
+    /// An undefined `@param` type is reported on its own parameter's line, not on
+    /// an earlier one whose name merely ends with the same letters.
+    #[test]
+    fn non_ascii_param_diagnostic_anchors_on_its_own_line() {
+        let src = "---@param БОкно string\n---@param Окно НетТакогоТипа\nlocal function f(БОкно, Окно) return БОкно, Окно end\nf()\n";
+        let diags = diagnostics(src);
+        let d = diags.iter().find(|d| d.code == "undefined-doc-name").expect("undefined-doc-name");
+        assert_eq!(d.start, src.find("---@param Окно").unwrap());
     }
 }

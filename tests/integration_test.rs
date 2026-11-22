@@ -4041,6 +4041,15 @@ fn cast_and_as() {
 }
 
 #[test]
+fn non_ascii_annotations() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/non-ascii-annotations.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn crossfile_defclass_static_field() {
     // Test builder chain assigned to external defclass class field (static field),
     // and inject-field suppression for top-level assignments.

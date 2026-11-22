@@ -224,36 +224,30 @@ impl AnalysisResult {
         }
         let tok_start = u32::from(token.text_range().start());
         let cursor_in_tok = (offset - tok_start) as usize;
-        if cursor_in_tok >= tok_text.len() {
-            return None;
-        }
-        let bytes = tok_text.as_bytes();
-        let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        if !is_word_byte(bytes[cursor_in_tok]) {
+        // Word characters are Unicode-aware, as annotation names are (`---@class Окно`).
+        let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+        if !tok_text.get(cursor_in_tok..)?.chars().next().is_some_and(is_word_char) {
             return None;
         }
         // Scan left: consume word chars, and also '-'/'.' when sandwiched between word chars
         // (handles names like `LibQTip-2.0.Column`).
         let mut start = cursor_in_tok;
-        while start > 0 {
-            let prev = start - 1;
-            if is_word_byte(bytes[prev])
-                || ((bytes[prev] == b'-' || bytes[prev] == b'.') && prev > 0 && is_word_byte(bytes[prev - 1]))
-            {
-                start = prev;
-            } else {
-                break;
+        loop {
+            let mut before = tok_text[..start].chars().rev();
+            match before.next() {
+                Some(c) if is_word_char(c) => start -= c.len_utf8(),
+                Some('-' | '.') if before.next().is_some_and(is_word_char) => start -= 1,
+                _ => break,
             }
         }
         // Scan right: same logic forward.
         let mut end = cursor_in_tok;
-        while end < tok_text.len() {
-            if is_word_byte(bytes[end])
-                || ((bytes[end] == b'-' || bytes[end] == b'.') && end + 1 < tok_text.len() && is_word_byte(bytes[end + 1]))
-            {
-                end += 1;
-            } else {
-                break;
+        loop {
+            let mut after = tok_text[end..].chars();
+            match after.next() {
+                Some(c) if is_word_char(c) => end += c.len_utf8(),
+                Some('-' | '.') if after.next().is_some_and(is_word_char) => end += 1,
+                _ => break,
             }
         }
         let word = &tok_text[start..end];
