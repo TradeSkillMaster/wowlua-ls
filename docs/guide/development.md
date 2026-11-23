@@ -210,7 +210,7 @@ Hand-written seed files live in `fuzz/corpus/<target>/` (small `.lua` files cove
 
 ## The two-tier index space
 
-External globals (WoW API stubs) use indices ≥ `EXT_BASE` (1,000,000). Per-file locals use indices below that. This means lookups like `sym()`, `func()`, and `table()` route through an `idx >= EXT_BASE` check: external data lives in the shared `PreResolvedGlobals` while local data is on the per-file `Analysis`.
+External globals (WoW API stubs) use indices ≥ `EXT_BASE` (2^60). Per-file locals use indices below that, a bound no file's arenas can reach. This means lookups like `sym()`, `func()`, and `table()` route through an `idx >= EXT_BASE` check: external data lives in the shared `PreResolvedGlobals` while local data is on the per-file `Analysis`.
 
 This avoids cloning ~170,000 external symbols per file, and external indices are stable across files, which is what makes workspace-wide find-references and rename work.
 

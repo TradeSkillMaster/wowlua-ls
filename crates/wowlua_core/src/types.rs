@@ -1193,7 +1193,31 @@ define_index_newtype!(ExprId);
 
 /// External globals use indices >= EXT_BASE to avoid conflicts with local indices.
 /// Pre-built at startup, shared across files — never cloned per-file.
-pub const EXT_BASE: usize = 1_000_000;
+///
+/// A file's own entries are numbered from 0 in its local arenas, which nothing
+/// else bounds, so EXT_BASE must lie beyond any length a local arena can reach:
+/// at 1,000,000 a large data file's exprs ran into the stub range and were read
+/// as stub entries. A `Vec` holds at most `isize::MAX` bytes, under 2^60 entries
+/// of any type 8 bytes or larger, so no local arena can reach 2^60 — its
+/// allocation fails first (the assertions below check each arena's element type).
+pub const EXT_BASE: usize = 1 << 60;
+
+/// Whether a `Vec<T>` is too short to reach `EXT_BASE`: a local arena of `T`
+/// must be, or its later entries would be read as external ones.
+const fn vec_ends_below_ext_base<T>() -> bool {
+    let size = std::mem::size_of::<T>();
+    size != 0 && isize::MAX as usize / size < EXT_BASE
+}
+
+/// The per-file arenas (`Ir`'s scopes/symbols/functions/tables/exprs) are
+/// `Vec`s of these types.
+const _: () = {
+    assert!(vec_ends_below_ext_base::<Scope>(), "a local scope index could reach EXT_BASE");
+    assert!(vec_ends_below_ext_base::<Symbol>(), "a local symbol index could reach EXT_BASE");
+    assert!(vec_ends_below_ext_base::<Function>(), "a local function index could reach EXT_BASE");
+    assert!(vec_ends_below_ext_base::<TableInfo>(), "a local table index could reach EXT_BASE");
+    assert!(vec_ends_below_ext_base::<Expr>(), "a local expr index could reach EXT_BASE");
+};
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SymbolIdentifier {

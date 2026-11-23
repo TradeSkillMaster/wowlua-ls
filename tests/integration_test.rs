@@ -1361,6 +1361,61 @@ fn ace_addon_method_fields() {
     assert_eq!(hovers, ["(local) libs: string[]", "(local) baseName: string?"]);
 }
 
+/// A data file whose own IR has more entries than the 1,000,000 that used to
+/// separate a file's local indices from the stub ones. Past that boundary its
+/// later entries were read as unrelated stub entries: wrong hovers, then an
+/// index-out-of-bounds panic analyzing the file or any file reading its exports.
+#[test]
+fn file_ir_larger_than_a_million_entries() {
+    const ROWS: usize = 120_000;
+    let tmp_root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("large_ir");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let mut source = String::from("local _, ns = ...\nns.DB = {\n");
+    for i in 0..ROWS {
+        source.push_str(&format!("\t{{{}, 2, 3, 4, 5, 6, 7, 8}},\n", i % 1000));
+    }
+    // The file's last locals, so their entries are the ones furthest past the boundary.
+    source.push_str(&format!("}}\nlocal last = ns.DB[{ROWS}]\nlocal lastFirst = last[1]\nprint(lastFirst)\n"));
+    std::fs::write(tmp_root.join("Data.lua"), &source).unwrap();
+    std::fs::write(
+        tmp_root.join("Reader.lua"),
+        "local _, ns = ...\nlocal row = ns.DB[5]\nlocal first = row[1]\nprint(first)\n",
+    ).unwrap();
+
+    let (pg, configs) = scan_with_stub_decls(&tmp_root);
+    let analyze = |file: &str| {
+        let path = tmp_root.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tree = wowlua_ls::syntax::parser::parse(&text);
+        let config = AnalysisConfig { addon_folder_name: configs.addon_name_for(&path), ..AnalysisConfig::default() };
+        let mut a = Analysis::new_with_tree(&tree, Arc::clone(&pg), config);
+        a.resolve_types();
+        let result = a.into_result();
+        (text, tree, result)
+    };
+    let hovers = |(text, tree, result): &(String, SyntaxTree, AnalysisResult), locals: &[&str]| -> Vec<String> {
+        locals.iter().map(|local| {
+            let offset = (text.find(&format!("local {local} ")).unwrap() + "local ".len()) as u32;
+            result.hover_at(tree, offset).expect("hover on the local").type_str
+        }).collect()
+    };
+
+    let data = analyze("Data.lua");
+    let data_exprs = data.2.local_exprs().count();
+    assert!(data_exprs > 1_000_000, "the fixture no longer outgrows the old boundary: {data_exprs} exprs");
+    assert_eq!(hovers(&data, &["last", "lastFirst"]), ["(local) last: number[]", "(local) lastFirst: number"]);
+    // Freed before the reader's analysis builds the file's IR a second time.
+    drop(data);
+
+    // Reading the data file's export analyzes it again, through the workspace build.
+    let reader = analyze("Reader.lua");
+    assert_eq!(hovers(&reader, &["row", "first"]), ["(local) row: number[]", "(local) first: number"]);
+    let reader_diags: Vec<String> = reader.2.run_diagnostics(&reader.1).into_iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+    assert_eq!(reader_diags, Vec::<String>::new());
+}
+
 #[test]
 fn path_accesses_key_a_field_alike_in_every_file() {
     // However a file reaches a field (the addon namespace, a local alias,

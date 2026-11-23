@@ -92,7 +92,7 @@ A concise map of the source tree. Several files carry deep mechanism notes too l
 - `src/lsp/uri.rs` — URI/path conversion utilities (percent-encoding, Windows drive letters, spaces)
 
 ### Two-tier index space (EXT_BASE)
-External globals (WoW API stubs) use indices >= `EXT_BASE` (1,000,000). Per-file locals use indices < `EXT_BASE`. All lookup functions (`sym()`, `func()`, `table()`, `expr()`) route via `idx >= EXT_BASE` check. This avoids cloning ~9000 external symbols per file.
+External globals (WoW API stubs) use indices >= `EXT_BASE` (2^60). Per-file locals use indices < `EXT_BASE`, which no local arena can reach (a `Vec` that long would exceed `isize::MAX` bytes; asserted at compile time beside `EXT_BASE`). All lookup functions (`sym()`, `func()`, `table()`, `expr()`) route via `idx >= EXT_BASE` check. This avoids cloning ~9000 external symbols per file.
 
 ### IR read-only query surface (post-build consumers)
 The `Ir` arenas (`symbols`, `functions`, `tables`, `exprs`, `scopes`) carry load-bearing, convention-only invariants — the EXT_BASE two-tier routing, the symbol/function overlay fallbacks, and scope-chain walking. **Post-build consumers (everything in `src/diagnostics/`) must read the IR through the narrow query surface on `Ir` (and the delegators re-exposed on `AnalysisResult`/`Analysis`), never by indexing the raw arena `Vec`s directly.** The surface is defined in `analysis/mod.rs` next to the existing routing helpers:
