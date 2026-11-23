@@ -476,3 +476,148 @@ end
     assert!(relevant.iter().any(|(_, msg)| msg == "tag:string?:Y"),
         "expected tag:string?:Y, got: {relevant:?}");
 }
+
+/// A scratch directory for plugin files a test writes itself.
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("wowlua_ls_plugin_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn analysis_of(lua_source: &str) -> wowlua_ls::analysis::AnalysisResult {
+    let tree = wowlua_ls::syntax::parser::parse(lua_source);
+    let mut analysis = Analysis::new_with_tree(
+        &tree, Arc::new(PreResolvedGlobals::empty()), AnalysisConfig::default(),
+    );
+    analysis.resolve_types();
+    analysis.into_result()
+}
+
+#[test]
+fn plugin_cannot_write_files_through_package_loaded() {
+    // The reported escape: `package.loaded.io` survived the old deny-list, so a
+    // workspace's plugin could write files when the workspace was opened or
+    // `check`ed.
+    let dir = scratch_dir("escape");
+    let target = dir.join("written.txt");
+    let plugin = dir.join("lint.lua");
+    std::fs::write(&plugin, format!(
+        "local f = package.loaded.io.open({:?}, 'w')\nf:write('escaped')\nf:close()\nreturn {{ code = 'lint', run = function() end }}\n",
+        target.to_string_lossy(),
+    )).unwrap();
+
+    let engine = PluginEngine::new(std::slice::from_ref(&plugin));
+    assert!(engine.plugin_codes().is_empty(), "the plugin's top-level chunk should fail");
+    assert!(!target.exists(), "the plugin wrote {}", target.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_cannot_reach_any_escape_route() {
+    let diags = analyze_with_plugins("local x = 1\n", &[plugin_path("escape_probe_plugin.lua")]);
+    assert_eq!(diags, vec![("test-escape-probe".to_string(), "reached: ".to_string())]);
+}
+
+#[test]
+fn plugin_bytecode_is_rejected() {
+    // Lua 5.1 doesn't verify bytecode; a crafted binary chunk corrupts memory.
+    let dir = scratch_dir("bytecode");
+    let plugin = dir.join("compiled.lua");
+    let lua = mlua::Lua::new();
+    let bytecode: mlua::String = lua
+        .load(r#"return string.dump(function() return { code = "compiled", run = function() end } end)"#)
+        .eval()
+        .unwrap();
+    std::fs::write(&plugin, &*bytecode.as_bytes()).unwrap();
+    let engine = PluginEngine::new(std::slice::from_ref(&plugin));
+    assert!(engine.plugin_codes().is_empty(), "a binary chunk should not load");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_objects_only_work_during_their_run() {
+    // Kept objects would otherwise pin a file's whole analysis snapshot (and
+    // emit diagnostics into a finished run) for as long as the plugin likes.
+    let src = "local state = {}\nlocal y = state.x\n";
+    let result = analysis_of(src);
+    let path = plugin_path("keeper_plugin.lua");
+    let mut engine = PluginEngine::new(std::slice::from_ref(&path));
+    let first = engine.run_plugins(&result, src, "test://file.lua", "file.lua", std::slice::from_ref(&path));
+    assert!(first.is_empty(), "{first:?}");
+    let second = engine.run_plugins(&result, src, "test://file.lua", "file.lua", std::slice::from_ref(&path));
+    let messages: Vec<_> = second.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(messages, vec!["stale: false false false false false"]);
+}
+
+#[test]
+fn plugins_do_not_share_globals() {
+    let paths = [plugin_path("global_writer_plugin.lua"), plugin_path("global_reader_plugin.lua")];
+    let diags = analyze_with_plugins("local x = 1\n", &paths);
+    let messages: Vec<_> = diags.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(messages, vec!["writer sees writer", "reader sees nil"]);
+}
+
+#[test]
+fn plugin_diagnostics_are_capped() {
+    let diags = analyze_with_plugins("local x = 1\n", &[plugin_path("flood_plugin.lua")]);
+    assert_eq!(diags.len(), 1000);
+    assert!(diags.iter().all(|(_, m)| m.len() == 4096), "messages should be cut to 4096 bytes");
+}
+
+#[test]
+fn plugin_cannot_catch_the_instruction_limit() {
+    let diags = analyze_with_plugins("local x = 1\n", &[plugin_path("caught_limit_plugin.lua")]);
+    assert!(diags.is_empty(), "the run should fail despite the pcall, got: {diags:?}");
+}
+
+#[test]
+fn plugin_code_length_is_capped() {
+    let engine = PluginEngine::new(&[plugin_path("long_code_plugin.lua")]);
+    assert!(engine.plugin_codes().is_empty(), "an over-long code should not load");
+}
+
+#[test]
+fn plugin_files_must_be_small_regular_files() {
+    // The config names the file, so it can name anything: a device that never
+    // ends, a directory, or something too large to be a plugin.
+    let dir = scratch_dir("not_a_file");
+    let large = dir.join("large.lua");
+    std::fs::write(&large, format!("return {{ code = 'large', run = function() end }}\n{}", "-- padding\n".repeat(110_000))).unwrap();
+    let mut paths = vec![dir.clone(), large];
+    if cfg!(unix) {
+        paths.push(PathBuf::from("/dev/zero"));
+    }
+    let engine = PluginEngine::new(&paths);
+    assert!(engine.plugin_codes().is_empty(), "{:?}", engine.plugin_codes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_that_crashes_its_vm_is_disabled() {
+    // A Rust panic inside the VM would otherwise unwind out of `run_plugins`
+    // and take the language server's main loop down with it.
+    let src = "local x = 1\n";
+    let result = analysis_of(src);
+    let path = plugin_path("crash_plugin.lua");
+    let mut engine = PluginEngine::new(std::slice::from_ref(&path));
+    for _ in 0..2 {
+        let diags = engine.run_plugins(&result, src, "test://file.lua", "file.lua", std::slice::from_ref(&path));
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+}
+
+#[test]
+fn plugin_queries_answer_for_every_variable() {
+    // Many file-scope tables, each read, written, called, given a method and
+    // compared: the per-variable answers come from lookups built once per file.
+    let mut src = String::new();
+    for i in 0..200 {
+        src.push_str(&format!(
+            "Data{i} = {{ a = 1 }}\nData{i}.b = Data{i}.a\nData{i}:Run()\nfunction Data{i}.Handle(kind) if kind == \"x\" or kind ~= \"y\" then end end\n"
+        ));
+    }
+    let diags = analyze_with_plugins(&src, &[plugin_path("var_census_plugin.lua")]);
+    let messages: Vec<_> = diags.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(messages, vec!["vars=200 reads=400 writes=400 calls=200 defs=200 comparisons=400"]);
+}

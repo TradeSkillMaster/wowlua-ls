@@ -1,7 +1,9 @@
 mod bridge;
+mod pattern;
 mod query;
 mod sandbox;
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,9 +22,11 @@ pub struct PluginDiagnostic {
     pub end: usize,
 }
 
-/// A loaded plugin: validated return table with a stored `run` function.
+/// A loaded plugin: its own sandboxed VM, holding the validated return
+/// table's `run` function.
 struct LoadedPlugin {
     code: String,
+    sandbox: sandbox::Sandbox,
     run_fn: LuaRegistryKey,
     source_path: PathBuf,
     /// Consecutive failure count. Plugin is disabled after MAX_FAILURES.
@@ -30,10 +34,15 @@ struct LoadedPlugin {
 }
 
 const MAX_FAILURES: usize = 5;
+/// Longest diagnostic `code` a plugin may declare, in bytes.
+const MAX_CODE_BYTES: usize = 64;
+/// Largest plugin file loaded, in bytes.
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+/// Bytes of a plugin's error message kept in the log.
+const MAX_LOGGED_ERROR_BYTES: usize = 2048;
 
-/// The plugin engine: holds a Lua VM and loaded plugins for a workspace.
+/// The plugin engine: the loaded plugins for a workspace, each in its own VM.
 pub struct PluginEngine {
-    lua: Lua,
     plugins: Vec<LoadedPlugin>,
 }
 
@@ -58,11 +67,10 @@ impl PluginEngine {
     /// `log_messages` gates *all* per-plugin logging (both the success info line
     /// and the failure warning) so a quiet build is symmetric — see `new_quiet`.
     fn build(plugin_paths: &[PathBuf], log_messages: bool) -> Self {
-        let lua = sandbox::create_sandbox();
         let mut plugins = Vec::new();
 
         for path in plugin_paths {
-            match Self::load_plugin(&lua, path) {
+            match Self::load_plugin(path) {
                 Ok(plugin) => {
                     if log_messages {
                         log::info!("loaded plugin '{}' from {}", plugin.code, path.display());
@@ -77,13 +85,13 @@ impl PluginEngine {
             }
         }
 
-        PluginEngine { lua, plugins }
+        PluginEngine { plugins }
     }
 
     /// Reload a plugin file (e.g. after file change notification).
     pub fn reload(&mut self, path: &Path) {
         // Find and replace the existing plugin, or append if new.
-        match Self::load_plugin(&self.lua, path) {
+        match Self::load_plugin(path) {
             Ok(plugin) => {
                 let code = plugin.code.clone();
                 if let Some(existing) = self.plugins.iter_mut().find(|p| p.source_path == path) {
@@ -100,27 +108,36 @@ impl PluginEngine {
         }
     }
 
-    fn load_plugin(lua: &Lua, path: &Path) -> Result<LoadedPlugin, String> {
-        let source = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read file: {e}"))?;
+    fn load_plugin(path: &Path) -> Result<LoadedPlugin, String> {
+        let source = read_source(path)?;
 
-        let chunk = lua.load(&source).set_name(path.to_string_lossy());
-        let table: LuaTable = chunk.eval()
-            .map_err(|e| format!("plugin must return a table: {e}"))?;
+        let sandbox = sandbox::Sandbox::new()
+            .map_err(|e| format!("cannot create the plugin VM: {e}"))?;
+        // The chunk and any metamethods on the table it returns are plugin code.
+        let (code, run_key) = sandbox.guarded(|lua| {
+            let table = match sandbox.eval_chunk(&source, &path.to_string_lossy())? {
+                LuaValue::Table(table) => table,
+                other => return Ok(Err(format!("plugin must return a table, got {}", other.type_name()))),
+            };
+            let Ok(code) = table.get::<String>("code") else {
+                return Ok(Err("plugin must have a 'code' field (string)".to_string()));
+            };
+            let Ok(run_fn) = table.get::<LuaFunction>("run") else {
+                return Ok(Err("plugin must have a 'run' function".to_string()));
+            };
+            Ok(Ok((code, lua.create_registry_value(run_fn)?)))
+        }).map_err(|e| truncate_for_log(&e))??;
 
-        let code: String = table.get::<String>("code")
-            .map_err(|_| "plugin must have a 'code' field (string)".to_string())?;
         if code.is_empty() {
             return Err("'code' must not be empty".into());
         }
-
-        let run_fn: LuaFunction = table.get::<LuaFunction>("run")
-            .map_err(|_| "plugin must have a 'run' function".to_string())?;
-        let run_key = lua.create_registry_value(run_fn)
-            .map_err(|e| format!("failed to store run function: {e}"))?;
+        if code.len() > MAX_CODE_BYTES {
+            return Err(format!("'code' must be at most {MAX_CODE_BYTES} bytes"));
+        }
 
         Ok(LoadedPlugin {
             code,
+            sandbox,
             run_fn: run_key,
             source_path: path.to_path_buf(),
             failures: 0,
@@ -150,16 +167,18 @@ impl PluginEngine {
                 continue;
             }
 
-            match Self::run_single_plugin(
-                &self.lua, plugin, &analysis, source, file_uri, file_name,
-            ) {
+            match Self::run_single_plugin(plugin, &analysis, source, file_uri, file_name) {
                 Ok(diags) => {
                     plugin.failures = 0; // reset on success
                     all_diags.extend(diags);
                 }
                 Err(e) => {
+                    let e = truncate_for_log(&e);
                     plugin.failures += 1;
-                    if plugin.failures >= MAX_FAILURES {
+                    if plugin.sandbox.crashed() {
+                        plugin.failures = MAX_FAILURES;
+                        log::error!("plugin '{}' disabled on {}: {}", plugin.code, file_name, e);
+                    } else if plugin.failures >= MAX_FAILURES {
                         log::error!(
                             "plugin '{}' disabled after {} consecutive failures: {}",
                             plugin.code, MAX_FAILURES, e
@@ -178,44 +197,73 @@ impl PluginEngine {
     }
 
     fn run_single_plugin(
-        lua: &Lua,
         plugin: &LoadedPlugin,
         analysis: &Arc<query::AnalysisSnapshot>,
         source: &str,
         file_uri: &str,
         file_name: &str,
     ) -> Result<Vec<PluginDiagnostic>, String> {
-        sandbox::reset_instruction_limit(lua);
-
-        let run_fn: LuaFunction = lua.registry_value(&plugin.run_fn)
-            .map_err(|e| format!("registry lookup failed: {e}"))?;
-
-        let diags = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        let ctx = bridge::LuaFileContext::new(
-            analysis.clone(),
-            source.to_string(),
-            file_uri.to_string(),
-            file_name.to_string(),
-            plugin.code.clone(),
-            diags.clone(),
-        );
-
-        let ud = lua.create_userdata(ctx)
-            .map_err(|e| format!("failed to create FileContext: {e}"))?;
-
-        run_fn.call::<()>(ud)
-            .map_err(|e| format!("{e}"))?;
-
-        let result = match Arc::try_unwrap(diags) {
-            Ok(mutex) => mutex.into_inner().unwrap(),
-            Err(arc) => arc.lock().unwrap().clone(),
-        };
-        Ok(result)
+        let run = bridge::RunScope::new(bridge::RunData {
+            snap: analysis.clone(),
+            source: source.to_string(),
+            file_uri: file_uri.to_string(),
+            file_name: file_name.to_string(),
+            plugin_code: plugin.code.clone(),
+            diags: Vec::new(),
+            dropped: 0,
+        });
+        let result = plugin.sandbox.guarded(|lua| {
+            let run_fn: LuaFunction = lua.registry_value(&plugin.run_fn)?;
+            let ctx = lua.create_userdata(bridge::LuaFileContext::new(run.clone()))?;
+            run_fn.call::<()>(ctx)
+        });
+        // End the run before looking at the result, so nothing the plugin kept
+        // from it outlives it.
+        let data = run.finish();
+        result?;
+        let data = data.ok_or("plugin run ended twice")?;
+        if data.dropped > 0 {
+            log::warn!(
+                "plugin '{}' emitted more than {} diagnostics on {}; dropped {}",
+                plugin.code, bridge::MAX_DIAGNOSTICS, file_name, data.dropped
+            );
+        }
+        Ok(data.diags)
     }
 
     /// Returns the set of diagnostic codes declared by loaded plugins.
     pub fn plugin_codes(&self) -> Vec<&str> {
         self.plugins.iter().map(|p| p.code.as_str()).collect()
     }
+}
+
+/// A plugin file's contents. The path comes from the workspace's config, so it
+/// may name anything: only a regular file of at most `MAX_SOURCE_BYTES` is read
+/// (`/dev/zero` would never end, and opening a FIFO blocks).
+fn read_source(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("cannot read file: {e}"))?;
+    if !metadata.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut source = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut source))
+        .map_err(|e| format!("cannot read file: {e}"))?;
+    if source.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(format!("larger than {} KiB", MAX_SOURCE_BYTES / 1024));
+    }
+    Ok(source)
+}
+
+/// A plugin's error message, cut to `MAX_LOGGED_ERROR_BYTES` (it can carry a
+/// string of the plugin's choosing).
+fn truncate_for_log(message: &str) -> String {
+    if message.len() <= MAX_LOGGED_ERROR_BYTES {
+        return message.to_string();
+    }
+    let mut cut = MAX_LOGGED_ERROR_BYTES;
+    while !message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}… [{} more bytes]", &message[..cut], message.len() - cut)
 }

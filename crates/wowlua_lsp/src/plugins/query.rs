@@ -5,6 +5,7 @@
 
 use crate::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::analysis::{AnalysisResult, BinaryOpSite};
 use crate::annotations::{AnnotationType, annotation_type_is_nullable, format_annotation_type};
@@ -27,6 +28,75 @@ pub(super) struct AnalysisSnapshot {
     pub(super) binary_op_sites: Vec<BinaryOpSite>,
     pub(super) event_types: HashMap<String, HashMap<String, EventPayload>>,
     pub(super) event_locations: HashMap<String, HashMap<String, ExternalLocation>>,
+    /// Built on the first per-variable query.
+    lookups: OnceLock<Lookups>,
+}
+
+/// The per-variable query answers, collected in one pass over the file so a
+/// query costs its results, not a scan of every expression: a plugin querying
+/// each of a large file's variables would otherwise be quadratic in the file,
+/// and run out of time on it. Each list is in source (index) order.
+#[derive(Default)]
+struct Lookups {
+    /// `FieldAccess` expressions on each symbol.
+    field_reads: HashMap<SymbolIndex, Vec<ExprId>>,
+    /// `FunctionCall` expressions whose callee is a field of each symbol.
+    method_calls: HashMap<SymbolIndex, Vec<ExprId>>,
+    /// `field_assignments` indices by the table they write to.
+    assignments_by_table: HashMap<TableIndex, Vec<usize>>,
+    /// `field_assignments` indices by their root name.
+    assignments_by_root: HashMap<String, Vec<usize>>,
+    /// `binary_op_sites` indices of the `==`/`~=` with each symbol as an operand.
+    comparisons: HashMap<SymbolIndex, Vec<usize>>,
+}
+
+impl Lookups {
+    fn build(snap: &AnalysisSnapshot) -> Self {
+        let mut lookups = Lookups::default();
+        let symbol_ref = |id: ExprId| match snap.exprs.get(id.val()) {
+            Some(Expr::SymbolRef(sym, _)) => Some(*sym),
+            _ => None,
+        };
+        for (i, expr) in snap.exprs.iter().enumerate() {
+            match expr {
+                Expr::FieldAccess { table, .. } => {
+                    if let Some(sym) = symbol_ref(*table) {
+                        lookups.field_reads.entry(sym).or_default().push(ExprId::from(i));
+                    }
+                }
+                Expr::FunctionCall { func, .. } => {
+                    if let Some(Expr::FieldAccess { table, .. }) = snap.exprs.get(func.val())
+                        && let Some(sym) = symbol_ref(*table)
+                    {
+                        lookups.method_calls.entry(sym).or_default().push(ExprId::from(i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, fa) in snap.field_assignments.iter().enumerate() {
+            lookups.assignments_by_table.entry(fa.table_idx).or_default().push(i);
+            lookups.assignments_by_root.entry(fa.root_name.clone()).or_default().push(i);
+        }
+        for (i, site) in snap.binary_op_sites.iter().enumerate() {
+            let Some(Expr::BinaryOp { op, lhs, rhs }) = snap.exprs.get(site.expr_id.val()) else {
+                continue;
+            };
+            if *op != Operator::Equals && *op != Operator::NotEquals {
+                continue;
+            }
+            let lhs = symbol_ref(*lhs);
+            if let Some(sym) = lhs {
+                lookups.comparisons.entry(sym).or_default().push(i);
+            }
+            if let Some(sym) = symbol_ref(*rhs)
+                && lhs != Some(sym)
+            {
+                lookups.comparisons.entry(sym).or_default().push(i);
+            }
+        }
+        lookups
+    }
 }
 
 impl AnalysisSnapshot {
@@ -45,7 +115,12 @@ impl AnalysisSnapshot {
             binary_op_sites: analysis.ir.binary_op_sites.clone(),
             event_types: analysis.ir.ext.event_types.clone(),
             event_locations: analysis.ir.ext.event_locations.clone(),
+            lookups: OnceLock::new(),
         }
+    }
+
+    fn lookups(&self) -> &Lookups {
+        self.lookups.get_or_init(|| Lookups::build(self))
     }
 
     fn sym_name(&self, idx: SymbolIndex) -> Option<&str> {
@@ -59,10 +134,16 @@ impl AnalysisSnapshot {
 
 // ── Query result types ──────────────────────────────────────────────────────────
 
-/// A local variable found by `find_locals`.
-pub(super) struct VariableInfo {
-    pub(super) sym_idx: SymbolIndex,
-    pub(super) name: String,
+// The query functions that back plugin *objects* (variables, field accesses,
+// method calls and definitions, parameters) return indices into the snapshot,
+// and a second function reads an object's properties back by index. A plugin
+// object then holds nothing but those indices, so however many of them a
+// plugin keeps, the memory behind them is the Lua userdata the VM's memory
+// limit counts.
+
+/// A file-scope variable (see `find_locals`).
+pub(super) struct VariableInfo<'a> {
+    pub(super) name: &'a str,
     pub(super) def_start: u32,
     pub(super) def_end: u32,
     pub(super) init_expr: Option<ExprId>,
@@ -101,25 +182,33 @@ impl InitValueKind {
     }
 }
 
+/// Where a field access is recorded: a read is a `FieldAccess` expression, a
+/// write an entry of `field_assignments`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FieldAccessSite {
+    Read(ExprId),
+    Write(usize),
+}
+
 /// A field access (read or write) on a variable.
-pub(super) struct FieldAccessInfo {
-    pub(super) field_name: String,
+pub(super) struct FieldAccessInfo<'a> {
+    pub(super) field_name: &'a str,
     pub(super) range_start: u32,
     pub(super) range_end: u32,
 }
 
 /// A method call on a variable.
-pub(super) struct MethodCallInfo {
-    pub(super) method_name: String,
+pub(super) struct MethodCallInfo<'a> {
+    pub(super) method_name: &'a str,
     pub(super) range_start: u32,
     pub(super) range_end: u32,
-    pub(super) arg_exprs: Vec<ExprId>,
-    pub(super) arg_ranges: Vec<(u32, u32)>,
+    pub(super) arg_exprs: &'a [ExprId],
+    pub(super) arg_ranges: &'a [(u32, u32)],
 }
 
 /// A method definition (colon-style function field assignment) on a variable.
-pub(super) struct MethodDefInfo {
-    pub(super) method_name: String,
+pub(super) struct MethodDefInfo<'a> {
+    pub(super) method_name: &'a str,
     pub(super) range_start: u32,
     pub(super) range_end: u32,
     pub(super) func_idx: FunctionIndex,
@@ -145,8 +234,8 @@ pub(super) struct ArgInfo {
 }
 
 /// Info about a function parameter.
-pub(super) struct ParamInfo {
-    pub(super) name: String,
+pub(super) struct ParamInfo<'a> {
+    pub(super) name: &'a str,
     pub(super) sym_idx: SymbolIndex,
     pub(super) param_index: usize,
     /// The annotation type name (e.g. "ActionType") if a `@param` annotation exists.
@@ -192,58 +281,39 @@ pub(super) struct CallInitInfo {
 
 // ── Query functions ─────────────────────────────────────────────────────────────
 
-/// Find local variables at file scope.
-pub(super) fn find_locals(snap: &AnalysisSnapshot, name_filter: Option<&str>, init_filter: Option<&str>) -> Vec<VariableInfo> {
-    let mut results = Vec::new();
-
-    // Scope 0 is the implicit file scope. Scope 1 (if exists) is also file-level in some cases.
-    // We look for symbols in scope 0 (file-level locals).
-    // Actually, in wowlua-ls, scope 0's symbols are globals. Local variables at file level
-    // are in scopes created by the file's block. Let's walk all symbols and check if their
-    // scope parent chain is short (top-level).
-    for (idx, sym) in snap.symbols.iter().enumerate() {
-        let sym_idx = SymbolIndex::from(idx);
-        let name = match &sym.id {
-            SymbolIdentifier::Name(n) => n,
-            _ => continue,
-        };
-
-        // Apply name filter
-        if name_filter.is_some_and(|f| name != f) {
-            continue;
+/// Find variables at file scope.
+pub(super) fn find_locals(snap: &AnalysisSnapshot, name_filter: Option<&str>, init_filter: Option<&str>) -> Vec<SymbolIndex> {
+    // Scope 0 is the file scope: it holds the file-level locals and the globals
+    // the file assigns.
+    (0..snap.symbols.len()).map(SymbolIndex::from).filter(|&sym_idx| {
+        if snap.symbols[sym_idx.val()].scope_idx.val() != 0 {
+            return false;
         }
-
-        // Check if this is a top-level local: symbol lives in scope 0 (file scope)
-        if sym.scope_idx.val() != 0 {
-            continue;
+        let Some(var) = variable(snap, sym_idx) else { return false };
+        if name_filter.is_some_and(|f| var.name != f) {
+            return false;
         }
-
-        let version = &sym.versions[0];
-        let init_expr = version.type_source;
-
-        // Apply init filter
-        if let Some(filter) = init_filter {
-            let matches = match filter {
-                "table" => init_expr.is_some_and(|e| matches!(snap.exprs.get(e.val()), Some(Expr::TableConstructor(_)))),
-                "call" => init_expr.is_some_and(|e| matches!(snap.exprs.get(e.val()), Some(Expr::FunctionCall { .. }))),
-                "function" => init_expr.is_some_and(|e| matches!(snap.exprs.get(e.val()), Some(Expr::FunctionDef(_)))),
-                _ => true,
-            };
-            if !matches {
-                continue;
-            }
+        let init_expr = var.init_expr;
+        match init_filter {
+            Some("table") => init_expr.is_some_and(|e| matches!(snap.exprs.get(e.val()), Some(Expr::TableConstructor(_)))),
+            Some("call") => init_expr.is_some_and(|e| matches!(snap.exprs.get(e.val()), Some(Expr::FunctionCall { .. }))),
+            Some("function") => init_expr.is_some_and(|e| matches!(snap.exprs.get(e.val()), Some(Expr::FunctionDef(_)))),
+            _ => true,
         }
+    }).collect()
+}
 
-        results.push(VariableInfo {
-            sym_idx,
-            name: name.clone(),
-            def_start: version.def_node.start,
-            def_end: version.def_node.end,
-            init_expr,
-        });
-    }
-
-    results
+/// A named variable's name, definition range and initializer.
+pub(super) fn variable(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Option<VariableInfo<'_>> {
+    let sym = snap.symbols.get(sym_idx.val())?;
+    let SymbolIdentifier::Name(name) = &sym.id else { return None };
+    let version = sym.versions.first()?;
+    Some(VariableInfo {
+        name,
+        def_start: version.def_node.start,
+        def_end: version.def_node.end,
+        init_expr: version.type_source,
+    })
 }
 
 /// Get the kind of an initializer expression.
@@ -332,42 +402,43 @@ fn resolve_name(snap: &AnalysisSnapshot, expr_id: ExprId) -> Option<String> {
 }
 
 /// Find all field reads on a variable (FieldAccess expressions where the table is this symbol).
-pub(super) fn field_reads(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<FieldAccessInfo> {
-    let mut results = Vec::new();
-
-    for expr in &snap.exprs {
-        if let Expr::FieldAccess { table, field, field_range } = expr
-            && is_symbol_ref(snap, *table, sym_idx)
-        {
-            let (start, end) = field_range.unwrap_or((0, 0));
-            results.push(FieldAccessInfo {
-                field_name: field.clone(),
-                range_start: start,
-                range_end: end,
-            });
-        }
-    }
-
-    results
+pub(super) fn field_reads(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<FieldAccessSite> {
+    let reads = snap.lookups().field_reads.get(&sym_idx);
+    reads.into_iter().flatten().map(|&id| FieldAccessSite::Read(id)).collect()
 }
 
 /// Find all field writes on a variable (from field_assignments).
-pub(super) fn field_writes(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<FieldAccessInfo> {
-    // Find the table index for this symbol (if it has one).
-    let table_idx = symbol_table(snap, sym_idx);
+pub(super) fn field_writes(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<FieldAccessSite> {
+    assignments_to(snap, sym_idx).into_iter().map(FieldAccessSite::Write).collect()
+}
 
-    snap.field_assignments.iter().filter_map(|fa| {
-        // Match by table index or root name
-        let matches = table_idx.is_some_and(|t| t == fa.table_idx)
-            || snap.sym_name(sym_idx).is_some_and(|name| name == fa.root_name);
-        if !matches { return None; }
+/// The field name and range of a field access.
+pub(super) fn field_access(snap: &AnalysisSnapshot, site: FieldAccessSite) -> Option<FieldAccessInfo<'_>> {
+    match site {
+        FieldAccessSite::Read(expr_id) => {
+            let Expr::FieldAccess { field, field_range, .. } = snap.exprs.get(expr_id.val())? else {
+                return None;
+            };
+            let (range_start, range_end) = field_range.unwrap_or((0, 0));
+            Some(FieldAccessInfo { field_name: field, range_start, range_end })
+        }
+        FieldAccessSite::Write(i) => {
+            let fa = snap.field_assignments.get(i)?;
+            Some(FieldAccessInfo { field_name: &fa.field_name, range_start: fa.ident_start, range_end: fa.ident_end })
+        }
+    }
+}
 
-        Some(FieldAccessInfo {
-            field_name: fa.field_name.clone(),
-            range_start: fa.ident_start,
-            range_end: fa.ident_end,
-        })
-    }).collect()
+/// The field assignments that write to the variable, by table index or root
+/// name, in source order.
+fn assignments_to(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<usize> {
+    let lookups = snap.lookups();
+    let by_table = symbol_table(snap, sym_idx).and_then(|t| lookups.assignments_by_table.get(&t));
+    let by_root = snap.sym_name(sym_idx).and_then(|name| lookups.assignments_by_root.get(name));
+    let mut found: Vec<usize> = by_table.into_iter().chain(by_root).flatten().copied().collect();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// Find the table index associated with a symbol's first version.
@@ -389,78 +460,76 @@ fn is_symbol_ref(snap: &AnalysisSnapshot, expr_id: ExprId, target: SymbolIndex) 
 ///
 /// Intentionally matches all `FunctionCall` expressions on this symbol's fields,
 /// regardless of `is_method_call`, so plugins see both calling conventions.
-pub(super) fn method_calls(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<MethodCallInfo> {
-    let mut results = Vec::new();
-
-    for expr in &snap.exprs {
-        if let Expr::FunctionCall { func, args, arg_ranges, call_range, .. } = expr
-            && let Some(Expr::FieldAccess { table, field, .. }) = snap.exprs.get(func.val())
-            && is_symbol_ref(snap, *table, sym_idx)
-        {
-            results.push(MethodCallInfo {
-                method_name: field.clone(),
-                range_start: call_range.0,
-                range_end: call_range.1,
-                arg_exprs: args.clone(),
-                arg_ranges: arg_ranges.clone(),
-            });
-        }
-    }
-
-    results
+pub(super) fn method_calls(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<ExprId> {
+    snap.lookups().method_calls.get(&sym_idx).cloned().unwrap_or_default()
 }
 
-/// Find method definitions (function field assignments) on a variable.
-pub(super) fn method_defs(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<MethodDefInfo> {
-    let table_idx = symbol_table(snap, sym_idx);
-    let mut results = Vec::new();
-
-    for fa in &snap.field_assignments {
-        let matches = table_idx.is_some_and(|t| t == fa.table_idx)
-            || snap.sym_name(sym_idx).is_some_and(|name| name == fa.root_name);
-        if !matches { continue; }
-
-        // Check if the assigned value is a function definition
-        if let Some(Expr::FunctionDef(func_idx)) = snap.exprs.get(fa.actual_expr.val()) {
-            results.push(MethodDefInfo {
-                method_name: fa.field_name.clone(),
-                range_start: fa.ident_start,
-                range_end: fa.ident_end,
-                func_idx: *func_idx,
-            });
-        }
-    }
-
-    results
+/// The method name, range and arguments of a call `method_calls` found.
+pub(super) fn method_call(snap: &AnalysisSnapshot, call: ExprId) -> Option<MethodCallInfo<'_>> {
+    let Expr::FunctionCall { func, args, arg_ranges, call_range, .. } = snap.exprs.get(call.val())? else {
+        return None;
+    };
+    let Expr::FieldAccess { field, .. } = snap.exprs.get(func.val())? else { return None };
+    Some(MethodCallInfo {
+        method_name: field,
+        range_start: call_range.0,
+        range_end: call_range.1,
+        arg_exprs: args,
+        arg_ranges,
+    })
 }
 
-/// Get the parameters of a function.
-pub(super) fn function_params(snap: &AnalysisSnapshot, func_idx: FunctionIndex) -> Vec<ParamInfo> {
+/// Find method definitions (function field assignments) on a variable, as
+/// indices into `field_assignments`.
+pub(super) fn method_defs(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) -> Vec<usize> {
+    let mut defs = assignments_to(snap, sym_idx);
+    defs.retain(|&i| method_def(snap, i).is_some());
+    defs
+}
+
+/// The method definition made by field assignment `i`, if it assigns a function.
+pub(super) fn method_def(snap: &AnalysisSnapshot, i: usize) -> Option<MethodDefInfo<'_>> {
+    let fa = snap.field_assignments.get(i)?;
+    let Some(Expr::FunctionDef(func_idx)) = snap.exprs.get(fa.actual_expr.val()) else { return None };
+    Some(MethodDefInfo {
+        method_name: &fa.field_name,
+        range_start: fa.ident_start,
+        range_end: fa.ident_end,
+        func_idx: *func_idx,
+    })
+}
+
+/// The positions of a function's named parameters.
+pub(super) fn function_params(snap: &AnalysisSnapshot, func_idx: FunctionIndex) -> Vec<usize> {
     let Some(func) = snap.functions.get(func_idx.val()) else {
         return Vec::new();
     };
+    (0..func.args.len()).filter(|&i| function_param(snap, func_idx, i).is_some()).collect()
+}
 
-    func.args.iter().enumerate().filter_map(|(i, &sym_idx)| {
-        let name = snap.sym_name(sym_idx)?.to_string();
-        // `Simple("")` is the default placeholder for unannotated params (set in build_ir.rs).
-        // For the implicit `self` param on colon methods of generic classes, build_ir synthesizes
-        // a `Parameterized("Class", [T, ...])` annotation — we suppress that so plugin authors
-        // don't see a surprising type_name on `self`.
-        let ann = func.param_annotations.get(i);
-        let type_name = ann
-            .filter(|at| !matches!(at, AnnotationType::Simple(s) if s.is_empty()))
-            .filter(|_| name != "self")
-            .map(format_annotation_type);
-        let param_optional = func.param_optional.get(i).copied().unwrap_or(false);
-        let ann_has_nil = ann.is_some_and(annotation_type_is_nullable);
-        Some(ParamInfo {
-            name,
-            sym_idx,
-            param_index: i,
-            type_name,
-            nilable: param_optional || ann_has_nil,
-        })
-    }).collect()
+/// The parameter at position `i` of a function.
+pub(super) fn function_param(snap: &AnalysisSnapshot, func_idx: FunctionIndex, i: usize) -> Option<ParamInfo<'_>> {
+    let func = snap.functions.get(func_idx.val())?;
+    let sym_idx = *func.args.get(i)?;
+    let name = snap.sym_name(sym_idx)?;
+    // `Simple("")` is the default placeholder for unannotated params (set in build_ir.rs).
+    // For the implicit `self` param on colon methods of generic classes, build_ir synthesizes
+    // a `Parameterized("Class", [T, ...])` annotation — we suppress that so plugin authors
+    // don't see a surprising type_name on `self`.
+    let ann = func.param_annotations.get(i);
+    let type_name = ann
+        .filter(|at| !matches!(at, AnnotationType::Simple(s) if s.is_empty()))
+        .filter(|_| name != "self")
+        .map(format_annotation_type);
+    let param_optional = func.param_optional.get(i).copied().unwrap_or(false);
+    let ann_has_nil = ann.is_some_and(annotation_type_is_nullable);
+    Some(ParamInfo {
+        name,
+        sym_idx,
+        param_index: i,
+        type_name,
+        nilable: param_optional || ann_has_nil,
+    })
 }
 
 /// Find equality comparisons (== or ~=) involving a symbol.
@@ -473,14 +542,12 @@ pub(super) fn symbol_comparisons(snap: &AnalysisSnapshot, sym_idx: SymbolIndex) 
     // iterate the sites directly rather than scanning all exprs and re-deriving
     // a range from the rangeless operands. Sites are in source order.
     let mut results = Vec::new();
+    let sites = snap.lookups().comparisons.get(&sym_idx);
 
-    for site in &snap.binary_op_sites {
-        let Some(Expr::BinaryOp { op, lhs, rhs }) = snap.exprs.get(site.expr_id.val()) else {
+    for site in sites.into_iter().flatten().map(|&i| &snap.binary_op_sites[i]) {
+        let Some(Expr::BinaryOp { lhs, rhs, .. }) = snap.exprs.get(site.expr_id.val()) else {
             continue;
         };
-        if *op != Operator::Equals && *op != Operator::NotEquals {
-            continue;
-        }
 
         let other = if is_symbol_ref(snap, *lhs, sym_idx) {
             *rhs

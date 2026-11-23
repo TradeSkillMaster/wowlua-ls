@@ -287,13 +287,22 @@ return { ---@type wowlua.plugin.Plugin
 
 ## Sandbox
 
-Plugins run in a restricted Lua 5.1 environment:
+A workspace's `.wowluarc.json` lists its own plugins, so wowlua-ls treats plugin code as untrusted: each plugin runs in a Lua 5.1 VM of its own, whose environment is built from a fixed list of safe functions.
 
-- **Standard library:** the Lua 5.1 standard library minus `os`, `io`, `debug`, `loadfile`, `dofile`, `require`, `load`, and `collectgarbage`. Lua 5.1 has no `goto`, so skip loop iterations with nested `if` blocks.
-- **Instruction limit:** 1,000,000 instructions per file per plugin. Exceeding this logs an error and skips the plugin for that file.
-- **Failure tolerance:** A plugin that fails 5 times in a row is automatically disabled until the LS is restarted.
+- **What a plugin can use:**
+  - `assert`, `error`, `getmetatable`, `ipairs`, `next`, `pairs`, `pcall`, `print`, `rawequal`, `rawget`, `rawset`, `select`, `setmetatable`, `tonumber`, `tostring`, `type`, `unpack`, `xpcall`, `_G` and `_VERSION`
+  - `string`: `byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`, `reverse`, `sub`, `upper`
+  - `table`: `concat`, `foreach`, `foreachi`, `getn`, `insert`, `maxn`, `remove`, `sort`
+  - `math`: everything except `random` and `randomseed`
 
-`print()` is available and outputs to the LS log via `[plugin]` prefix.
+  Nothing else exists. There is no `io`, `os`, `debug`, `package`, `require`, `module`, `load`, `loadstring`, `loadfile`, `dofile`, `getfenv`, `setfenv`, `newproxy`, `collectgarbage`, `coroutine` or `string.dump`, so a plugin can't touch files, start processes, load code, or reach another environment. A plugin file must be Lua source of at most 1 MiB; precompiled bytecode is rejected. Lua 5.1 has no `goto`, so skip loop iterations with nested `if` blocks.
+- **CPU limits:** loading a plugin file, and each `run(ctx)` call, may execute 1,000,000 instructions and take 1 second. Library work counts toward the instruction limit too: pattern-matching steps (`string.find`, `match`, `gmatch`, `gsub`), the elements `table.insert` and `table.remove` shift, and `table.sort`'s comparisons. A pattern may nest at most 200 levels deep (deeper ones fail with "pattern too complex"). A call that exceeds a limit fails, even if the plugin catches the error with `pcall`. Library and API functions that call back into the plugin (a `gsub` replacement function, or a metamethod they trigger) can nest at most 20 deep.
+- **Memory limit:** each plugin's VM may hold 32 MiB.
+- **Output limits:** a run keeps its first 1,000 diagnostics, and cuts each message at 4,096 bytes. `print()` writes to the LS log with a `[plugin]` prefix, up to 16 KiB per call (load or run), prefixes included. A plugin's `code` may be at most 64 bytes.
+- **Objects belong to their run:** `ctx` and every object reached through it work only during the `run(ctx)` call that produced them. Using one kept from an earlier run raises an error.
+- **Failure tolerance:** a plugin that fails 5 times in a row, by erroring or exceeding a limit, is automatically disabled until the LS is restarted. A plugin that crashes its VM is disabled at once.
+
+`xpcall` calls its message handler after the failed call has unwound, rather than before. An error inside the handler makes `xpcall` return `false, "error in error handling"`.
 
 ## Suppressing plugin diagnostics
 
@@ -310,5 +319,5 @@ The LS recognizes plugin diagnostic codes automatically - no `unknown-diag-code`
 
 - Plugins only see **file-scope variables**: file-level locals and the globals the file assigns. Locals declared inside functions or blocks are not queryable. (`find_event_declarations` is the exception - it returns workspace-wide event metadata.)
 - Plugins cannot access **resolved types**. They work with structural patterns (field names, method calls, literal values), not the type system.
-- The Lua VM is **shared across files** within a session. Global assignments inside `run()` persist across calls. Avoid polluting the global scope - use `local` for all variables.
+- Each plugin's Lua VM lasts for the whole session: globals a plugin sets persist across its `run()` calls (and so across files), though other plugins can't see them. Prefer `local` for anything that shouldn't carry over between files.
 - Plugin files are loaded when the language server starts. **Adding a plugin to `plugins` or editing a plugin file requires restarting the language server** to pick up the change.

@@ -288,7 +288,7 @@ for _, access in ipairs(ctx:find_field_reads("db")) do
 end
 ```
 
-Plugins run in a sandboxed environment with access to local variables, field reads/writes, method calls, and event declarations. They're instruction-limited and fault-tolerant: a crashing plugin is automatically disabled after repeated failures.
+Plugins run in a sandboxed environment with access to local variables, field reads/writes, method calls, and event declarations, and no access to files, processes, or other plugins. They're CPU- and memory-limited and fault-tolerant: a crashing plugin is automatically disabled after repeated failures.
 
 ## CI-ready CLI
 
