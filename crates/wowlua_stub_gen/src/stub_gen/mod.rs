@@ -460,6 +460,10 @@ pub(in crate::stub_gen) struct UtilTableInfo {
     factory_closures: Vec<FactoryClosure>,
     /// Whether this table has at least one colon method (=> should be emitted as @class).
     is_mixin: bool,
+    /// The mixins the first branch builds this table from, when a later branch's
+    /// method was left out because they provide it: the generated class declares
+    /// them, so the method stays reachable even where no other stub declares them.
+    parents: Vec<String>,
 }
 
 pub(in crate::stub_gen) struct WidgetMethodInfo {

@@ -2289,6 +2289,116 @@ fn test_scan_framexml_utility_tables_multi_branch() {
 }
 
 #[test]
+fn test_scan_framexml_utility_tables_skips_methods_retail_inherits() {
+    // Regression: classic defines a method on a mixin that retail builds with
+    // `CreateFromMixins` and inherits the method from a parent. Emitting the classic
+    // copy gave the class an own field that shadowed the inherited method, so
+    // go-to-definition landed on the generated stub instead of the parent's
+    // definition. Methods retail's table doesn't get are still contributed.
+    let tmp = std::env::temp_dir().join("wowlua-ls-test-util-inherited");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let retail_dir = tmp.join("retail");
+    let classic_dir = tmp.join("classic");
+    let retail_iface = retail_dir.join("Interface/AddOns/Blizzard_Shared");
+    let classic_iface = classic_dir.join("Interface/AddOns/Blizzard_Shared");
+    std::fs::create_dir_all(&retail_iface).unwrap();
+    std::fs::create_dir_all(&classic_iface).unwrap();
+
+    std::fs::write(retail_iface.join("Pins.lua"), "\
+RootPinMixin = {}
+function RootPinMixin:OnReleased()
+end
+BasePinMixin = CreateFromMixins(RootPinMixin);
+function BasePinMixin:OnMouseEnter()
+end
+ExtraPinMixin = {}
+function ExtraPinMixin:GetExtra()
+end
+PinMixin = CreateFromMixins(ExtraPinMixin, BasePinMixin);
+function PinMixin:GetRetailOnly()
+end
+PlainPinMixin = Mixin({}, BasePinMixin);
+InlinePinMixin = CreateFromMixins(BasePinMixin, {
+    OnShow = function() end,
+});
+OverridePinMixin = CreateFromMixins(BasePinMixin);
+function OverridePinMixin:OnMouseEnter()
+end
+local settings = {};
+LocalPinMixin = CreateFromMixins(BasePinMixin, settings);
+").unwrap();
+    // Classic defines on each class itself what retail inherits.
+    std::fs::write(classic_iface.join("Pins.lua"), "\
+PinMixin = CreateFromMixins(RootPinMixin);
+function PinMixin:OnMouseEnter()
+end
+function PinMixin:OnReleased()
+end
+function PinMixin:GetExtra()
+end
+function PinMixin:GetClassicOnly()
+end
+PlainPinMixin = {}
+function PlainPinMixin:OnMouseEnter()
+end
+InlinePinMixin = {}
+function InlinePinMixin:OnReleased()
+end
+UnrelatedPinMixin = {}
+function UnrelatedPinMixin:OnMouseEnter()
+end
+OverridePinMixin = {}
+function OverridePinMixin:OnMouseEnter()
+end
+LocalPinMixin = {}
+function LocalPinMixin:OnMouseEnter()
+end
+").unwrap();
+
+    let result = scan_framexml_utility_tables(&[retail_dir.as_path(), classic_dir.as_path()]);
+    let method_names = |table: &str| -> Vec<String> {
+        let mut names: Vec<String> = result.get(table).into_iter()
+            .flat_map(|info| info.methods.iter().map(|m| m.name.clone()))
+            .collect();
+        names.sort();
+        names
+    };
+
+    let parents = |table: &str| result.get(table).map(|info| info.parents.clone());
+
+    // Inherited directly (`OnMouseEnter`, `GetExtra`) and transitively through
+    // `BasePinMixin` (`OnReleased`): dropped. Retail's own and classic-only methods stay,
+    // and the class declares the mixins the dropped ones come from.
+    assert_eq!(method_names("PinMixin"), vec!["GetClassicOnly", "GetRetailOnly"]);
+    assert_eq!(parents("PinMixin"), Some(vec!["ExtraPinMixin".to_string(), "BasePinMixin".to_string()]));
+    // `Mixin({}, …)` and an inline-table `CreateFromMixins` argument link parents too.
+    // A table left with no methods is kept, for its class to declare its parents
+    // (no other stub need declare it: retail's `X = CreateFromMixins(…)` alone isn't a class).
+    assert_eq!(method_names("PlainPinMixin"), Vec::<String>::new());
+    assert_eq!(parents("PlainPinMixin"), Some(vec!["BasePinMixin".to_string()]));
+    assert_eq!(parents("InlinePinMixin"), Some(vec!["BasePinMixin".to_string()]));
+    // A table retail doesn't build from mixins keeps classic's methods, and no parents.
+    assert_eq!(method_names("UnrelatedPinMixin"), vec!["OnMouseEnter"]);
+    assert_eq!(parents("UnrelatedPinMixin"), Some(Vec::new()));
+    // Nothing is left out of a retail table, so it declares no parents; nor is
+    // anything when classic repeats a method retail's table overrides itself.
+    assert_eq!(parents("BasePinMixin"), Some(Vec::new()));
+    assert_eq!(method_names("OverridePinMixin"), vec!["OnMouseEnter"]);
+    assert_eq!(parents("OverridePinMixin"), Some(Vec::new()));
+    // A local table mixed in is no parent.
+    assert_eq!(parents("LocalPinMixin"), Some(vec!["BasePinMixin".to_string()]));
+
+    // The generated class declares them, and a table with no methods left still
+    // gets its class and global.
+    let (output, _) = generate_framexml_utility_stubs(&result, &HashSet::default());
+    assert!(output.contains("---@class PinMixin : ExtraPinMixin, BasePinMixin\nPinMixin = {}\n"), "output:\n{output}");
+    assert!(output.contains("---@class PlainPinMixin : BasePinMixin\nPlainPinMixin = {}\n"), "output:\n{output}");
+    assert!(output.contains("---@class UnrelatedPinMixin\nUnrelatedPinMixin = {}\n"), "output:\n{output}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn test_scan_framexml_utility_tables_no_methods_pruned() {
     let tmp = std::env::temp_dir().join("wowlua-ls-test-util-prune");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -2314,6 +2424,7 @@ fn test_generate_framexml_utility_stubs_output() {
         ],
         factory_closures: vec![],
         is_mixin: true,
+        parents: Vec::new(),
     });
     tables.insert("TestUtil".to_string(), UtilTableInfo {
         methods: vec![
@@ -2323,6 +2434,7 @@ fn test_generate_framexml_utility_stubs_output() {
             FactoryClosure { field_name: "CreateTest".to_string(), mixin_name: "TestMixin".to_string() },
         ],
         is_mixin: false,
+        parents: Vec::new(),
     });
 
     let existing = HashSet::default();
@@ -2357,6 +2469,7 @@ fn test_generate_framexml_utility_stubs_dedup() {
         ],
         factory_closures: vec![],
         is_mixin: false,
+        parents: Vec::new(),
     });
     tables.insert("NewUtil".to_string(), UtilTableInfo {
         methods: vec![
@@ -2364,6 +2477,7 @@ fn test_generate_framexml_utility_stubs_dedup() {
         ],
         factory_closures: vec![],
         is_mixin: false,
+        parents: Vec::new(),
     });
 
     let mut existing = HashSet::default();

@@ -597,18 +597,9 @@ pub fn scan_paths_with_overrides(
                                 }
                             }
                             // Merge field_ranges for go-to-definition
-                            for (name, range) in &built_decl.field_ranges {
-                                existing.field_ranges.entry(name.clone()).or_insert(*range);
-                            }
+                            existing.merge_field_sites(&built_decl);
                             if existing.def_path.is_none() {
                                 existing.def_path = built_decl.def_path.clone();
-                            }
-                            if let Some(ref path) = built_decl.def_path {
-                                for name in built_decl.field_ranges.keys() {
-                                    if !existing.field_paths.contains_key(name) {
-                                        existing.field_paths.insert(name.clone(), path.clone());
-                                    }
-                                }
                             }
                             // Merge parents from built-name scan (e.g. @return built : BaseState)
                             for parent in &built_decl.parents {

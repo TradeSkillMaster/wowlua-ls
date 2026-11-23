@@ -659,7 +659,8 @@ pub(in crate::stub_gen) fn generate_inferred_return_stubs(
 
 /// Generate stub annotations for FrameXML utility tables and mixin classes.
 ///
-/// For mixin tables (those with colon methods): emits `@class` + methods.
+/// For mixin tables (those with colon methods): emits `@class` + methods, the class
+/// declaring the mixins it inherits a left-out method from (`UtilTableInfo::parents`).
 /// For utility tables (dot methods only): emits table + functions.
 /// For `GenerateClosure(CreateAndInitFromMixin, Mixin)` factories: emits `@return Mixin`
 /// with params copied from `Mixin:Init()` if found.
@@ -691,13 +692,15 @@ pub(in crate::stub_gen) fn generate_framexml_utility_stubs(
     for name in &names {
         let info = &util_tables[*name];
 
-        if info.is_mixin {
+        if !info.parents.is_empty() {
+            writeln!(out, "---@class {name} : {}", info.parents.join(", ")).unwrap();
+        } else if info.is_mixin {
             writeln!(out, "---@class {name}").unwrap();
         }
         // All generated tables (mixin and non-mixin) need a global declaration
         // so addon code referencing these names doesn't get `undefined-global`.
         // GlobalVariables.lua excludes names with generated utility stubs.
-        if !info.methods.is_empty() || !info.factory_closures.is_empty() || info.is_mixin {
+        if !info.methods.is_empty() || !info.factory_closures.is_empty() || info.is_mixin || !info.parents.is_empty() {
             writeln!(out, "{name} = {{}}").unwrap();
         }
 
@@ -949,8 +952,12 @@ pub(in crate::stub_gen) fn scan_framexml_constants(ui_source_dir: &Path) -> Hash
 /// then classic flavors). The cross-file fold below is first-writer-wins, so listing
 /// retail first keeps retail method signatures authoritative while classic branches
 /// contribute only mixins/methods absent from retail (e.g. classic-only UI like
-/// `AuctionPostMixin`). Ketho's stubs are retail-only, so scanning the classic clones
-/// here is the sole source of classic mixin/template method coverage.
+/// `AuctionPostMixin`). A method retail's table inherits from the mixins it is built
+/// from (`CreateFromMixins`) is not absent: classic defines
+/// `VignettePinMixin:OnMouseEnter` on the class itself, retail inherits it from
+/// `VignettePinBaseMixin`, and the classic copy would shadow the inherited method.
+/// Ketho's stubs are retail-only, so scanning the classic clones here is the sole
+/// source of classic mixin/template method coverage.
 pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]) -> HashMap<String, UtilTableInfo> {
     use rayon::prelude::*;
 
@@ -963,14 +970,24 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
     let factory_re = regex_lite::Regex::new(
         r"(?m)^([A-Z]\w+)\.(\w+)\s*=\s*GenerateClosure\s*\(\s*CreateAndInitFromMixin\s*,\s*([A-Z]\w+)\s*\)"
     ).unwrap();
+    // `Table = CreateFromMixins(A, B)` / `Table = Mixin({}, A, B)`: the mixins copied
+    // into the table, up to an inline table argument (`CreateFromMixins(A, { … })`).
+    let mixin_parents_re = regex_lite::Regex::new(
+        r"(?m)^([A-Z]\w+)\s*=\s*(?:CreateFromMixins\s*\(|Mixin\s*\(\s*\{\s*\}\s*,)([^){]*)"
+    ).unwrap();
 
     // Collect Lua files across every branch in priority order. Retail dirs listed
     // first win the first-writer-wins fold for any method defined in multiple branches.
+    // The first branch's files are `lua_files[..first_branch_files]`.
     let mut lua_files = Vec::new();
-    for dir in ui_source_dirs {
+    let mut first_branch_files = 0;
+    for (i, dir) in ui_source_dirs.iter().enumerate() {
         let interface_dir = dir.join("Interface");
         if interface_dir.is_dir() {
             collect_lua_paths(&interface_dir, &mut lua_files);
+        }
+        if i == 0 {
+            first_branch_files = lua_files.len();
         }
     }
     if lua_files.is_empty() {
@@ -978,10 +995,26 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
     }
 
     // Scan each file into a local map in parallel, then fold with the same
-    // dedup semantics (rayon preserves path order in collect).
-    let partials: Vec<HashMap<String, UtilTableInfo>> = lua_files.par_iter().map(|path| {
+    // dedup semantics (rayon preserves path order in collect). Each file also
+    // yields its tables' mixin parents.
+    type Partial = (HashMap<String, UtilTableInfo>, Vec<(String, Vec<String>)>);
+    let partials: Vec<Partial> = lua_files.par_iter().map(|path| {
         let mut tables: HashMap<String, UtilTableInfo> = HashMap::default();
-        let Ok(content) = std::fs::read_to_string(path) else { return tables };
+        let mut parents = Vec::new();
+        let Ok(content) = std::fs::read_to_string(path) else { return (tables, parents) };
+
+        for cap in mixin_parents_re.captures_iter(&content) {
+            // Global mixins only (capitalized, as `Table` is): never a local table.
+            let mixins: Vec<String> = cap[2].split(',')
+                .map(str::trim)
+                .filter(|m| m.starts_with(|c: char| c.is_ascii_uppercase())
+                    && m.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                .map(str::to_string)
+                .collect();
+            if !mixins.is_empty() {
+                parents.push((cap[1].to_string(), mixins));
+            }
+        }
 
         for cap in dot_func_re.captures_iter(&content) {
             let table_name = cap.get(1).unwrap().as_str();
@@ -1031,8 +1064,40 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
             }
         }
 
-        tables
+        (tables, parents)
     }).collect();
+
+    // The first branch's mixin parents, and the method names each of its tables defines.
+    let mut first_parents: HashMap<String, Vec<String>> = HashMap::default();
+    let mut first_methods: HashMap<String, HashSet<String>> = HashMap::default();
+    for (file_tables, file_parents) in &partials[..first_branch_files] {
+        for (name, mixins) in file_parents {
+            let list = first_parents.entry(name.clone()).or_default();
+            for mixin in mixins {
+                if !list.contains(mixin) {
+                    list.push(mixin.clone());
+                }
+            }
+        }
+        for (name, info) in file_tables {
+            first_methods.entry(name.clone()).or_default().extend(info.methods.iter().map(|m| m.name.clone()));
+        }
+    }
+    // Whether the first branch's `table` gets `method` from a mixin it is built from.
+    let inherited_in_first_branch = |table: &str, method: &str| -> bool {
+        let mut visited: HashSet<&str> = HashSet::from_iter([table]);
+        let mut stack: Vec<&str> = first_parents.get(table).into_iter().flatten().map(String::as_str).collect();
+        while let Some(mixin) = stack.pop() {
+            if !visited.insert(mixin) {
+                continue;
+            }
+            if first_methods.get(mixin).is_some_and(|methods| methods.contains(method)) {
+                return true;
+            }
+            stack.extend(first_parents.get(mixin).into_iter().flatten().map(String::as_str));
+        }
+        false
+    };
 
     let mut tables: HashMap<String, UtilTableInfo> = HashMap::default();
     // Persistent seen-sets per table name: track which (name, is_method) pairs and
@@ -1040,7 +1105,8 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
     // Avoids O(n²) linear scans of the accumulated Vec on each insert.
     let mut seen_methods: HashMap<String, HashSet<(String, bool)>> = HashMap::default();
     let mut seen_closures: HashMap<String, HashSet<String>> = HashMap::default();
-    for partial in partials {
+    for (i, (partial, _)) in partials.into_iter().enumerate() {
+        let later_branch = i >= first_branch_files;
         for (table_name, src) in partial {
             let info = tables.entry(table_name.clone()).or_default();
             // OR-merge: a table with colon methods in ANY branch becomes a mixin.
@@ -1053,9 +1119,18 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
             // — it is new behavior introduced in the fold.)
             let methods_seen = seen_methods.entry(table_name.clone()).or_default();
             for m in src.methods {
-                if methods_seen.insert((m.name.clone(), m.is_method)) {
-                    info.methods.push(m);
+                let key = (m.name.clone(), m.is_method);
+                if methods_seen.contains(&key) {
+                    continue;
                 }
+                if later_branch && inherited_in_first_branch(&table_name, &m.name) {
+                    if info.parents.is_empty() {
+                        info.parents = first_parents[&table_name].clone();
+                    }
+                    continue;
+                }
+                methods_seen.insert(key);
+                info.methods.push(m);
             }
             // Cross-file dedup: first file that defines a factory closure wins.
             let closures_seen = seen_closures.entry(table_name).or_default();
@@ -1067,8 +1142,9 @@ pub(in crate::stub_gen) fn scan_framexml_utility_tables(ui_source_dirs: &[&Path]
         }
     }
 
-    // Prune tables with no methods and no factory closures.
-    tables.retain(|_, info| !info.methods.is_empty() || !info.factory_closures.is_empty());
+    // Prune tables with no methods and no factory closures. A table whose methods
+    // were all left out for its parents to provide is kept, for its class to declare them.
+    tables.retain(|_, info| !info.methods.is_empty() || !info.factory_closures.is_empty() || !info.parents.is_empty());
 
     tables
 }

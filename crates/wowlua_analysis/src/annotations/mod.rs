@@ -642,6 +642,22 @@ pub struct OnLoadScripts {
 }
 
 impl ClassDecl {
+    /// Take `other`'s definition site for each field this declaration doesn't
+    /// locate yet. A field's range and path come from the same declaration: one
+    /// this declaration already locates keeps its own path (`def_path`, unless
+    /// `field_paths` names another file), never `other`'s file around this
+    /// declaration's offsets.
+    pub fn merge_field_sites(&mut self, other: &ClassDecl) {
+        for (name, &range) in &other.field_ranges {
+            if self.field_ranges.contains_key(name) {
+                continue;
+            }
+            let Some(path) = other.field_paths.get(name).or(other.def_path.as_ref()) else { continue };
+            self.field_ranges.insert(name.clone(), range);
+            self.field_paths.insert(name.clone(), path.clone());
+        }
+    }
+
     /// Turn the string-literal call this declaration is assigned from into the
     /// fields its equivalent table constructor would contribute, when the callee
     /// is `@returns-enum` (its name chain is in `returns_enum_paths`): one `number`

@@ -1364,6 +1364,19 @@ _tdp:Insert("hello")
 _dp:GetSize()
 --  ^ hover: (method) function DataProviderMixin:GetSize()
 
+-- A mixin method classic defines on the class itself but retail inherits from a
+-- mixin the class is built from (`VignettePinMixin = CreateFromMixins(…,
+-- VignettePinBaseMixin)`) goes to the inherited definition in the annotated
+-- FrameXML, not to a parentless copy in the generated utility stubs.
+local _onEnter = VignettePinMixin.OnMouseEnter
+--                                ^ def: external vendor/Annotations/FrameXML/Annotations/AddOns/Blizzard_SharedMapDataProviders/VignetteDataProvider.lua.annotated.lua  defs: 1
+
+-- A mixin whose only classic method retail inherits keeps its class, which declares
+-- the mixins it is built from: retail's `ActionButtonBindingHighlightCallbackRegistry
+-- = CreateFromMixins(CallbackRegistryMixin)` has no `@class` of its own.
+local _registerWithHandle = ActionButtonBindingHighlightCallbackRegistry.RegisterCallbackWithHandle
+--                                                                       ^ def: external overrides/CallbackRegistryMixin.lua  defs: 1
+
 -- Return type with unresolved tremove result should not collapse to nil.
 -- When a function has `return nil` in one branch and `return result` where
 -- result's type is unresolved in another, the return type should include

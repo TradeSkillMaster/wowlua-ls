@@ -136,12 +136,7 @@ pub(super) fn merge_defclass_into_overlays(
                 for (k, v) in &decl.field_built_names {
                     existing.field_built_names.entry(k.clone()).or_insert_with(|| v.clone());
                 }
-                for (name, range) in &decl.field_ranges {
-                    existing.field_ranges.entry(name.clone()).or_insert(*range);
-                }
-                for (name, path) in &decl.field_paths {
-                    existing.field_paths.entry(name.clone()).or_insert_with(|| path.clone());
-                }
+                existing.merge_field_sites(decl);
             }
         } else {
             ws_classes.push(decl.clone());

@@ -3086,6 +3086,37 @@ fn typed_field_instance_gotodef() {
     }
 }
 
+// A field both a Lua `@class` and an XML frame of the same name declare goes to the
+// `@field`, in the Lua file: the XML class merges into the Lua one, and the field
+// kept the `@field`'s offset but took the XML file's path, landing past the end of
+// the XML. A field only the XML declares goes to its element in the XML.
+#[test]
+fn xml_annotated_class_gotodef() {
+    let dir = "tests/xml-annotated-class";
+    let user_text = std::fs::read_to_string(format!("{dir}/user.lua")).unwrap();
+    let pre_globals = crossfile_pre_globals_with_stubs(dir);
+    let tree = wowlua_ls::syntax::parser::parse(&user_text);
+    let mut analysis = Analysis::new_with_tree(&tree, Arc::clone(&pre_globals), AnalysisConfig::default());
+    analysis.resolve_types();
+    let result = analysis.into_result();
+    for (read, file, site) in [
+        ("AnnotatedPanel.Content", "panel.lua", "---@field Content"),
+        ("AnnotatedPanel.CloseButton", "frames.xml", r#"<Button parentKey="CloseButton" />"#),
+    ] {
+        let offset = (user_text.find(read).unwrap() + "AnnotatedPanel.".len()) as u32;
+        let Some(DefinitionResult::External(loc)) = result.definition_at(&tree, offset) else {
+            panic!("expected an external definition for `{read}`");
+        };
+        assert!(loc.path.ends_with(file), "wrong file for `{read}`: {:?}", loc.path);
+        let text = std::fs::read_to_string(format!("{dir}/{file}")).unwrap();
+        let site_start = text.find(site).unwrap();
+        assert!(
+            (site_start..=site_start + site.len()).contains(&(loc.start as usize)),
+            "wrong site for `{read}`: offset {} in {file}", loc.start,
+        );
+    }
+}
+
 #[test]
 fn crossfile_include() {
     // Test :Include("ClassName") resolves to the class type
