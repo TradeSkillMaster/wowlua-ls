@@ -2,9 +2,11 @@ mod main_loop;
 mod folding_range;
 mod on_type;
 mod selection_range;
+mod offset_map;
 pub mod diagnostics;
 pub mod uri;
 
+pub use offset_map::OffsetMap;
 pub use main_loop::start_ls;
 pub use main_loop::set_release_memory_hook;
 pub use main_loop::scan_workspace;
@@ -22,9 +24,10 @@ pub use main_loop::ConfigEditContext;
 /// The version reported by `--version`, the startup log, and `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Wraps `LinePositions` to clamp out-of-bounds offsets instead of panicking.
-/// This prevents crashes when analysis offsets are stale (from a previous,
-/// longer document version) but `LinePositions` was built from the current text.
+/// Wraps `LinePositions` to fit offsets to the text instead of panicking. An offset
+/// computed from another version of the text — a stale analysis, or a location in a
+/// file edited since — can fall past its end or inside a multi-byte character; it
+/// converts as the nearest character start at or before it, within the text.
 pub struct SafeLinePositions<'a> {
     inner: line_numbers::LinePositions,
     len: usize,
@@ -50,24 +53,35 @@ impl<'a> SafeLinePositions<'a> {
         }
     }
 
-    pub fn line_col(&self, offset: usize) -> (line_numbers::LineNumber, usize) {
+    /// The text these positions index.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// `offset` fitted to the text: clamped to its end, then moved back to the start
+    /// of the character it falls inside.
+    fn fit(&self, offset: usize) -> usize {
         if offset > self.len {
             log::debug!("clamping stale offset {} to text len {}", offset, self.len);
         }
-        self.inner.from_offset(offset.min(self.len))
+        self.text.floor_char_boundary(offset)
+    }
+
+    pub fn line_col(&self, offset: usize) -> (line_numbers::LineNumber, usize) {
+        self.inner.from_offset(self.fit(offset))
     }
 
     /// Convert a byte offset to an LSP `Position` using the negotiated encoding.
     pub fn lsp_position(&self, offset: usize, utf8: bool) -> lsp_types::Position {
-        let (line, byte_col) = self.line_col(offset);
+        let offset = self.fit(offset);
+        let (line, byte_col) = self.inner.from_offset(offset);
         let character = if utf8 {
             byte_col as u32
         } else {
             // The column counts bytes from the line start, so the line's text
-            // before the position ends at the (clamped) offset. Slicing it directly
-            // keeps this O(column) rather than rescanning every earlier line.
-            let end = offset.min(self.len);
-            self.text[end - byte_col..end].encode_utf16().count() as u32
+            // before the position ends at the offset. Slicing it directly keeps
+            // this O(column) rather than rescanning every earlier line.
+            self.text[offset - byte_col..offset].encode_utf16().count() as u32
         };
         lsp_types::Position { line: line.0, character }
     }
@@ -86,11 +100,9 @@ impl<'a> SafeLinePositions<'a> {
         if utf8 {
             byte_len
         } else {
-            let end = start + byte_len as usize;
-            let clamped_end = end.min(self.len);
-            let clamped_start = start.min(clamped_end);
-            let slice = &self.text[clamped_start..clamped_end];
-            slice.encode_utf16().count() as u32
+            let end = self.fit(start.saturating_add(byte_len as usize));
+            let start = self.fit(start).min(end);
+            self.text[start..end].encode_utf16().count() as u32
         }
     }
 }
@@ -147,5 +159,35 @@ mod tests {
             };
             assert_eq!(numbers.lsp_position(offset, false), expected, "offset {offset}");
         }
+    }
+
+    /// An offset computed from another version of the text can land inside a
+    /// multi-byte character or past the end. Every conversion takes it as the start
+    /// of that character, or the end, instead of panicking.
+    #[test]
+    fn offsets_that_do_not_fit_the_text_convert_without_panicking() {
+        let text = "-- Описание é\nlocal 日本 = \"😀\"\n";
+        let numbers = SafeLinePositions::new(text);
+        let char_start = |offset: usize| (0..=offset).rev().find(|&o| text.is_char_boundary(o)).unwrap();
+        for offset in 0..=text.len() + 4 {
+            let fitted = char_start(offset.min(text.len()));
+            for utf8 in [false, true] {
+                assert_eq!(numbers.lsp_position(offset, utf8), numbers.lsp_position(fitted, utf8), "offset {offset}");
+                let range = numbers.lsp_range(offset, offset + 3, utf8);
+                assert!(range.start <= range.end, "offset {offset}");
+            }
+            // A length counts from the fitted start to the fitted end.
+            let end = char_start((offset + 3).min(text.len()));
+            let want = text[fitted.min(end)..end].encode_utf16().count() as u32;
+            assert_eq!(numbers.lsp_length(offset, 3, false), want, "offset {offset}");
+            assert_eq!(numbers.line_col(offset), numbers.line_col(fitted), "offset {offset}");
+        }
+        // Inside `О` (2 bytes), `日` (3) and `😀` (4, two UTF-16 units).
+        let inside = |c: &str, k: usize| text.find(c).unwrap() + k;
+        assert_eq!(numbers.lsp_position(inside("О", 1), false), lsp_types::Position { line: 0, character: 3 });
+        assert_eq!(numbers.lsp_position(inside("本", 2), false), lsp_types::Position { line: 1, character: 7 });
+        assert_eq!(numbers.lsp_position(inside("😀", 3), false), lsp_types::Position { line: 1, character: 12 });
+        // From inside `😀` through the closing quote: `😀"`.
+        assert_eq!(numbers.lsp_length(inside("😀", 1), 4, false), 3);
     }
 }

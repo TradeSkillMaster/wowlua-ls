@@ -321,6 +321,7 @@ pub(super) fn find_implementations_across_workspace(
     documents: &HashMap<String, Document>,
     ws: &WorkspaceState,
 ) -> Vec<Location> {
+    let mut resolver = LocationResolver::with_documents(documents);
     let mut locations = Vec::new();
     for classes in ws.ws_file_classes.values() {
         for class in classes {
@@ -329,27 +330,9 @@ pub(super) fn find_implementations_across_workspace(
                 let base = p.split('<').next().unwrap_or(p);
                 base == parent_class_name
             });
-            if !is_child { continue; }
-            let Some((start, end)) = class.def_range else { continue; };
-            let Some(path) = class.def_path.as_ref() else { continue; };
-            let Some(uri) = abs_path_to_uri(path) else { continue; };
-            // Prefer in-memory text for open documents, fall back to disk.
-            let uri_str = uri.to_string();
-            let owned_text;
-            let text = if let Some(doc) = documents.get(&uri_str) {
-                doc.text.as_str()
-            } else {
-                owned_text = match crate::syntax::read_source_file(path) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-                owned_text.as_str()
-            };
-            let numbers = crate::lsp::SafeLinePositions::new(text);
-            locations.push(Location {
-                uri,
-                range: numbers.lsp_range(start as usize, end as usize, use_utf8()),
-            });
+            if is_child && let Some(location) = scanned_declaration(&mut resolver, class, ws) {
+                locations.push(location);
+            }
         }
     }
     locations
@@ -396,12 +379,13 @@ impl<'a> TypeHierarchyItems<'a> {
 
     fn item(&mut self, class_name: &str) -> Option<TypeHierarchyItem> {
         let location = if let Some(class) = self.ws_classes.get(class_name) {
-            self.locations.resolve(&declaration_location(class)?)?
+            scanned_declaration(&mut self.locations, class, self.ws)?
         } else {
-            let stub = self.stub_classes.get(class_name).and_then(|class| declaration_location(class));
-            match stub.and_then(|loc| self.locations.resolve(&loc)) {
+            let stub = self.stub_classes.get(class_name)
+                .and_then(|class| scanned_declaration(&mut self.locations, class, self.ws));
+            match stub {
                 Some(location) => location,
-                None => self.locations.resolve(self.ws.pre_globals.class_locations.get(class_name)?)?,
+                None => self.locations.resolve(self.ws.pre_globals.class_locations.get(class_name)?, &self.ws.pre_globals)?,
             }
         };
         Some(TypeHierarchyItem {
@@ -417,10 +401,11 @@ impl<'a> TypeHierarchyItems<'a> {
     }
 }
 
-/// Where a class's `@class` declaration is, when the scan recorded it.
-fn declaration_location(class: &ClassDecl) -> Option<crate::types::ExternalLocation> {
+/// Where a class's `@class` declaration is, when the file's latest scan recorded it.
+fn scanned_declaration(locations: &mut LocationResolver, class: &ClassDecl, ws: &WorkspaceState) -> Option<Location> {
     let (start, end) = class.def_range?;
-    Some(crate::types::ExternalLocation { path: class.def_path.clone()?, start, end, ..Default::default() })
+    let path = class.def_path.as_ref()?;
+    locations.resolve_range(path, start, end, ws.ws_file_scanned_buffers.get(path).cloned())
 }
 
 /// Return the direct supertypes (parent classes) of the class identified by `item`.
@@ -539,17 +524,22 @@ pub(super) fn build_call_hierarchy_item(
 }
 
 /// A call hierarchy item for a function defined in another file: a workspace
-/// file, or a built-in stub (an embedded-file key, materialized to open it).
+/// file, or a built-in stub (an embedded-file key, materialized to open it). `loc`
+/// is where the cross-file index `index` recorded it.
 pub(super) fn build_call_hierarchy_item_for_external(
     display_name: &str,
     loc: &crate::types::ExternalLocation,
+    index: &PreResolvedGlobals,
     locations: &mut LocationResolver,
 ) -> Option<CallHierarchyItem> {
-    let location = locations.resolve(loc)?;
+    let from = index.source_texts.get(&loc.path);
+    let location = locations.resolve_range(&loc.path, loc.start, loc.end, from.clone())?;
+    // The name, as for items in the current file (see `build_call_hierarchy_item`),
+    // in the text the incoming/outgoing requests look it up in.
+    let name = if loc.name_end > loc.name_start { loc.name_start } else { loc.start };
     let data = serde_json::json!({
         "uri": location.uri.as_str(),
-        // The name, as for items in the current file (see `build_call_hierarchy_item`).
-        "offset": if loc.name_end > loc.name_start { loc.name_start } else { loc.start },
+        "offset": locations.carry_offset(&loc.path, name, from)?,
     });
     Some(CallHierarchyItem {
         name: display_name.to_string(),
@@ -789,7 +779,6 @@ pub(super) fn collect_incoming_calls(
 pub(super) fn handle_outgoing_calls(
     item: &CallHierarchyItem,
     documents: &HashMap<String, Document>,
-    ws: &WorkspaceState,
 ) -> Option<Vec<CallHierarchyOutgoingCall>> {
     let data = item.data.as_ref()?;
     let uri_str = data.get("uri")?.as_str()?;
@@ -804,7 +793,10 @@ pub(super) fn handle_outgoing_calls(
     let outgoing = analysis.outgoing_calls_from_function(func_idx);
 
     let numbers = crate::lsp::SafeLinePositions::new(doc.text.as_str());
-    let mut locations = LocationResolver::default();
+    let mut locations = LocationResolver::with_documents(documents);
+    // The index the analysis resolved the calls against, whose function indices
+    // `outgoing` holds.
+    let index = &analysis.ir.ext;
     let mut results: Vec<CallHierarchyOutgoingCall> = Vec::new();
 
     for call in &outgoing {
@@ -816,8 +808,8 @@ pub(super) fn handle_outgoing_calls(
             .collect();
 
         let target_item = if call.func_idx.is_external() {
-            ws.pre_globals.function_locations.get(&call.func_idx)
-                .and_then(|loc| build_call_hierarchy_item_for_external(&call.name, loc, &mut locations))
+            index.function_locations.get(&call.func_idx)
+                .and_then(|loc| build_call_hierarchy_item_for_external(&call.name, loc, index, &mut locations))
         } else {
             build_call_hierarchy_item(analysis, call.func_idx, &call.name, &uri, &doc.text, Some(tree))
         };
@@ -872,11 +864,21 @@ pub(super) fn resolve_ext_symbol_to_function(
 }
 
 /// Search workspace symbols by name query. Returns matching `SymbolInformation`
-/// entries for global functions, variables, `@class` declarations, and class methods.
-/// Used by the `workspace/symbol` LSP handler and exposed for testing.
+/// entries for global functions, variables, `@class` declarations, and class methods,
+/// located in each file's content on disk. Exposed for testing; the `workspace/symbol`
+/// handler locates them in open documents' text ([`workspace_symbols`]).
 pub fn search_workspace_symbols(
     query: &str,
     pre: &PreResolvedGlobals,
+) -> Vec<SymbolInformation> {
+    workspace_symbols(query, pre, &mut LocationResolver::default())
+}
+
+/// [`search_workspace_symbols`], locating the symbols with `locations`.
+pub(super) fn workspace_symbols(
+    query: &str,
+    pre: &PreResolvedGlobals,
+    locations: &mut LocationResolver,
 ) -> Vec<SymbolInformation> {
     use crate::types::{Expr, SymbolIdentifier, ValueType};
 
@@ -885,19 +887,9 @@ pub fn search_workspace_symbols(
     let mut results: Vec<SymbolInformation> = Vec::new();
     const LIMIT: usize = 200;
 
-    let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::default();
-    let loc_to_lsp = |loc: &crate::types::ExternalLocation,
-                      cache: &mut HashMap<PathBuf, Option<String>>| -> Option<Location> {
+    let mut loc_to_lsp = |loc: &crate::types::ExternalLocation| -> Option<Location> {
         if !loc.path.is_absolute() { return None; }
-        let text = cache.entry(loc.path.clone()).or_insert_with(|| {
-            crate::syntax::read_source_file(&loc.path).ok()
-        });
-        let text = text.as_ref()?;
-        let numbers = crate::lsp::SafeLinePositions::new(text);
-        Some(Location {
-            uri: abs_path_to_uri(&loc.path)?,
-            range: numbers.lsp_range(loc.start as usize, loc.end as usize, use_utf8()),
-        })
+        locations.resolve(loc, pre)
     };
 
     let mut seen_class_names: HashSet<String> = HashSet::default();
@@ -926,7 +918,7 @@ pub fn search_workspace_symbols(
             _ => SymbolKind::VARIABLE,
         };
 
-        let Some(location) = loc_to_lsp(loc, &mut text_cache) else { continue };
+        let Some(location) = loc_to_lsp(loc) else { continue };
 
         #[allow(deprecated)]
         results.push(SymbolInformation {
@@ -946,7 +938,7 @@ pub fn search_workspace_symbols(
         if !class_name.to_lowercase().contains(&query_lower) { continue; }
         let Some(loc) = pre.class_locations.get(class_name) else { continue; };
         if !loc.path.is_absolute() { continue; }
-        let Some(location) = loc_to_lsp(loc, &mut text_cache) else { continue };
+        let Some(location) = loc_to_lsp(loc) else { continue };
 
         #[allow(deprecated)]
         results.push(SymbolInformation {
@@ -983,7 +975,7 @@ pub fn search_workspace_symbols(
             }
             let Some(loc) = field_locs.get(field_name) else { continue };
             if !loc.path.is_absolute() { continue; }
-            let Some(location) = loc_to_lsp(loc, &mut text_cache) else { continue };
+            let Some(location) = loc_to_lsp(loc) else { continue };
 
             #[allow(deprecated)]
             results.push(SymbolInformation {
@@ -999,72 +991,6 @@ pub fn search_workspace_symbols(
 
     results.sort_by(|a, b| a.name.cmp(&b.name));
     results
-}
-
-/// Resolve an external definition location to an LSP `Location` (see
-/// [`LocationResolver`]). Drives the go-to-definition / go-to-type-definition
-/// responses.
-pub(super) fn resolve_external_location(loc: &crate::types::ExternalLocation) -> Option<Location> {
-    LocationResolver::default().resolve(loc)
-}
-
-/// Resolves source locations to LSP `Location`s, loading each file and building
-/// its line index once. One request can resolve thousands of locations in the
-/// same multi-megabyte stub file (the subtypes of `Frame`), so doing that per
-/// location would stall the main loop.
-#[derive(Default)]
-pub(super) struct LocationResolver<'a> {
-    /// Open documents, whose live text is read in place of the file on disk.
-    documents: Option<&'a HashMap<String, Document>>,
-    files: HashMap<PathBuf, Option<(lsp_types::Uri, crate::lsp::SafeLinePositions<'a>)>>,
-}
-
-impl<'a> LocationResolver<'a> {
-    pub(super) fn with_documents(documents: &'a HashMap<String, Document>) -> Self {
-        Self { documents: Some(documents), files: HashMap::default() }
-    }
-
-    pub(super) fn resolve(&mut self, loc: &crate::types::ExternalLocation) -> Option<Location> {
-        if !self.files.contains_key(&loc.path) {
-            let file = load_source_file(&loc.path, self.documents);
-            self.files.insert(loc.path.clone(), file);
-        }
-        let (uri, numbers) = self.files[&loc.path].as_ref()?;
-        Some(Location {
-            uri: uri.clone(),
-            range: numbers.lsp_range(loc.start as usize, loc.end as usize, use_utf8()),
-        })
-    }
-}
-
-/// A source file's URI and line index: an open document's live text, else the
-/// file on disk (a workspace file, or the stubs checkout in dev mode), else the
-/// embedded stub content keyed by `path`, materialized to a deterministic path so
-/// the editor can open it. That defaults to a temp dir; the JetBrains plugin
-/// redirects it (via `WOWLUA_LS_STUB_DIR`) to a directory it watches and loads
-/// into the VFS so IntelliJ can navigate in.
-fn load_source_file<'a>(
-    path: &Path,
-    documents: Option<&'a HashMap<String, Document>>,
-) -> Option<(lsp_types::Uri, crate::lsp::SafeLinePositions<'a>)> {
-    if let Some(documents) = documents
-        && let Some(uri) = abs_path_to_uri(path)
-        && let Some(doc) = documents.get(uri.as_str())
-    {
-        return Some((uri, crate::lsp::SafeLinePositions::new(&doc.text)));
-    }
-    if path.exists() {
-        let text = crate::syntax::read_source_file(path).ok()?;
-        return Some((abs_path_to_uri(path)?, crate::lsp::SafeLinePositions::owned(text)));
-    }
-    let rel_key = path.to_string_lossy();
-    let content: &'static str = stub_file_contents().get(rel_key.as_ref())?;
-    let tmp_dir = crate::lsp::stub_materialize_dir();
-    // Best-effort: fall back to the computed path even if the write failed, so
-    // an editor that already has the file (or a later retry) can still open it.
-    let tmp_path = materialize_stub_file(&tmp_dir, &rel_key, content)
-        .unwrap_or_else(|_| tmp_dir.join(&*rel_key));
-    Some((abs_path_to_uri(&tmp_path)?, crate::lsp::SafeLinePositions::new(content)))
 }
 
 #[cfg(test)]

@@ -39,14 +39,17 @@ pub(super) fn folding_ranges_for_doc(doc: &Document) -> Option<Vec<FoldingRange>
 }
 
 /// Convert a list of definition results into LSP `Location`s. Local results
-/// resolve against the current document; external results against their source
-/// file (or embedded stub content). Identical `(uri, range)` pairs are
-/// deduplicated — this collapses the current file appearing both as a live local
-/// result and as a workspace-scan external result.
+/// resolve against the current document; external results, which `analysis`'s
+/// cross-file index recorded, against the text shown for their file (see
+/// [`LocationResolver`]). Identical `(uri, range)` pairs are deduplicated — this
+/// collapses the current file appearing both as a live local result and as a
+/// workspace-scan external result.
 fn definition_results_to_locations(
     defs: &[DefinitionResult],
     uri: &lsp_types::Uri,
     numbers: &crate::lsp::SafeLinePositions,
+    analysis: &AnalysisResult,
+    locations: &mut LocationResolver,
 ) -> Vec<Location> {
     let mut locs: Vec<Location> = Vec::with_capacity(defs.len());
     for def in defs {
@@ -59,7 +62,7 @@ fn definition_results_to_locations(
                     use_utf8(),
                 ),
             },
-            DefinitionResult::External(loc) => match resolve_external_location(loc) {
+            DefinitionResult::External(loc) => match locations.resolve(loc, &analysis.ir.ext) {
                 Some(l) => l,
                 None => continue,
             },
@@ -76,13 +79,15 @@ fn definition_results_to_locations(
 fn definition_results_to_response(
     defs: &[DefinitionResult],
     uri: &lsp_types::Uri,
-    doc_text: &str,
+    doc: &Document,
+    documents: &HashMap<String, Document>,
     link_support: bool,
-    tree: &SyntaxTree,
     offset: u32,
 ) -> Option<GotoDefinitionResponse> {
-    let numbers = crate::lsp::SafeLinePositions::new(doc_text);
-    let mut locs = definition_results_to_locations(defs, uri, &numbers);
+    let (tree, analysis) = (doc.tree.as_ref()?, doc.analysis.as_ref()?);
+    let numbers = crate::lsp::SafeLinePositions::new(&doc.text);
+    let mut locations = LocationResolver::with_documents(documents);
+    let mut locs = definition_results_to_locations(defs, uri, &numbers, analysis, &mut locations);
     if locs.is_empty() {
         return None;
     }
@@ -161,7 +166,7 @@ pub(super) fn lua_hover(
                 (uri.clone(), text.as_bytes()[..start].iter().filter(|&&b| b == b'\n').count() as u32)
             }
             DefinitionResult::External(loc) => {
-                let location = resolver.resolve(loc)?;
+                let location = resolver.resolve(loc, &analysis.ir.ext)?;
                 (location.uri, location.range.start.line)
             }
         };
@@ -221,9 +226,11 @@ fn build_code_lenses(
     tree: &SyntaxTree,
     analysis: &AnalysisResult,
     doc_text: &str,
+    documents: &HashMap<String, Document>,
     cl_config: &crate::types::CodeLensConfig,
 ) -> Vec<CodeLens> {
     let numbers = crate::lsp::SafeLinePositions::new(doc_text);
+    let mut locations = LocationResolver::with_documents(documents);
     let mut lenses = Vec::new();
 
     // "N usages" lenses (unresolved — resolved via codeLens/resolve)
@@ -267,7 +274,7 @@ fn build_code_lenses(
                     // clients navigate via a built-in "go to locations" action rather than
                     // re-issuing a definition request (LSP4IJ's request API is
                     // @ApiStatus.Internal).
-                    let locations = definition_results_to_locations(parent_defs, uri, &numbers);
+                    let locations = definition_results_to_locations(parent_defs, uri, &numbers, analysis, &mut locations);
                     let args = vec![
                         serde_json::to_value(uri.to_string()).unwrap(),
                         serde_json::to_value(range.start).unwrap(),
@@ -392,7 +399,7 @@ pub(super) fn ensure_stub_doc_analyzed(
         // No tracked document. If this is a stub path the editor navigated into
         // without a `didOpen` (see the doc comment), materialize a read-only
         // document from the stub file on disk — written by
-        // `resolve_external_location` during the prior go-to-def that brought
+        // `LocationResolver` during the prior go-to-def that brought
         // the user here — and analyze it so nested navigation resolves. Only
         // stub paths qualify, and stub files never publish diagnostics, so
         // there is nothing to send afterwards.
@@ -522,9 +529,10 @@ pub(super) fn handle_request(
                     return;
                 }
                 let link = client.definition_link_support;
-                let result = with_doc_at_position(documents, &uri, position, |doc, tree, analysis, offset| {
+                let docs: &HashMap<String, Document> = documents;
+                let result = with_doc_at_position(docs, &uri, position, |doc, tree, analysis, offset| {
                     let defs = analysis.definitions_at(tree, offset);
-                    definition_results_to_response(&defs, &uri, doc.text.as_str(), link, tree, offset)
+                    definition_results_to_response(&defs, &uri, doc, docs, link, offset)
                 }).unwrap_or(GotoDefinitionResponse::Array(Vec::new()));
                 send_response(connection, id, &result);
             }
@@ -534,9 +542,10 @@ pub(super) fn handle_request(
                 let uri = params.text_document_position_params.text_document.uri;
                 let position = params.text_document_position_params.position;
                 let link = client.type_definition_link_support;
-                let result = with_doc_at_position(documents, &uri, position, |doc, tree, analysis, offset| {
+                let docs: &HashMap<String, Document> = documents;
+                let result = with_doc_at_position(docs, &uri, position, |doc, tree, analysis, offset| {
                     let defs = analysis.type_definitions_at(tree, offset);
-                    definition_results_to_response(&defs, &uri, doc.text.as_str(), link, tree, offset)
+                    definition_results_to_response(&defs, &uri, doc, docs, link, offset)
                 }).unwrap_or(GotoDefinitionResponse::Array(Vec::new()));
                 send_response(connection, id, &result);
             }
@@ -963,7 +972,7 @@ pub(super) fn handle_request(
         }
         "callHierarchy/outgoingCalls" => {
             if let Ok((id, params)) = cast_req::<request::CallHierarchyOutgoingCalls>(req) {
-                let result = handle_outgoing_calls(&params.item, documents, ws);
+                let result = handle_outgoing_calls(&params.item, documents);
                 send_response(connection, id, &result);
             }
         }
@@ -1080,7 +1089,7 @@ pub(super) fn handle_request(
         }
         "workspace/symbol" => {
             if let Ok((id, params)) = cast_req::<request::WorkspaceSymbolRequest>(req) {
-                let result = handle_workspace_symbol(&params.query, ws);
+                let result = handle_workspace_symbol(&params.query, documents, ws);
                 send_response(connection, id, &result);
             }
         }
@@ -1106,7 +1115,7 @@ pub(super) fn handle_request(
                     .and_then(|doc| {
                         let tree = doc.tree.as_ref()?;
                         let analysis = doc.analysis.as_ref()?;
-                        Some(build_code_lenses(&uri, tree, analysis, doc.text.as_str(), &cl_config))
+                        Some(build_code_lenses(&uri, tree, analysis, doc.text.as_str(), documents, &cl_config))
                     });
                 send_response(connection, id, &result);
             }
@@ -1514,6 +1523,7 @@ pub(super) fn handle_notification(
                         let tree = parse_lua(&text);
                         let root = crate::syntax::SyntaxNode::new_root(&tree);
                         rebuilt = maybe_rebuild_workspace(&uri, root, ws).is_rebuild();
+                        record_opened_source(ws, &file_path);
                         // Other files took this file from its saved content, or from the
                         // disk a close reverted them to (IntelliJ reopens a closed tab's
                         // unsaved edits): a buffer that differs replaces what they harvested.
@@ -1679,12 +1689,24 @@ pub(super) fn handle_notification(
                     {
                         let saved = saved_text(path);
                         let hash = content_hash(&saved);
-                        if edited || content_hash(doc.pending_text.as_ref().unwrap_or(&doc.text)) != hash {
+                        let buffer = doc.pending_text.as_ref().unwrap_or(&doc.text);
+                        if edited || content_hash(buffer) != hash {
                             let files = [(uri.clone(), path.clone(), parse_lua(&saved))];
                             reconcile_closed_files(&files, documents, ws, client);
                             let [(_, _, tree)] = files;
                             Some(tree)
                         } else {
+                            // The same content in other line endings (IntelliJ holds a
+                            // CRLF file with LF line breaks): nothing other files read
+                            // changes, but the positions its scan recorded are offsets
+                            // into the buffer, which the next rebuild would read against
+                            // the disk. Take them from the disk.
+                            if *buffer != saved {
+                                let tree = parse_lua(&saved);
+                                if update_file_scan(&uri, crate::syntax::SyntaxNode::new_root(&tree), ws).is_rebuild() {
+                                    rebuild_and_redirty(documents, ws, client);
+                                }
+                            }
                             ws.closed_file_hashes.insert(path.clone(), hash);
                             None
                         }
@@ -2184,9 +2206,11 @@ pub(super) fn try_batch_analyze(
 
 pub(super) fn handle_workspace_symbol(
     query: &str,
+    documents: &HashMap<String, Document>,
     ws: &WorkspaceState,
 ) -> Option<WorkspaceSymbolResponse> {
-    Some(WorkspaceSymbolResponse::Flat(search_workspace_symbols(query, &ws.pre_globals)))
+    let mut locations = LocationResolver::with_documents(documents);
+    Some(WorkspaceSymbolResponse::Flat(workspace_symbols(query, &ws.pre_globals, &mut locations)))
 }
 
 #[cfg(test)]
@@ -2276,7 +2300,7 @@ function Dog:GetName() return \"d\" end
             implementations: false,
             overrides: true,
         };
-        let lenses = build_code_lenses(&uri, &tree, &result, text, &cl_config);
+        let lenses = build_code_lenses(&uri, &tree, &result, text, &HashMap::default(), &cl_config);
 
         let cmd = lenses
             .iter()
@@ -2314,8 +2338,14 @@ mod definition_response_tests {
     #[test]
     fn link_support_toggles_location_link_vs_location() {
         let uri = lsp_types::Uri::from_str("file:///test.lua").unwrap();
-        let doc = "print(Thingy)\n";
-        let tree = parse_lua(doc);
+        let text = "print(Thingy)\n";
+        let (tree, analysis) = analyze_lua(&uri, text, &Arc::new(PreResolvedGlobals::empty()), &Default::default());
+        let doc = &Document {
+            text: text.to_string(), pending_text: None, tree: Some(tree), analysis: Some(analysis), toc: None,
+            plugin_diags: Vec::new(), dirty: false, ws_generation: 0, pending_line_delta: None,
+            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+        };
+        let docs = &HashMap::default();
         let offset = 6; // caret on `Thingy`
         // The origin is computed from the tree at `offset` — the `Thingy` token.
         let want_origin = Some(Range {
@@ -2326,7 +2356,7 @@ mod definition_response_tests {
         let defs = vec![local_def(0, 5), local_def(6, 12)];
 
         // linkSupport on → Link, origin on every entry, target ranges paired.
-        match definition_results_to_response(&defs, &uri, doc, true, &tree, offset) {
+        match definition_results_to_response(&defs, &uri, doc, docs, true, offset) {
             Some(GotoDefinitionResponse::Link(links)) => {
                 assert_eq!(links.len(), 2);
                 assert!(links.iter().all(|l| l.origin_selection_range == want_origin));
@@ -2335,22 +2365,22 @@ mod definition_response_tests {
             other => panic!("expected Link, got {other:?}"),
         }
         // linkSupport on, single def → still a one-element Link.
-        match definition_results_to_response(&defs[..1], &uri, doc, true, &tree, offset) {
+        match definition_results_to_response(&defs[..1], &uri, doc, docs, true, offset) {
             Some(GotoDefinitionResponse::Link(links)) => assert_eq!(links.len(), 1),
             other => panic!("expected Link, got {other:?}"),
         }
         // linkSupport off → legacy Array for many, Scalar for one.
-        match definition_results_to_response(&defs, &uri, doc, false, &tree, offset) {
+        match definition_results_to_response(&defs, &uri, doc, docs, false, offset) {
             Some(GotoDefinitionResponse::Array(locs)) => assert_eq!(locs.len(), 2),
             other => panic!("expected Array, got {other:?}"),
         }
-        match definition_results_to_response(&defs[..1], &uri, doc, false, &tree, offset) {
+        match definition_results_to_response(&defs[..1], &uri, doc, docs, false, offset) {
             Some(GotoDefinitionResponse::Scalar(_)) => {}
             other => panic!("expected Scalar, got {other:?}"),
         }
         // No defs → None regardless of link support.
-        assert!(definition_results_to_response(&[], &uri, doc, true, &tree, offset).is_none());
-        assert!(definition_results_to_response(&[], &uri, doc, false, &tree, offset).is_none());
+        assert!(definition_results_to_response(&[], &uri, doc, docs, true, offset).is_none());
+        assert!(definition_results_to_response(&[], &uri, doc, docs, false, offset).is_none());
     }
 
     // `origin_selection_range` returns the identifier token under the caret,

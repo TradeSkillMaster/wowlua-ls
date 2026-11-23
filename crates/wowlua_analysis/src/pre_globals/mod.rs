@@ -571,6 +571,11 @@ pub struct PreResolvedGlobals {
     /// `#[serde(skip)]` (runtime only).
     #[serde(skip)]
     pub document_overrides: std::sync::Arc<std::sync::RwLock<HashMap<PathBuf, String>>>,
+    /// The text this index's positions in a workspace file are byte offsets into,
+    /// for the files an editor has had open since it was built (see
+    /// [`SourceTexts`]). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub source_texts: SourceTexts,
     /// Per-file project configuration, used by the deferred harvester to
     /// construct the correct `AnalysisConfig` for the defining file (respecting
     /// `correlated_return_overloads`, `backward_param_types`, etc.).
@@ -579,6 +584,50 @@ pub struct PreResolvedGlobals {
     pub project_configs: Option<std::sync::Arc<crate::config::ProjectConfigs>>,
     // Stub file contents are loaded lazily from a separate blob
     // (`precomputed-files.bin.zst`) via `stub_file_contents()` in main_loop.rs.
+}
+
+/// The text an index's positions in each workspace file are byte offsets into,
+/// where that isn't the file's content on disk: a file open in an editor was
+/// scanned from its buffer. Positions in a file scanned from disk and opened since
+/// index the content it had when it was opened, recorded then — later saves change
+/// the disk but not the index. Any other file's positions index its content on
+/// disk. Interior-mutable, so opening a file records it in the index already built.
+#[derive(Default)]
+pub struct SourceTexts(std::sync::RwLock<HashMap<PathBuf, std::sync::Arc<str>>>);
+
+impl SourceTexts {
+    /// The buffers the index's open files were scanned from.
+    pub fn new(buffers: HashMap<PathBuf, std::sync::Arc<str>>) -> Self {
+        Self(std::sync::RwLock::new(buffers))
+    }
+
+    /// The files a text is recorded for.
+    pub fn paths(&self) -> HashSet<PathBuf> {
+        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect()
+    }
+
+    /// The text `path`'s positions index, unless that's its content on disk.
+    pub fn get(&self, path: &Path) -> Option<std::sync::Arc<str>> {
+        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(path).cloned()
+    }
+
+    /// Record `text` as what `path`'s positions index, unless something is already
+    /// recorded for it.
+    pub fn record(&self, path: &Path, text: impl FnOnce() -> Option<std::sync::Arc<str>>) {
+        let mut texts = self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !texts.contains_key(path)
+            && let Some(text) = text()
+        {
+            texts.insert(path.to_path_buf(), text);
+        }
+    }
+}
+
+impl std::fmt::Debug for SourceTexts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let texts = self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_set().entries(texts.keys()).finish()
+    }
 }
 
 /// The top-level field name an addon-namespace global contributes to the ns
@@ -2798,7 +2847,7 @@ impl BuildContext {
                         if let Some(source_path) = &g.source_path {
                             self.function_locations.insert(func_idx, ExternalLocation {
                                 path: source_path.clone(), start: g.def_start, end: g.def_end,
-                                name_start: g.name_start, name_end: g.name_end,
+                                name_start: g.name_start, name_end: g.name_end, ..Default::default()
                             });
                             shared::register_deferred_sig(g, func_idx, &mut self.deferred_returns, &mut self.deferred_params);
                             // A method of a call's object (`R.f = CreateFrame(…)`, `function
@@ -3155,7 +3204,7 @@ impl BuildContext {
                 if let Some(path) = &g.source_path {
                     let loc = ExternalLocation {
                         path: path.clone(), start: g.def_start, end: g.def_end,
-                        name_start: g.name_start, name_end: g.name_end,
+                        name_start: g.name_start, name_end: g.name_end, ..Default::default()
                     };
                     self.function_locations.insert(func_idx, loc.clone());
                     self.symbol_locations.insert(SymbolIndex(EXT_BASE + self.symbols.len()), loc);
@@ -3234,7 +3283,7 @@ impl BuildContext {
                 if let Some(path) = &g.source_path {
                     self.symbol_locations.insert(sym_idx, ExternalLocation {
                         path: path.clone(), start: g.def_start, end: g.def_end,
-                        name_start: g.name_start, name_end: g.name_end,
+                        name_start: g.name_start, name_end: g.name_end, ..Default::default()
                     });
                 }
             }
@@ -3683,6 +3732,7 @@ impl BuildContext {
             call_global_instances: HashMap::default(),
             slot_table_paths: Default::default(),
             document_overrides: Default::default(),
+            source_texts: Default::default(),
             project_configs: None,
         }
     }
@@ -4141,6 +4191,7 @@ impl PreResolvedGlobals {
             call_global_instances: HashMap::default(),
             slot_table_paths: Default::default(),
             document_overrides: Default::default(),
+            source_texts: Default::default(),
             project_configs: None,
         }
     }

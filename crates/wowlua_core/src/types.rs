@@ -167,6 +167,30 @@ pub struct ExternalLocation {
     pub name_start: u32,
     #[serde(default)]
     pub name_end: u32,
+    /// For a location an analysis of the file found — the definitions of the fields
+    /// a table shape lifted from a file carries ([`TableShape::field_defs`]) — the
+    /// [`text_hash`] of the text it read: an open file's buffer, else its content on
+    /// disk, at the time. The offsets index that text, not the one the cross-file
+    /// index scanned. Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub analyzed_in: Option<u64>,
+}
+
+impl ExternalLocation {
+    /// A location an analysis of the file at `path` found at `start..end` in the text
+    /// whose [`text_hash`] is `text`.
+    pub fn analyzed(path: PathBuf, start: u32, end: u32, text: u64) -> Self {
+        Self { path, start, end, name_start: start, name_end: end, analyzed_in: Some(text) }
+    }
+}
+
+/// A fingerprint of a file's text, naming the version of it a location was computed
+/// from ([`ExternalLocation::analyzed_in`]).
+pub fn text_hash(text: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write(text.as_bytes());
+    hasher.finish()
 }
 
 #[derive(Debug, Clone)]

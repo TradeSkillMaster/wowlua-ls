@@ -994,7 +994,7 @@ impl<'a> BuildOnStubsContext<'a> {
                         if let Some(source_path) = &g.source_path {
                             self.function_locations.insert(func_idx, ExternalLocation {
                                 path: source_path.clone(), start: g.def_start, end: g.def_end,
-                                name_start: g.name_start, name_end: g.name_end,
+                                name_start: g.name_start, name_end: g.name_end, ..Default::default()
                             });
                             super::shared::register_deferred_sig(g, func_idx, &mut self.deferred_returns, &mut self.deferred_params);
                             // A method of a call's object has the receiver the call gives in
@@ -1903,6 +1903,7 @@ impl<'a> BuildOnStubsContext<'a> {
             call_global_instances,
             slot_table_paths: Default::default(),
             document_overrides: Default::default(),
+            source_texts: Default::default(),
             project_configs: None,
         }
     }

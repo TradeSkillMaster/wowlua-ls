@@ -3837,9 +3837,7 @@ impl<'a> Analysis<'a> {
                 let ty = ty.widen_literals();
                 let Some(site_ty) = crate::analysis::deferred::CarriedFields::site_type(&ty, ty.clone()) else { continue };
                 let (start, end) = site.range;
-                members.add(&site.member, site_ty, || crate::types::ExternalLocation {
-                    path: path.clone(), start, end, name_start: start, name_end: end,
-                });
+                members.add(&site.member, site_ty, || crate::types::ExternalLocation::analyzed(path.clone(), start, end, self.ir.source_hash));
             }
             let carried = members.onto(own.clone(), &ext, Some(&self.ir));
             if carried == own {

@@ -166,6 +166,9 @@ pub(super) struct PreGlobalsInputs {
     addon_tables: Option<AddonTableInputs>,
     configs: Arc<crate::config::ProjectConfigs>,
     document_overrides: Arc<std::sync::RwLock<HashMap<PathBuf, String>>>,
+    /// The buffers the open files' scans read: what the index's positions in them
+    /// are offsets into.
+    scanned_buffers: HashMap<PathBuf, Arc<str>>,
 }
 
 /// What the per-addon namespace tables are built from.
@@ -194,6 +197,7 @@ impl PreGlobalsInputs {
         // documents' text it reads in preference to disk.
         pg.set_project_configs(self.configs);
         pg.set_document_overrides(self.document_overrides);
+        pg.source_texts = crate::pre_globals::SourceTexts::new(self.scanned_buffers);
         pg
     }
 }
@@ -369,6 +373,7 @@ impl WorkspaceState {
             addon_tables,
             configs: Arc::clone(&self.configs),
             document_overrides: Arc::clone(&self.document_overrides),
+            scanned_buffers: self.ws_file_scanned_buffers.clone(),
         }
     }
 

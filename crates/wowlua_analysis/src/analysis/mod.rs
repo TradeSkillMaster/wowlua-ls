@@ -959,6 +959,10 @@ pub struct Ir {
     /// The analyzed file's path, as the workspace scan records it
     /// (`AnalysisConfig::file_path`).
     pub file_path: Option<std::path::PathBuf>,
+    /// The [`crate::types::text_hash`] of the analyzed text: the version of the file
+    /// the locations this analysis finds are offsets into
+    /// (`ExternalLocation::analyzed_in`).
+    pub source_hash: u64,
     /// Maps string-literal ExprIds to their `expression<C, R>` context.
     /// Populated during call resolution when a string arg matches an
     /// `expression<C, R>` parameter annotation.
@@ -4945,6 +4949,7 @@ impl<'a> Analysis<'a> {
                 addon_ns_views: HashSet::default(),
                 addon_folder_name,
                 file_path,
+                source_hash: crate::types::text_hash(tree.source()),
                 expression_args: HashMap::default(),
                 synthesized_overload_funcs: HashSet::default(),
                 tc_expected_class: HashMap::default(),

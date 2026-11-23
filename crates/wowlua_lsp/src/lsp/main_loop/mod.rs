@@ -59,6 +59,7 @@ mod diagnostics_handlers;
 mod handlers;
 mod hierarchy;
 mod isolation;
+mod locations;
 mod memory;
 mod rebuild;
 mod refactor;
@@ -75,6 +76,7 @@ use diagnostics_handlers::*;
 use handlers::*;
 use hierarchy::*;
 use isolation::{contain, Task};
+use locations::*;
 use rebuild::*;
 use refactor::*;
 use scan::*;
@@ -2448,11 +2450,11 @@ mod tests {
 
     /// End-to-end go-to-definition wiring for FrameEvents. `test-query` only prints
     /// the raw ExternalLocation path; the actual LSP path runs through
-    /// `resolve_external_location`, which reads the embedded file-contents blob and
+    /// `LocationResolver`, which reads the embedded file-contents blob and
     /// returns None if the file key is missing. This asserts both a documented event
     /// (UNIT_AURA, from APIDocumentation with payload) and a payload-less
     /// FrameXML-only event (CRAFT_SHOW) have an event_location pointing at an
-    /// embedded file, and that resolve_external_location actually produces a
+    /// embedded file, and that `LocationResolver` actually produces a
     /// navigable location.
     #[test]
     fn frame_event_definition_resolves_through_embedded_blob() {
@@ -2476,10 +2478,10 @@ mod tests {
                 "embedded file blob is missing key {key:?} for event {event} — go-to-definition would silently return None",
             );
 
-            let def = resolve_external_location(loc);
+            let def = LocationResolver::default().resolve(loc, pre);
             assert!(
                 def.is_some(),
-                "resolve_external_location returned None for {event} (path {key:?})",
+                "LocationResolver returned None for {event} (path {key:?})",
             );
         }
     }
@@ -2565,7 +2567,7 @@ mod tests {
         let incoming = handle_incoming_calls(&helper, &documents, &ws).unwrap();
         assert!(incoming.iter().any(|call| call.from.name == "Build"), "Helper is called from Build");
 
-        let outgoing = handle_outgoing_calls(&build, &documents, &ws).unwrap();
+        let outgoing = handle_outgoing_calls(&build, &documents).unwrap();
         assert!(outgoing.iter().any(|call| call.to.name == "Helper"), "Build calls Helper");
         let target = &outgoing.iter().find(|call| call.to.name == "CreateFrame").expect("Build calls CreateFrame").to;
         let path = uri_to_abs_path(&target.uri).expect("target URI is a file path");
@@ -2659,7 +2661,7 @@ mod tests {
         let client = ClientSupport::default();
 
         // Write a stub file on disk under the (version-scoped) materialize dir so
-        // `is_stub_path` recognizes it — mirroring what `resolve_external_location`
+        // `is_stub_path` recognizes it — mirroring what `LocationResolver`
         // does on the prior go-to-def that brought the user into the file.
         let dir = stub_materialize_dir().join("synth_nav_test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2874,7 +2876,7 @@ mod tests {
 
     #[test]
     fn is_stub_path_detects_temp_stubs() {
-        // Version-scoped materialize dir (matches what `resolve_external_location`
+        // Version-scoped materialize dir (matches what `LocationResolver`
         // hands the editor), not the bare `wowlua-ls-stubs` base.
         let tmp_dir = stub_materialize_dir();
         let stub_file = tmp_dir
@@ -5580,7 +5582,7 @@ end
             doc.dirty = false;
         }
         let generation = ws.ws_generation;
-        let result = DisplayRefreshResult { base: Arc::downgrade(&ws.pre_globals), pre_globals: Some(bigger), changed_files: HashSet::default() };
+        let result = DisplayRefreshResult { base: Arc::downgrade(&ws.pre_globals), pre_globals: Some(bigger), changed_files: HashSet::default(), recorded: HashSet::default() };
         install_display_refresh(result, &mut documents, &mut ws, &ClientSupport::default());
         assert!(ws.ws_generation > generation, "an index of another shape is rebuilt for real");
         assert!(documents[&reader.to_string()].dirty, "and the open documents redone");

@@ -3483,13 +3483,7 @@ fn accumulate_class_fields_in_file(
         let Some(site_ty) = CarriedFields::site_type(&ty, lifted) else { continue };
         let (start, end) = site.range;
         let entry = acc.entry((site.class, site.owner_field)).or_default();
-        entry.sub_fields.add(&site.member, site_ty, || crate::types::ExternalLocation {
-            path: path.to_path_buf(),
-            start,
-            end,
-            name_start: start,
-            name_end: end,
-        });
+        entry.sub_fields.add(&site.member, site_ty, || crate::types::ExternalLocation::analyzed(path.to_path_buf(), start, end, ir.source_hash));
     }
 
     // Elements written into a class field's value under a string key known only at
@@ -4196,12 +4190,8 @@ fn wrap_overlay_shape(
         let Some(ty) = result.resolve_expr_type(fa.actual_expr) else { continue };
         let lifted_ty = lift_local_type_to_ext_with(&ty, ir, ext, result, def_path, globals);
         let Some(site_ty) = CarriedFields::site_type(&ty, lifted_ty) else { continue };
-        carried.add(&fa.field_name, site_ty, || crate::types::ExternalLocation {
-            path: def_path.to_path_buf(),
-            start: fa.ident_start,
-            end: fa.ident_end,
-            name_start: fa.ident_start,
-            name_end: fa.ident_end,
+        carried.add(&fa.field_name, site_ty, || {
+            crate::types::ExternalLocation::analyzed(def_path.to_path_buf(), fa.ident_start, fa.ident_end, ir.source_hash)
         });
     }
     carried.onto(lifted, ext, None)
@@ -4646,8 +4636,7 @@ fn local_field_defs(ir: &Ir, idx: TableIndex, names: &[&String], path: Option<&P
         .iter()
         .filter_map(|&name| {
             let (start, end) = info.fields[name].def_range.or_else(|| writes.get(name.as_str()).copied())?;
-            let loc = crate::types::ExternalLocation { path: path.to_path_buf(), start, end, name_start: start, name_end: end };
-            Some((name.clone(), loc))
+            Some((name.clone(), crate::types::ExternalLocation::analyzed(path.to_path_buf(), start, end, ir.source_hash)))
         })
         .collect()
 }

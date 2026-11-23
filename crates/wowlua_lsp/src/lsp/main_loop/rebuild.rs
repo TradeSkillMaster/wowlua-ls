@@ -737,6 +737,9 @@ pub(super) struct DisplayRefreshResult {
     /// `WorkspaceState::changed_since_build` when it was built: the files whose
     /// positions it refreshes.
     pub(super) changed_files: HashSet<PathBuf>,
+    /// The files the index it replaces had recorded the text of when the build
+    /// started (`PreResolvedGlobals::source_texts`).
+    pub(super) recorded: HashSet<PathBuf>,
 }
 
 /// Build the cross-file index for a display refresh (see
@@ -753,6 +756,7 @@ pub(super) fn spawn_display_refresh(
     let inputs = ws.pre_globals_inputs();
     let snapshot = started.elapsed();
     let base = Arc::downgrade(&ws.pre_globals);
+    let recorded = ws.pre_globals.source_texts.paths();
     let changed_files = std::mem::take(&mut ws.changed_since_build);
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -760,7 +764,7 @@ pub(super) fn spawn_display_refresh(
             .inspect_err(|_| log::error!("Display refresh: building the cross-file index panicked"))
             .ok();
         log::debug!("Display refresh: inputs snapshotted in {snapshot:.1?}, cross-file index built in {:.1?}", started.elapsed());
-        let _ = tx.send(DisplayRefreshResult { base, pre_globals, changed_files });
+        let _ = tx.send(DisplayRefreshResult { base, pre_globals, changed_files, recorded });
         let _ = wake_tx.send(());
     });
 }
@@ -797,6 +801,16 @@ pub(super) fn install_display_refresh(
         return;
     }
     pg.share_harvests_from(&old);
+    // A file opened since the build started was scanned for it from disk, as for
+    // the index it replaces, which recorded that content when the file was opened —
+    // unless it already had a record, the buffer of a file closed since.
+    for path in ws.ws_file_scanned_buffers.keys() {
+        pg.source_texts.record(path, || if result.recorded.contains(path) {
+            opened_content(ws, path)
+        } else {
+            old.source_texts.get(path)
+        });
+    }
     let new = Arc::new(pg);
     for doc in documents.values_mut() {
         if let Some(analysis) = doc.analysis.as_mut()

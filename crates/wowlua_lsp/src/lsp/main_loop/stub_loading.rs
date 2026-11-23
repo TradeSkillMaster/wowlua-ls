@@ -18,7 +18,7 @@ pub(super) fn stubs_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Directory where embedded stub files are materialized on disk so editors can
-/// open them for go-to-definition (see `resolve_external_location`).
+/// open them for go-to-definition (see `LocationResolver`).
 ///
 /// Defaults to `<temp>/wowlua-ls-stubs`, but an editor plugin can redirect it
 /// via the `WOWLUA_LS_STUB_DIR` environment variable. The JetBrains plugin does
@@ -52,7 +52,7 @@ fn stub_materialize_dir_from(override_dir: Option<std::ffi::OsString>) -> std::p
 
 /// Write one embedded stub file to `dir/rel`, creating parent directories as
 /// needed, and return its full path. Shared by the eager
-/// ([`eager_materialize_stub_files`]) and lazy (`resolve_external_location`)
+/// ([`eager_materialize_stub_files`]) and lazy (`LocationResolver`)
 /// materialization paths so the write/skip policy lives in one place.
 ///
 /// Skips the write when the file already exists with the expected byte length.
