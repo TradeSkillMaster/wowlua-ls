@@ -5,6 +5,7 @@ use crate::syntax::SyntaxNode;
 use crate::syntax::tree::SyntaxTree;
 use crate::types::*;
 use super::{DiagnosticPass, WowDiagnostic};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub struct GroupedReturnMismatch;
 
@@ -317,18 +318,18 @@ fn collect_call_ranges_from_expr(
             let ver_idx = *ver_idx;
             if let Some(ver) = analysis.sym(sym_idx).versions.get(ver_idx)
                 && let Some(source) = ver.type_source {
-                    collect_call_ranges_from_expr(source, analysis, ranges, depth + 1);
+                    ensure_sufficient_stack(|| collect_call_ranges_from_expr(source, analysis, ranges, depth + 1));
             }
         }
         Expr::StripNil(inner) | Expr::StripFalsy(inner) => {
-            collect_call_ranges_from_expr(*inner, analysis, ranges, depth + 1);
+            ensure_sufficient_stack(|| collect_call_ranges_from_expr(*inner, analysis, ranges, depth + 1));
         }
         Expr::AssignNarrow { inner, .. } => {
-            collect_call_ranges_from_expr(*inner, analysis, ranges, depth + 1);
+            ensure_sufficient_stack(|| collect_call_ranges_from_expr(*inner, analysis, ranges, depth + 1));
         }
         Expr::BranchMerge(exprs) => {
             for &eid in exprs {
-                collect_call_ranges_from_expr(eid, analysis, ranges, depth + 1);
+                ensure_sufficient_stack(|| collect_call_ranges_from_expr(eid, analysis, ranges, depth + 1));
             }
         }
         _ => {}

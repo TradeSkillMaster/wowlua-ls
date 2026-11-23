@@ -7,6 +7,7 @@ use crate::syntax::{SyntaxNode, SyntaxToken, NodeOrToken, TextSize};
 use crate::types::*;
 use super::AnalysisResult;
 use super::queries::return_type_at_slot;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── Deferred Diagnostic Checks ──────────────────────────────────────────────────
 
@@ -41,7 +42,7 @@ impl AnalysisResult {
                         && n.kind() != SyntaxKind::MethodCall
                         && n.kind() != SyntaxKind::FunctionCall
                     {
-                        Self::collect_name_tokens_inner(n, out);
+                        ensure_sufficient_stack(|| Self::collect_name_tokens_inner(n, out));
                     }
                 }
                 NodeOrToken::Token(t) => {
@@ -335,9 +336,9 @@ impl AnalysisResult {
         }
         match self.ir.expr(expr_id) {
             Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::Grouped(inner) => {
-                self.get_check_time_type_args(*inner)
+                ensure_sufficient_stack(|| self.get_check_time_type_args(*inner))
             }
-            Expr::AssignNarrow { inner, .. } => self.get_check_time_type_args(*inner),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_check_time_type_args(*inner)),
             Expr::SymbolRef(sym_idx, ver) => {
                 let sym = self.sym(*sym_idx);
                 if let Some(version) = sym.versions.get(*ver) {
@@ -415,8 +416,8 @@ impl AnalysisResult {
                 // All branches must exit, and there must be an else
                 let Some(else_block) = if_chain.else_branch().and_then(|eb| eb.block()) else { return false };
                 if_chain.if_branches().iter()
-                    .all(|branch| branch.block().is_some_and(|b| Self::block_always_exits(&b, never_returns)))
-                    && Self::block_always_exits(&else_block, never_returns)
+                    .all(|branch| branch.block().is_some_and(|b| ensure_sufficient_stack(|| Self::block_always_exits(&b, never_returns))))
+                    && ensure_sufficient_stack(|| Self::block_always_exits(&else_block, never_returns))
             }
             _ => false,
         }
@@ -451,7 +452,7 @@ impl AnalysisResult {
             Expression::GroupedExpression(g) => g
                 .get_expression()
                 .as_ref()
-                .is_some_and(|inner| Self::expression_is_literal_bool(inner, value)),
+                .is_some_and(|inner| ensure_sufficient_stack(|| Self::expression_is_literal_bool(inner, value))),
             _ => false,
         }
     }
@@ -475,7 +476,7 @@ impl AnalysisResult {
                     | SyntaxKind::ForInLoop
                     | SyntaxKind::FunctionDefinition => {}
                     _ => {
-                        if Self::node_has_escaping_break(sub) {
+                        if ensure_sufficient_stack(|| Self::node_has_escaping_break(sub)) {
                             return true;
                         }
                     }

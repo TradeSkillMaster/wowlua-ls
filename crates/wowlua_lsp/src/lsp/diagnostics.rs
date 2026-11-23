@@ -31,7 +31,8 @@ pub fn build_lsp_diagnostics(
     let numbers = super::SafeLinePositions::new(text);
     let mut diagnostics: Vec<Diagnostic> = Vec::with_capacity(errors.len() + semantic.len() + plugin_diags.len());
 
-    for e in errors {
+    // Depth-limit errors come back from `run_all` as `safety-limit` diagnostics.
+    for e in errors.iter().filter(|e| e.kind == crate::syntax::tree::ParseErrorKind::Syntax) {
         let start_line = numbers.line_col(e.start as usize).0 .0;
         if is_suppressed(crate::diagnostics::SYNTAX_CODE, start_line, suppressions) {
             continue;

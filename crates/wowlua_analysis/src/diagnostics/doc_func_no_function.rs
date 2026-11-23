@@ -2,6 +2,7 @@ use crate::analysis::AnalysisResult;
 use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::syntax::tree::SyntaxTree;
 use super::{DiagnosticPass, WowDiagnostic};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 const FUNCTION_LEVEL_TAGS: &[&str] = &[
     "param", "return", "overload", "generic", "nodiscard", "noreturn", "deprecated",
@@ -134,7 +135,7 @@ fn has_function_in_binary_expr(node: &SyntaxNode<'_>) -> bool {
         if child.kind() == SyntaxKind::FunctionDefinition {
             return true;
         }
-        if has_function_in_binary_expr(&child) {
+        if ensure_sufficient_stack(|| has_function_in_binary_expr(&child)) {
             return true;
         }
     }

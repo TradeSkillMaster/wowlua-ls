@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::annotations::AnnotationType;
 use crate::syntax::SyntaxKind;
 use crate::syntax::{SyntaxNode, NodeOrToken};
+use crate::syntax::stack::ensure_sufficient_stack;
 use crate::types::*;
 use super::{AccessKind, AccessSite, Analysis};
 use super::NarrowTarget;
@@ -20,7 +21,8 @@ impl<'a> Analysis<'a> {
     /// symbols can preserve the original SymbolRef in `original_type_source`,
     /// enabling pass-through detection for destructured multi-return re-returns.
     pub(super) fn lower_expression_with_original(&mut self, expression: &Expression<'_>, scope_idx: ScopeIndex) -> (ExprId, Option<ExprId>) {
-        let expr_id = self.lower_expression_inner(expression, scope_idx);
+        // Recurses as deep as the expression nests (`stack.rs`).
+        let expr_id = ensure_sufficient_stack(|| self.lower_expression_inner(expression, scope_idx));
         if let Some(as_type) = Self::extract_inline_as(expression.syntax())
             && let Some(vt) = self.resolve_declared_annotation_gen(&as_type, &[]) {
                 return (self.ir.push_expr(Expr::Literal(vt)), Some(expr_id));
@@ -1445,7 +1447,7 @@ impl<'a> Analysis<'a> {
         let func_id = if is_chained_method_return_call {
             // The MethodCall child is a complete call — lower it with ret_index=0
             let inner_call = call.syntax().children().find_map(FunctionCall::cast).unwrap();
-            self.lower_function_call(&inner_call, scope_idx, 0, false)
+            ensure_sufficient_stack(|| self.lower_function_call(&inner_call, scope_idx, 0, false))
         } else if let Some(ident) = call.identifier() {
             // For MethodCall, call.identifier() returns the MethodCall node itself (which
             // includes the arg list and any trailing comments). Using lower_expression here
@@ -1457,7 +1459,7 @@ impl<'a> Analysis<'a> {
         } else if let Some(inner_call) = call.syntax().children().find_map(FunctionCall::cast) {
             // Chained call: f(args1)(args2) — the callee is itself a FunctionCall.
             // Recursively lower it so its arguments are tracked.
-            self.lower_function_call(&inner_call, scope_idx, 0, false)
+            ensure_sufficient_stack(|| self.lower_function_call(&inner_call, scope_idx, 0, false))
         } else if let Some(expr) = call.syntax().children().find_map(Expression::cast) {
             // Parenthesized or other expression callee: (expr)(args)
             // Lower the expression so symbol references inside are tracked.

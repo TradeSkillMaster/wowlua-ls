@@ -46,6 +46,19 @@ pub struct ParseError {
     pub start: u32,
     pub end: u32,
     pub message: String,
+    pub kind: ParseErrorKind,
+}
+
+/// What a [`ParseError`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseErrorKind {
+    /// The text isn't valid Lua.
+    Syntax,
+    /// Code nested or chained deeper than the parser builds trees
+    /// ([`super::parser::MAX_SYNTAX_DEPTH`], [`super::parser::MAX_NESTING_DEPTH`]):
+    /// the part past the limit is left out of the tree, so it goes unanalyzed.
+    /// Not a syntax error — reported as an analysis limit (`safety-limit`).
+    TooDeep,
 }
 
 /// Result of looking up a token at a byte offset.
@@ -301,6 +314,10 @@ pub struct TreeBuilder {
     /// The `already_registered` flag is true for nodes created via `start_node_at`,
     /// which pre-registers the node as a child of its parent.
     node_stack: Vec<(NodeId, Vec<Child>, bool)>,
+    /// Height of each finished node's subtree (a node without child nodes is 1),
+    /// by `NodeId`. With the open nodes on `node_stack`, it tells the parser how
+    /// deep the tree it is building gets (`depth_if_wrapped`).
+    heights: Vec<u32>,
 }
 
 impl TreeBuilder {
@@ -312,7 +329,30 @@ impl TreeBuilder {
             children: Vec::new(),
             errors: Vec::new(),
             node_stack: Vec::new(),
+            heights: Vec::new(),
         }
+    }
+
+    /// How many nodes are open: the depth, in the finished tree, of the next
+    /// node started.
+    pub fn open_depth(&self) -> u32 {
+        self.node_stack.len() as u32
+    }
+
+    /// How deep the finished tree reaches below a node that `start_node_at(cp, _)`
+    /// would create now: the open nodes above it, the node itself, and the
+    /// tallest subtree it would wrap.
+    pub fn depth_if_wrapped(&self, cp: Checkpoint) -> u32 {
+        let wrapped = self.node_stack.last()
+            .map_or(&[][..], |(_, children, _)| children.get(cp.0 as usize..).unwrap_or(&[]));
+        let tallest = wrapped.iter()
+            .filter_map(|child| match child {
+                Child::Node(nid) => self.heights.get(nid.0 as usize).copied(),
+                Child::Token(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.open_depth() + 1 + tallest
     }
 
     /// Start a new node. Must be paired with `finish_node()`.
@@ -327,6 +367,7 @@ impl TreeBuilder {
             children_start: 0,
             children_count: 0,
         });
+        self.heights.push(1);
         self.node_stack.push((id, Vec::new(), false));
     }
 
@@ -336,15 +377,17 @@ impl TreeBuilder {
         let children_start = self.children.len() as u32;
         let children_count = local_children.len() as u32;
 
-        // Compute node start/end from children
+        // Compute node start/end and height from children
         let mut start = u32::MAX;
         let mut end = 0u32;
+        let mut tallest_child = 0u32;
         for child in &local_children {
             match child {
                 Child::Node(nid) => {
                     let n = &self.nodes[nid.0 as usize];
                     if n.start < start { start = n.start; }
                     if n.end > end { end = n.end; }
+                    tallest_child = tallest_child.max(self.heights[nid.0 as usize]);
                 }
                 Child::Token(tid) => {
                     let t = &self.tokens[tid.0 as usize];
@@ -357,6 +400,7 @@ impl TreeBuilder {
         }
 
         self.children.extend_from_slice(&local_children);
+        self.heights[id.0 as usize] = tallest_child + 1;
 
         let node = &mut self.nodes[id.0 as usize];
         node.children_start = children_start;
@@ -422,6 +466,7 @@ impl TreeBuilder {
             children_start: 0,
             children_count: 0,
         });
+        self.heights.push(1);
 
         // Take all children from cp.0.. out of the parent's child list
         let (_, parent_children, _) = self.node_stack.last_mut().expect("start_node_at without open node");
@@ -448,7 +493,13 @@ impl TreeBuilder {
 
     /// Record a parse error.
     pub fn error(&mut self, start: u32, end: u32, message: String) {
-        self.errors.push(ParseError { start, end, message });
+        self.errors.push(ParseError { start, end, message, kind: ParseErrorKind::Syntax });
+    }
+
+    /// Record that the code from `start` to `end` is nested too deeply to be
+    /// built into the tree.
+    pub fn error_too_deep(&mut self, start: u32, end: u32, message: String) {
+        self.errors.push(ParseError { start, end, message, kind: ParseErrorKind::TooDeep });
     }
 
     /// Finalize and return the completed tree.
@@ -566,15 +617,16 @@ impl<'a> SyntaxNode<'a> {
         self.find_first_token(self.id)
     }
 
+    /// Depth-first with an explicit stack: the left spine of a long expression
+    /// chain is as deep as the chain is long.
     fn find_first_token(&self, id: NodeId) -> Option<SyntaxToken<'a>> {
-        for child in self.tree.node_children(id) {
-            match child {
-                Child::Token(tid) => return Some(SyntaxToken { tree: self.tree, id: *tid }),
-                Child::Node(nid) => {
-                    if let Some(tok) = self.find_first_token(*nid) {
-                        return Some(tok);
-                    }
-                }
+        let tree: &'a SyntaxTree = self.tree;
+        let mut stack = vec![tree.node_children(id).iter()];
+        while let Some(children) = stack.last_mut() {
+            match children.next() {
+                Some(Child::Token(tid)) => return Some(SyntaxToken { tree, id: *tid }),
+                Some(Child::Node(nid)) => stack.push(tree.node_children(*nid).iter()),
+                None => { stack.pop(); }
             }
         }
         None
@@ -584,15 +636,15 @@ impl<'a> SyntaxNode<'a> {
         self.find_last_token(self.id)
     }
 
+    /// `find_first_token` from the right.
     fn find_last_token(&self, id: NodeId) -> Option<SyntaxToken<'a>> {
-        for child in self.tree.node_children(id).iter().rev() {
-            match child {
-                Child::Token(tid) => return Some(SyntaxToken { tree: self.tree, id: *tid }),
-                Child::Node(nid) => {
-                    if let Some(tok) = self.find_last_token(*nid) {
-                        return Some(tok);
-                    }
-                }
+        let tree: &'a SyntaxTree = self.tree;
+        let mut stack = vec![tree.node_children(id).iter().rev()];
+        while let Some(children) = stack.last_mut() {
+            match children.next() {
+                Some(Child::Token(tid)) => return Some(SyntaxToken { tree, id: *tid }),
+                Some(Child::Node(nid)) => stack.push(tree.node_children(*nid).iter().rev()),
+                None => { stack.pop(); }
             }
         }
         None

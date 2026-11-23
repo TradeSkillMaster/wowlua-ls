@@ -10,6 +10,7 @@ use super::{
 };
 use super::annotation_types::{parse_type, parse_type_annotation_list, OverloadSig};
 use super::scan_globals::string_keyed_receiver_method;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── Shared helpers ─────────────────────────────────────────────────────────
 
@@ -22,43 +23,43 @@ pub fn collect_statements_recursive<'a>(block: &Block<'a>, out: &mut Vec<Stateme
                 // Do-blocks are purely structural wrappers — surface inner
                 // statements without pushing the Do itself.
                 if let Some(inner_block) = group.block() {
-                    collect_statements_recursive(&inner_block, out);
+                    ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                 }
             }
             Statement::If(chain) => {
                 out.push(stmt);
                 for branch in chain.if_branches() {
                     if let Some(inner_block) = branch.block() {
-                        collect_statements_recursive(&inner_block, out);
+                        ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                     }
                 }
                 if let Some(else_branch) = chain.else_branch()
                     && let Some(inner_block) = else_branch.block() {
-                    collect_statements_recursive(&inner_block, out);
+                    ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                 }
             }
             Statement::While(w) => {
                 out.push(stmt);
                 if let Some(inner_block) = w.block() {
-                    collect_statements_recursive(&inner_block, out);
+                    ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                 }
             }
             Statement::Repeat(r) => {
                 out.push(stmt);
                 if let Some(inner_block) = r.block() {
-                    collect_statements_recursive(&inner_block, out);
+                    ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                 }
             }
             Statement::ForCountLoop(f) => {
                 out.push(stmt);
                 if let Some(inner_block) = f.block() {
-                    collect_statements_recursive(&inner_block, out);
+                    ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                 }
             }
             Statement::ForInLoop(f) => {
                 out.push(stmt);
                 if let Some(inner_block) = f.block() {
-                    collect_statements_recursive(&inner_block, out);
+                    ensure_sufficient_stack(|| collect_statements_recursive(&inner_block, out));
                 }
             }
             _ => {
@@ -184,13 +185,13 @@ pub fn infer_type_category(expr: &Expression<'_>) -> Option<InferredTypeCategory
                     // correct in general (`"hello" or 42` is actually string) but
                     // matches the typical usage in addon code.
                     let terms = bin.get_terms();
-                    terms.last().and_then(|last| infer_type_category(last))
+                    terms.last().and_then(|last| ensure_sufficient_stack(|| infer_type_category(last)))
                 }
                 _ => None,
             }
         }
         Expression::GroupedExpression(g) => {
-            g.get_expression().and_then(|inner| infer_type_category(&inner))
+            g.get_expression().and_then(|inner| ensure_sufficient_stack(|| infer_type_category(&inner)))
         }
         Expression::Function(_) => Some(InferredTypeCategory::Function),
         Expression::TableConstructor(_) => Some(InferredTypeCategory::Table),
@@ -1135,7 +1136,7 @@ impl<'a, F: Fn(&str) -> Option<String>> InstanceScan<'a, '_, F> {
             self.statement(stmt, block, i);
             for inner in child_blocks(stmt) {
                 self.path.push((block, i));
-                self.block(inner);
+                ensure_sufficient_stack(|| self.block(inner));
                 self.path.pop();
             }
         }

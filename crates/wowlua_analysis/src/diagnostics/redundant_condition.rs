@@ -3,6 +3,7 @@ use crate::analysis::resolve::parse_num_literal_str;
 use crate::ast::Operator;
 use crate::types::{EnumKind, Expr, ExprId, ScopeIndex, SymbolIndex, SymbolIdentifier, ValueType};
 use super::{DiagnosticPass, WowDiagnostic, is_type_permissive, is_expr_truthiness_uncertain, types_disjoint, unwrap_to_inner_expr};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub struct RedundantCondition;
 
@@ -105,7 +106,7 @@ fn eval_condition_constant(analysis: &AnalysisResult, expr_id: ExprId) -> Option
         // `not <expr>`: evaluate the operand and flip the verdict. Handles
         // `if not t` (t always truthy → always false) and `if not (x == nil)`.
         Expr::UnaryOp { op: Operator::Not, operand } => {
-            return eval_condition_constant(analysis, *operand).map(Verdict::negate);
+            return ensure_sufficient_stack(|| eval_condition_constant(analysis, *operand)).map(Verdict::negate);
         }
         Expr::BinaryOp { op, lhs, rhs } if op.is_comparison() => {
             if let Some(v) = eval_comparison(analysis, *op, *lhs, *rhs) {
@@ -422,7 +423,7 @@ fn exprs_syntactically_equal(ir: &crate::analysis::Ir, a: ExprId, b: ExprId) -> 
         (
             Expr::FieldAccess { table: ta, field: fa, .. },
             Expr::FieldAccess { table: tb, field: fb, .. },
-        ) => fa == fb && exprs_syntactically_equal(ir, *ta, *tb),
+        ) => fa == fb && ensure_sufficient_stack(|| exprs_syntactically_equal(ir, *ta, *tb)),
         _ => false,
     }
 }
@@ -451,9 +452,9 @@ fn collect_symbol_refs(ir: &crate::analysis::Ir, expr_id: ExprId, out: &mut Vec<
     match ir.expr(expr_id) {
         Expr::SymbolRef(sym_idx, ver_idx) => out.push((*sym_idx, *ver_idx)),
         Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
-        | Expr::Grouped(inner) => collect_symbol_refs(ir, *inner, out),
-        Expr::AssignNarrow { inner, .. } => collect_symbol_refs(ir, *inner, out),
-        Expr::UnaryOp { op: Operator::Not, operand } => collect_symbol_refs(ir, *operand, out),
+        | Expr::Grouped(inner) => ensure_sufficient_stack(|| collect_symbol_refs(ir, *inner, out)),
+        Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| collect_symbol_refs(ir, *inner, out)),
+        Expr::UnaryOp { op: Operator::Not, operand } => ensure_sufficient_stack(|| collect_symbol_refs(ir, *operand, out)),
         Expr::BinaryOp {
             op: Operator::And | Operator::Or
             | Operator::Equals | Operator::NotEquals
@@ -462,12 +463,12 @@ fn collect_symbol_refs(ir: &crate::analysis::Ir, expr_id: ExprId, out: &mut Vec<
             lhs, rhs,
         } => {
             let (lhs, rhs) = (*lhs, *rhs);
-            collect_symbol_refs(ir, lhs, out);
-            collect_symbol_refs(ir, rhs, out);
+            ensure_sufficient_stack(|| collect_symbol_refs(ir, lhs, out));
+            ensure_sufficient_stack(|| collect_symbol_refs(ir, rhs, out));
         }
         Expr::FunctionCall { func, args, .. } => {
             if is_builtin_type_call(ir, *func, args) {
-                collect_symbol_refs(ir, args[0], out);
+                ensure_sufficient_stack(|| collect_symbol_refs(ir, args[0], out));
             }
         }
         _ => {}

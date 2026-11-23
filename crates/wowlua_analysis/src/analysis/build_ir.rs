@@ -8,6 +8,7 @@ use crate::types::*;
 use super::Analysis;
 use super::{NarrowMap, NarrowTarget};
 use super::{ConditionKind, ExitElse};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── IR Building (Phase 1) ──────────────────────────────────────────────────────
 
@@ -1965,7 +1966,7 @@ impl<'a> Analysis<'a> {
                 Some(self.ir.push_expr(Expr::SymbolRef(sym_idx, self.ir.version_for_scope(sym_idx, scope_idx))))
             }
             SyntaxKind::DotAccess => {
-                let table = self.field_chain_expr(node.children().next()?, scope_idx)?;
+                let table = ensure_sufficient_stack(|| self.field_chain_expr(node.children().next()?, scope_idx))?;
                 Some(self.ir.push_expr(Expr::FieldAccess { table, field: name, field_range: None }))
             }
             _ => None,
@@ -2997,9 +2998,9 @@ impl<'a> Analysis<'a> {
     /// (`DB or { ... }`).
     fn constructor_operand(&self, expr: ExprId) -> Option<ExprId> {
         match *self.ir.expr(expr) {
-            Expr::Grouped(inner) => self.constructor_operand(inner),
+            Expr::Grouped(inner) => ensure_sufficient_stack(|| self.constructor_operand(inner)),
             Expr::BinaryOp { op: Operator::Or | Operator::And, lhs, rhs } => [rhs, lhs].into_iter().find_map(|operand| {
-                if matches!(self.ir.expr(operand), Expr::TableConstructor(_)) { Some(operand) } else { self.constructor_operand(operand) }
+                if matches!(self.ir.expr(operand), Expr::TableConstructor(_)) { Some(operand) } else { ensure_sufficient_stack(|| self.constructor_operand(operand)) }
             }),
             _ => None,
         }

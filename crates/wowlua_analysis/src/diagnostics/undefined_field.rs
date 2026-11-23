@@ -6,6 +6,7 @@ use crate::syntax::syntax_kind::SyntaxKind;
 use crate::syntax::tree::{SyntaxNode, SyntaxTree};
 use crate::types::{Expr, ExprId, ScopeIndex, SymbolIdentifier, SymbolIndex, TableIndex, ValueType};
 use super::{DiagnosticPass, RelatedInfo, WowDiagnostic};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// A "closed record" is a plain file-local table whose complete field set is
 /// statically known, so reading an unknown field is a typo rather than a
@@ -425,14 +426,14 @@ fn analyze_bool(
                 Operator::And => {
                     let mut lg = Vec::new();
                     if let Some(l) = terms.first() {
-                        analyze_bool(l, true, suppress, &mut lg);
+                        ensure_sufficient_stack(|| analyze_bool(l, true, suppress, &mut lg));
                     }
                     if let Some(r) = terms.get(1) {
                         // The RHS only runs when the LHS was truthy, so any access
                         // re-reading a path the LHS proved present is guarded.
                         suppress_guarded_exact(r.syntax(), &lg, suppress);
                         let mut rg = Vec::new();
-                        analyze_bool(r, boolean_ctx, suppress, &mut rg);
+                        ensure_sufficient_stack(|| analyze_bool(r, boolean_ctx, suppress, &mut rg));
                         out_guards.append(&mut rg);
                     }
                     out_guards.append(&mut lg);
@@ -443,13 +444,13 @@ fn analyze_bool(
                     // the operands that follow (`not c.X or c.X.y`).
                     let neg = terms.first().and_then(negation_guard_path);
                     if let Some(l) = terms.first() {
-                        analyze_bool(l, true, suppress, &mut Vec::new());
+                        ensure_sufficient_stack(|| analyze_bool(l, true, suppress, &mut Vec::new()));
                     }
                     if let Some(r) = terms.get(1) {
                         if let Some(g) = &neg {
                             suppress_guarded_exact(r.syntax(), std::slice::from_ref(g), suppress);
                         }
-                        analyze_bool(r, true, suppress, &mut Vec::new());
+                        ensure_sufficient_stack(|| analyze_bool(r, true, suppress, &mut Vec::new()));
                     }
                     // `a or b` being truthy proves nothing specific about either.
                 }
@@ -468,7 +469,7 @@ fn analyze_bool(
         }
         Expression::UnaryExpression(un) if un.kind() == Operator::Not => {
             if let Some(inner) = un.get_terms().first() {
-                analyze_bool(inner, true, suppress, &mut Vec::new());
+                ensure_sufficient_stack(|| analyze_bool(inner, true, suppress, &mut Vec::new()));
             }
             // `not X` truthy → X falsy, so it proves no positive guard here.
         }

@@ -45,18 +45,32 @@ fn make_range(numbers: &super::SafeLinePositions, utf8: bool, start: u32, end: u
     numbers.lsp_range(start as usize, end as usize, utf8)
 }
 
+/// The most ranges a selection chain carries: its innermost and outermost
+/// halves, when the cursor sits in a longer one. A chain is as long as the
+/// syntax tree is deep there — thousands of ranges inside a long expression
+/// chain — and it is a linked list, which serializing and dropping walk
+/// recursively; nobody expands a selection that many times anyway.
+const MAX_SELECTION_CHAIN: usize = 256;
+
 /// Fold a span list — innermost first (`spans[0]`), outermost last — into a nested
 /// [`SelectionRange`] with the innermost range at the top. Iterates outermost-inward
 /// so each range becomes the parent of the next. Falls back to a zero-width range at
 /// `offset` when `spans` is empty. Callers run their own `spans.dedup()` first.
+/// Past [`MAX_SELECTION_CHAIN`] spans, the middle ones are left out.
 fn spans_to_selection_range(
     numbers: &super::SafeLinePositions,
     utf8: bool,
     offset: u32,
     spans: &[(u32, u32)],
 ) -> SelectionRange {
+    let kept: Vec<(u32, u32)> = if spans.len() > MAX_SELECTION_CHAIN {
+        let half = MAX_SELECTION_CHAIN / 2;
+        spans[..half].iter().chain(&spans[spans.len() - half..]).copied().collect()
+    } else {
+        spans.to_vec()
+    };
     let mut result: Option<SelectionRange> = None;
-    for &(start, end) in spans.iter().rev() {
+    for &(start, end) in kept.iter().rev() {
         result = Some(SelectionRange {
             range: make_range(numbers, utf8, start, end),
             parent: result.map(Box::new),
@@ -313,6 +327,21 @@ mod tests {
                 outer,
                 inner
             );
+        }
+    }
+
+    /// Inside a long expression chain the tree is thousands of nodes deep; the
+    /// chain keeps its innermost and outermost ranges, still each inside the next.
+    #[test]
+    fn long_chain_keeps_innermost_and_outermost_ranges() {
+        let text = format!("local x = a{}", " + a".repeat(5_000));
+        let chain = sel(&text, 0, 10);
+        assert_eq!(chain.len(), MAX_SELECTION_CHAIN);
+        assert_eq!(chain[0], (0, 10, 0, 11), "innermost = the first `a`");
+        assert_eq!(*chain.last().unwrap(), (0, 0, 0, text.len() as u32), "outermost = the file");
+        for w in chain.windows(2) {
+            let (inner, outer) = (&w[0], &w[1]);
+            assert!((outer.0, outer.1) <= (inner.0, inner.1) && (outer.2, outer.3) >= (inner.2, inner.3));
         }
     }
 

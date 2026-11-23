@@ -518,7 +518,9 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
         // 2. Skip if the file has syntax errors and declarations didn't change
         //    (prevents phantom rebuilds from broken ASTs).
         let declarations_changed = globals_changed || classes_changed || aliases_changed;
-        let has_syntax_errors = !root.tree.errors.is_empty();
+        // Code nested past the parser's depth limit is no syntax error: it never
+        // goes away by typing on, and the tree around it is whole.
+        let has_syntax_errors = root.tree.errors.iter().any(|e| e.kind == crate::syntax::tree::ParseErrorKind::Syntax);
 
         // Quick substring check: does the file text contain any defclass/built-name func names?
         let source = root.tree.source();

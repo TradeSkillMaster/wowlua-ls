@@ -60,7 +60,8 @@ use lsp_types::DiagnosticSeverity;
 
 use crate::analysis::{AnalysisResult, StructuralMismatchDetail};
 use crate::syntax::SyntaxNode;
-use crate::syntax::tree::SyntaxTree;
+use crate::syntax::stack::ensure_sufficient_stack;
+use crate::syntax::tree::{ParseErrorKind, SyntaxTree};
 use crate::types::{Expr, ExprId, InjectFieldCheck, TableIndex, ValueType};
 
 // ── Diagnostic catalog ─────────────────────────────────────────────────────────
@@ -423,6 +424,12 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
             0, 0,
         );
     }
+    // Code nested past the parser's depth limit: left out of the tree, so
+    // reported where it starts as an analysis limit, not a syntax error (the
+    // publishers' syntax-error loops skip these).
+    for e in tree.errors.iter().filter(|e| e.kind == ParseErrorKind::TooDeep) {
+        SAFETY_LIMIT.emit(&mut diags, e.message.clone(), e.start as usize, e.end as usize);
+    }
 
     diags
 }
@@ -652,38 +659,56 @@ pub fn unwrap_to_inner_expr(ir: &crate::analysis::Ir, mut id: ExprId) -> ExprId 
 /// - **flavor-restricted globals**: external globals only available in some
 ///   flavors may not exist at runtime when the project targets multiple flavors.
 pub fn is_expr_truthiness_uncertain(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
-    is_lateinit_field_access(analysis, expr_id)
-    || is_lateinit_local_ref(analysis, expr_id)
-    || is_field_without_direct_annotation(analysis, expr_id)
-    || is_dynamic_bracket_index(analysis, expr_id)
-    || is_element_read_call(analysis, expr_id)
-    || is_unannotated_param_ref(analysis, expr_id)
-    || is_uninitialized_upvalue_ref(analysis, expr_id)
-    || is_symbol_from_uncertain_source(analysis, expr_id)
-    || is_flavor_restricted_global(analysis, expr_id)
-    || is_overridable_method_call(analysis, expr_id)
-    || is_logical_chain_with_uncertain_term(analysis, expr_id)
+    TruthinessUncertainty::default().of(analysis, expr_id)
 }
 
-/// `and`/`or` propagation. `a and b and c` parses as `((a and b) and c)`.
-/// The result type of a truthy `and` chain equals the type of the last term,
-/// but the chain can short-circuit to nil/false at runtime if ANY term is
-/// uncertain. Walk the left-associative spine and check each term. `a or b`
-/// takes `a`'s type when `a` is typed truthy, but is `b` when `a` is nil at
-/// runtime: uncertain when `a` is, unless `b` is always truthy, or when `b` is.
-fn is_logical_chain_with_uncertain_term(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
-    let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
-    match analysis.expr(id) {
-        Expr::BinaryOp { op: crate::ast::Operator::And, lhs, rhs, .. } => {
-            is_expr_truthiness_uncertain(analysis, *rhs)
-            || is_expr_truthiness_uncertain(analysis, *lhs)
+/// [`is_expr_truthiness_uncertain`], keeping each `and`/`or` chain node's
+/// answer. A chain's answer takes in every operand's, so a pass asking about
+/// each level of a long chain (`redundant-logical`, which checks every `and`'s
+/// left side) walks the chain once with one of these, not once per level.
+#[derive(Default)]
+pub struct TruthinessUncertainty(crate::collections::HashMap<ExprId, bool>);
+
+impl TruthinessUncertainty {
+    pub fn of(&mut self, analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+        is_lateinit_field_access(analysis, expr_id)
+        || is_lateinit_local_ref(analysis, expr_id)
+        || is_field_without_direct_annotation(analysis, expr_id)
+        || is_dynamic_bracket_index(analysis, expr_id)
+        || is_element_read_call(analysis, expr_id)
+        || is_unannotated_param_ref(analysis, expr_id)
+        || is_uninitialized_upvalue_ref(analysis, expr_id)
+        || is_symbol_from_uncertain_source(analysis, expr_id)
+        || is_flavor_restricted_global(analysis, expr_id)
+        || is_overridable_method_call(analysis, expr_id)
+        || self.logical_chain_with_uncertain_term(analysis, expr_id)
+    }
+
+    /// `and`/`or` propagation. `a and b and c` parses as `((a and b) and c)`.
+    /// The result type of a truthy `and` chain equals the type of the last term,
+    /// but the chain can short-circuit to nil/false at runtime if ANY term is
+    /// uncertain. Walk the left-associative spine and check each term. `a or b`
+    /// takes `a`'s type when `a` is typed truthy, but is `b` when `a` is nil at
+    /// runtime: uncertain when `a` is, unless `b` is always truthy, or when `b` is.
+    fn logical_chain_with_uncertain_term(&mut self, analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+        let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
+        if let Some(&uncertain) = self.0.get(&id) {
+            return uncertain;
         }
-        Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs, .. } => {
-            is_expr_truthiness_uncertain(analysis, *rhs)
-            || (is_expr_truthiness_uncertain(analysis, *lhs)
-                && !analysis.resolve_expr_type(*rhs).is_some_and(|t| t.is_guaranteed_truthy()))
-        }
-        _ => false,
+        let uncertain = match analysis.expr(id) {
+            Expr::BinaryOp { op: crate::ast::Operator::And, lhs, rhs, .. } => {
+                ensure_sufficient_stack(|| self.of(analysis, *rhs))
+                || ensure_sufficient_stack(|| self.of(analysis, *lhs))
+            }
+            Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs, .. } => {
+                ensure_sufficient_stack(|| self.of(analysis, *rhs))
+                || (ensure_sufficient_stack(|| self.of(analysis, *lhs))
+                    && !analysis.resolve_expr_type(*rhs).is_some_and(|t| t.is_guaranteed_truthy()))
+            }
+            _ => return false,
+        };
+        self.0.insert(id, uncertain);
+        uncertain
     }
 }
 

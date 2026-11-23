@@ -9,6 +9,7 @@ use super::annotation_scanning::{
     ExternalGlobal, ExternalGlobalKind, func_path,
     collect_statements_recursive,
 };
+use crate::syntax::stack::ensure_sufficient_stack;
 
 type BuiltFields = (Vec<(String, AnnotationType, Visibility)>, HashMap<String, (u32, u32)>);
 
@@ -184,7 +185,7 @@ pub fn scan_built_name_calls_with_context(root: SyntaxNode<'_>, ctx: &BuiltNameC
 
         // Not a built-name call — check nested chain
         let nested = ident.syntax().children().find_map(FunctionCall::cast)?;
-        find_built_name_in_chain(&nested, built_name_funcs)
+        ensure_sufficient_stack(|| find_built_name_in_chain(&nested, built_name_funcs))
     }
 
     // Helper: walk a FunctionCall chain and extract fields from @builds-field methods.
@@ -238,7 +239,7 @@ pub fn scan_built_name_calls_with_context(root: SyntaxNode<'_>, ctx: &BuiltNameC
 
         // Recurse into nested FunctionCall in the identifier (inner chain call)
         if let Some(nested) = ident.syntax().children().find_map(FunctionCall::cast) {
-            collect_built_fields(&nested, schema_class, builds_field_funcs, fields, field_ranges, implicit_protected_prefix);
+            ensure_sufficient_stack(|| collect_built_fields(&nested, schema_class, builds_field_funcs, fields, field_ranges, implicit_protected_prefix));
         }
     }
 

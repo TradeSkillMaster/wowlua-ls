@@ -96,7 +96,8 @@ pub fn run(location: &str, with_stubs: bool, scan_dir: Option<PathBuf>) -> CliRe
 
     // Print diagnostics (both syntax and semantic) with suppression applied
     let numbers = line_numbers::LinePositions::from(s.as_str());
-    for e in &tree.errors {
+    // Depth-limit errors are among the semantic diagnostics, as `safety-limit`.
+    for e in tree.errors.iter().filter(|e| e.kind == wowlua_ls::syntax::tree::ParseErrorKind::Syntax) {
         let start = numbers.from_offset(e.start as usize);
         let start_line = start.0.0;
         if !lsp::diagnostics::is_suppressed(wowlua_ls::diagnostics::SYNTAX_CODE, start_line, &suppressions) {

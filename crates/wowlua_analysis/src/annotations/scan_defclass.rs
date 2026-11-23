@@ -12,6 +12,7 @@ use super::annotation_scanning::{
     collect_statements_recursive,
 };
 use super::scan_built_name::build_built_name_map;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 struct DefclassFuncInfo {
     parents: Vec<String>,
@@ -301,7 +302,7 @@ fn collect_ctor_entry_calls<'a>(tc: &crate::ast::TableConstructor<'a>, out: &mut
     for field in tc.fields() {
         match field.syntax().children().filter_map(Expression::cast).last() {
             Some(Expression::FunctionCall(call)) => out.push((call, None, call.syntax().text_range())),
-            Some(Expression::TableConstructor(nested)) => collect_ctor_entry_calls(&nested, out),
+            Some(Expression::TableConstructor(nested)) => ensure_sufficient_stack(|| collect_ctor_entry_calls(&nested, out)),
             _ => {}
         }
     }
@@ -455,7 +456,7 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
 
         // Not a defclass call — check if the identifier contains a nested FunctionCall (method chain)
         let nested = ident.syntax().children().find_map(FunctionCall::cast)?;
-        find_defclass_in_chain(&nested, defclass_funcs, addon_name_arg)
+        ensure_sufficient_stack(|| find_defclass_in_chain(&nested, defclass_funcs, addon_name_arg))
     }
 
     let mut results: Vec<ClassDecl> = Vec::new();
@@ -558,7 +559,7 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                         let mut sub_fields = Vec::new();
                         let mut sub_field_ranges = HashMap::default();
                         // Recurse for deeper nesting
-                        collect_nested_classes(&synthetic_name, entry.children, default_type, nested_classes, &mut sub_fields, &mut sub_field_ranges, implicit_protected_prefix);
+                        ensure_sufficient_stack(|| collect_nested_classes(&synthetic_name, entry.children, default_type, nested_classes, &mut sub_fields, &mut sub_field_ranges, implicit_protected_prefix));
                         // Inherit from the index sig value type (e.g. EnumValue)
                         let nested_parents = if let AnnotationType::Simple(type_name) = default_type {
                             if type_name != "any" { vec![type_name.clone()] } else { Vec::new() }
@@ -718,7 +719,7 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                     let ident = call.identifier()?;
                     // Check if the identifier has a nested FunctionCall (chained call)
                     if let Some(nested) = ident.syntax().children().find_map(FunctionCall::cast) {
-                        return find_root_field(&nested);
+                        return ensure_sufficient_stack(|| find_root_field(&nested));
                     }
                     // This is the innermost call — check if identifier is ClassName.field
                     let names = ident.names();
@@ -1066,7 +1067,7 @@ fn extract_built_name_from_chain(
 
     // Not a built-name call — check nested chain
     let nested = ident.syntax().children().find_map(FunctionCall::cast)?;
-    extract_built_name_from_chain(&nested, built_name_funcs)
+    ensure_sufficient_stack(|| extract_built_name_from_chain(&nested, built_name_funcs))
 }
 
 /// Pick the first usable return type from a function's return list.
@@ -1126,7 +1127,7 @@ fn resolve_funcall_return_type(
     // Check for chained calls: the identifier contains a nested FunctionCall
     if let Some(nested_call) = ident.syntax().children().find_map(FunctionCall::cast) {
         // Resolve the inner call to get the receiver type
-        let inner = resolve_funcall_return_type(&nested_call, global_returns, field_types, field_built_names, class_field_types)?;
+        let inner = ensure_sufficient_stack(|| resolve_funcall_return_type(&nested_call, global_returns, field_types, field_built_names, class_field_types))?;
 
         // The outer method name is the last name token in the identifier
         let names = ident.names();
@@ -1272,28 +1273,28 @@ fn extract_self_fields_inner(block: Block<'_>, fields: &mut Vec<SelfFieldEntry>,
             Statement::If(if_chain) => {
                 for child in if_chain.syntax().children() {
                     if let Some(b) = Block::cast(child) {
-                        extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types);
+                        ensure_sufficient_stack(|| extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types));
                     }
                 }
             }
             Statement::While(w) => {
                 if let Some(b) = w.syntax().children().find_map(Block::cast) {
-                    extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types);
+                    ensure_sufficient_stack(|| extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types));
                 }
             }
             Statement::ForInLoop(f) => {
                 if let Some(b) = f.syntax().children().find_map(Block::cast) {
-                    extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types);
+                    ensure_sufficient_stack(|| extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types));
                 }
             }
             Statement::ForCountLoop(f) => {
                 if let Some(b) = f.syntax().children().find_map(Block::cast) {
-                    extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types);
+                    ensure_sufficient_stack(|| extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types));
                 }
             }
             Statement::Do(d) => {
                 if let Some(b) = d.syntax().children().find_map(Block::cast) {
-                    extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types);
+                    ensure_sufficient_stack(|| extract_self_fields_inner(b, fields, seen, global_returns, field_types, field_built_names, class_field_types));
                 }
             }
             _ => {}

@@ -8,9 +8,10 @@ use crate::ast::*;
 use crate::collections::HashMap;
 use crate::syntax::SyntaxKind;
 use crate::types::*;
-use super::narrowing::{chain_operands, FieldGuards, GuardNarrow, SymbolGuards};
+use super::narrowing::{cached_chain_operands, push_guard, FieldGuards, GuardNarrow, SymbolGuards};
 use super::secret_context::SecretContext;
 use super::{Analysis, NarrowTarget};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// What a guard call's truthiness proves.
 pub(super) enum SecretFact {
@@ -86,9 +87,9 @@ impl<'a> Analysis<'a> {
     /// evaluates truthy (`truthy`) or falsy.
     pub(super) fn secret_guard_fact(&self, expr: &Expression<'_>, scope: ScopeIndex, truthy: bool) -> Option<SecretFact> {
         match expr {
-            Expression::GroupedExpression(g) => self.secret_guard_fact(&g.get_expression()?, scope, truthy),
+            Expression::GroupedExpression(g) => ensure_sufficient_stack(|| self.secret_guard_fact(&g.get_expression()?, scope, truthy)),
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
-                self.secret_guard_fact(u.get_terms().first()?, scope, !truthy)
+                ensure_sufficient_stack(|| self.secret_guard_fact(u.get_terms().first()?, scope, !truthy))
             }
             // `issecretvalue and issecretvalue(x)` / `not issecretvalue or not
             // issecretvalue(x)`: checking that a guard exists (it may not on older
@@ -108,7 +109,7 @@ impl<'a> Analysis<'a> {
                 } else {
                     return None;
                 };
-                self.secret_guard_fact(&decider, scope, truthy)
+                ensure_sufficient_stack(|| self.secret_guard_fact(&decider, scope, truthy))
             }
             // A boolean holding a guard's result (`local ok = canaccessvalue(x)`).
             Expression::Identifier(ident) => {
@@ -185,9 +186,9 @@ impl<'a> Analysis<'a> {
     /// function, by name — `Some(false)` for its negation, `None` otherwise.
     fn fixed_truthiness(&self, expr: &Expression<'_>, scope: ScopeIndex) -> Option<bool> {
         match expr {
-            Expression::GroupedExpression(g) => self.fixed_truthiness(&g.get_expression()?, scope),
+            Expression::GroupedExpression(g) => ensure_sufficient_stack(|| self.fixed_truthiness(&g.get_expression()?, scope)),
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
-                self.fixed_truthiness(u.get_terms().first()?, scope).map(|truthy| !truthy)
+                ensure_sufficient_stack(|| self.fixed_truthiness(u.get_terms().first()?, scope)).map(|truthy| !truthy)
             }
             Expression::Identifier(ident) if ident.syntax().kind() == SyntaxKind::NameRef => {
                 let name = ident.names().into_iter().next()?;
@@ -234,19 +235,20 @@ impl<'a> Analysis<'a> {
     /// `or` chain (every operand falsy) establishes for its right operand, split
     /// into symbol and field-chain targets. Each operand is resolved once.
     pub(super) fn secret_chain_guards(&self, lhs: &Expression<'_>, scope: ScopeIndex, op: Operator) -> (SymbolGuards, FieldGuards) {
-        let mut operands = Vec::new();
-        chain_operands(*lhs, op, &mut operands);
-        let (mut symbols, mut fields) = (Vec::new(), Vec::new());
+        let cache = &self.chain_prefixes.secret_guards;
+        let (earlier, operands) = cached_chain_operands(cache, *lhs, op, scope, op == Operator::And);
+        let (mut symbols, mut fields) = earlier.unwrap_or_default();
         for operand in &operands {
             let Some(fact) = self.secret_guard_fact(operand, scope, op == Operator::And) else { continue };
             let narrow = fact.narrow();
             for target in fact.into_targets() {
                 match target {
-                    NarrowTarget::Symbol(sym) => symbols.push((sym, narrow.clone())),
-                    NarrowTarget::Field(sym, chain) => fields.push((sym, chain, narrow.clone())),
+                    NarrowTarget::Symbol(sym) => push_guard(&mut symbols, (sym, narrow.clone())),
+                    NarrowTarget::Field(sym, chain) => push_guard(&mut fields, (sym, chain, narrow.clone())),
                 }
             }
         }
+        cache.set(lhs, scope, op == Operator::And, &(symbols.clone(), fields.clone()));
         (symbols, fields)
     }
 }

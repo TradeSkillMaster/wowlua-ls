@@ -17,6 +17,7 @@ use crate::ast::*;
 use crate::syntax::SyntaxKind;
 use crate::types::*;
 use super::{ancestor_scopes, Analysis, Ir};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// A guard argument that a later call must pass at the same position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,8 +400,13 @@ fn collect_receiver_tables(value: &ValueType, out: &mut Vec<TableIndex>) -> Opti
 impl<'a> Analysis<'a> {
     /// What `expr` evaluating truthy (`truthy`) or falsy proves about secrets.
     pub(super) fn secret_context_of(&self, expr: &Expression<'_>, scope: ScopeIndex, truthy: bool) -> SecretContext {
+        let cache = &self.chain_prefixes.secret_context;
+        if let Some(context) = cache.get(expr, scope, truthy) {
+            return context;
+        }
         let mut context = SecretContext::default();
         self.collect_secret_context(expr, scope, truthy, &mut context);
+        cache.set(expr, scope, truthy, &context);
         context
     }
 
@@ -408,12 +414,12 @@ impl<'a> Analysis<'a> {
         match expr {
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    self.collect_secret_context(&inner, scope, truthy, out);
+                    ensure_sufficient_stack(|| self.collect_secret_context(&inner, scope, truthy, out));
                 }
             }
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 if let Some(inner) = u.get_terms().first() {
-                    self.collect_secret_context(inner, scope, !truthy, out);
+                    ensure_sufficient_stack(|| self.collect_secret_context(inner, scope, !truthy, out));
                 }
             }
             Expression::BinaryExpression(bin) => {
@@ -422,20 +428,24 @@ impl<'a> Analysis<'a> {
                     // Both operands of a true `and`, or of a false `or`, share its truthiness.
                     (Operator::And, true, _) | (Operator::Or, false, _) => {
                         for term in &terms {
-                            self.collect_secret_context(term, scope, truthy, out);
+                            // A chain's left operand is the prefix the level below kept.
+                            match self.chain_prefixes.secret_context.get(term, scope, truthy) {
+                                Some(earlier) => out.merge(&earlier),
+                                None => ensure_sufficient_stack(|| self.collect_secret_context(term, scope, truthy, out)),
+                            }
                         }
                     }
                     // `C_Secrets and C_Secrets.ShouldAurasBeSecret()` false, or `not C_Secrets
                     // or not …` true: where the API doesn't exist no value is secret, so the
                     // guard call decides.
                     (Operator::And, false, [api, call]) if self.is_api_existence_check(api, call, scope) => {
-                        self.collect_secret_context(call, scope, false, out);
+                        ensure_sufficient_stack(|| self.collect_secret_context(call, scope, false, out));
                     }
                     (Operator::Or, true, [Expression::UnaryExpression(not_api), call])
                         if not_api.kind() == Operator::Not
                             && not_api.get_terms().first().is_some_and(|api| self.is_api_existence_check(api, call, scope)) =>
                     {
-                        self.collect_secret_context(call, scope, true, out);
+                        ensure_sufficient_stack(|| self.collect_secret_context(call, scope, true, out));
                     }
                     (op @ (Operator::Equals | Operator::NotEquals), _, [lhs, rhs]) if (op == Operator::Equals) == truthy => {
                         if !self.collect_equality_guard(lhs, rhs, scope, out) {

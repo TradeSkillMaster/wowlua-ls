@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// Context for an expression string argument at a given offset.
 pub(super) struct ExpressionStringContext {
@@ -291,7 +292,7 @@ impl AnalysisResult {
         }
         let parents = table.parent_classes.clone();
         for parent_idx in parents {
-            self.collect_expression_fields(parent_idx, seen, out);
+            ensure_sufficient_stack(|| self.collect_expression_fields(parent_idx, seen, out));
         }
     }
 

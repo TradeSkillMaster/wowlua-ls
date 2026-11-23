@@ -1,6 +1,31 @@
 use crate::syntax::lexer::{self, LexError};
 use crate::syntax::SyntaxKind as SK;
+use crate::syntax::stack::ensure_sufficient_stack;
 use crate::syntax::tree::{TreeBuilder, SyntaxTree, Checkpoint};
+
+/// The deepest the parser builds a syntax tree, in nodes from the root. Every
+/// walk over a tree (and over the IR lowered from it) recurses about this deep at
+/// most, so it bounds the stack those walks can grow to (`stack.rs`). Left-
+/// associative chains (`a + b + ...`, `x == 1 or x == 2 or ...`, `t.a.b...`,
+/// `f()()...`) are as deep as they are long but parse with no recursion, and Lua
+/// accepts them at any length, so the limit sits well past the few thousand terms
+/// generated code reaches. Code past it is left out of the tree, reported as
+/// `ParseErrorKind::TooDeep`.
+pub const MAX_SYNTAX_DEPTH: u32 = 10_000;
+
+/// The most nodes the parser keeps open at once: how deep its own recursion,
+/// and so nesting (parentheses, calls in arguments, table constructors,
+/// functions, blocks, unary operators and the right-associative `..` and `^`),
+/// gets. Lua 5.1 refuses code nested past 200 levels ("chunk has too many syntax
+/// levels"), a level being one to four nodes here, so no code the game loads
+/// comes near it.
+pub const MAX_NESTING_DEPTH: u32 = 1_000;
+
+/// How far short of `MAX_NESTING_DEPTH` blocks are cut off, more than any
+/// statement header takes (an `if`'s condition sits three nodes below the block
+/// holding the `if`): code nested too deeply is reported once, as the block it is
+/// in, rather than again for the condition or loop header leading into it.
+const BLOCK_NESTING_MARGIN: u32 = 8;
 
 #[derive(Debug, Clone, Copy)]
 struct Tok {
@@ -150,8 +175,17 @@ impl<'a> Parser<'a> {
     // ── Block ──
 
     fn parse_block(&mut self, terminator: Option<SK>) {
+        ensure_sufficient_stack(|| self.parse_block_inner(terminator));
+    }
+
+    fn parse_block_inner(&mut self, terminator: Option<SK>) {
         self.builder.start_node(SK::Block);
         self.skip_trivia();
+        if self.builder.open_depth() >= MAX_NESTING_DEPTH - BLOCK_NESTING_MARGIN {
+            self.skip_too_deep_block();
+            self.builder.finish_node();
+            return;
+        }
         loop {
             let Some(tok) = self.peek() else {
                 if terminator.is_some() {
@@ -565,7 +599,14 @@ impl<'a> Parser<'a> {
 
     /// Pratt parser with checkpoint-based wrapping.
     fn parse_expr_bp(&mut self, min_bp: u8) -> bool {
+        ensure_sufficient_stack(|| self.parse_expr_bp_inner(min_bp))
+    }
+
+    fn parse_expr_bp_inner(&mut self, min_bp: u8) -> bool {
         self.skip_trivia();
+        if self.builder.open_depth() >= MAX_NESTING_DEPTH {
+            return self.skip_too_deep_expression(false);
+        }
 
         let cp = self.checkpoint();
 
@@ -594,6 +635,10 @@ impl<'a> Parser<'a> {
             let Some(tok) = self.peek() else { break };
             let Some((left_bp, right_bp)) = infix_binding_power(tok.kind) else { break };
             if left_bp < min_bp { break; }
+            if self.builder.depth_if_wrapped(cp) > MAX_SYNTAX_DEPTH {
+                self.skip_too_deep_expression(true);
+                break;
+            }
 
             // Wrap the left operand + operator + right operand in BinaryExpr
             self.builder.start_node_at(cp, SK::BinaryExpression);
@@ -683,6 +728,15 @@ impl<'a> Parser<'a> {
             let cp = self.checkpoint_before_last();
             let saw_newline = self.skip_trivia_track_newline();
             let Some(tok) = self.peek() else { break };
+            let is_suffix = match tok.kind {
+                SK::Dot | SK::Colon | SK::LeftSquareBracket => true,
+                SK::LeftBracket | SK::LeftCurlyBracket | SK::String => !saw_newline,
+                _ => false,
+            };
+            if is_suffix && self.builder.depth_if_wrapped(cp) > MAX_SYNTAX_DEPTH {
+                self.skip_too_deep_expression(true);
+                break;
+            }
 
             match tok.kind {
                 SK::Dot => {
@@ -993,6 +1047,99 @@ impl<'a> Parser<'a> {
             | SK::ElseIfKeyword
             | SK::UntilKeyword => false,
             _ => true,
+        }
+    }
+
+    // ── Depth limits ──
+
+    /// Consume the rest of an expression nested past `MAX_NESTING_DEPTH`, or of
+    /// a chain whose next link would take the tree past `MAX_SYNTAX_DEPTH`, as
+    /// bare tokens: the tree stops growing, and the skipped code goes unanalyzed.
+    /// `after_operand` is true when the skip starts at an operator or suffix
+    /// following an operand already parsed. Stops where the expression ends — at
+    /// a closing bracket, separator, or keyword it can't contain, or where a new
+    /// statement starts — tracking brackets and `function ... end` bodies, all
+    /// without recursion. Returns whether anything was consumed.
+    fn skip_too_deep_expression(&mut self, after_operand: bool) -> bool {
+        self.skip_trivia();
+        let start = self.current_pos();
+        let mut end = start;
+        // Open brackets and blocks (inside a skipped function body).
+        let mut depth = 0u32;
+        let mut expect_operand = !after_operand;
+        let mut newline_before = false;
+        while let Some(tok) = self.peek() {
+            if tok.kind.is_trivia() {
+                newline_before |= tok.kind == SK::Newline;
+                self.bump();
+                continue;
+            }
+            if depth == 0 {
+                let ends_expression = match tok.kind {
+                    SK::RightBracket | SK::RightCurlyBracket | SK::RightSquareBracket
+                    | SK::Comma | SK::Semicolon | SK::Assign => true,
+                    // An operand right after a complete one starts a new statement.
+                    SK::Name | SK::Number | SK::TripleDot | SK::NilKeyword | SK::TrueKeyword
+                    | SK::FalseKeyword | SK::FunctionKeyword | SK::NotKeyword | SK::Hash => !expect_operand,
+                    // Call arguments after an operand, unless on a new line (see `parse_suffixes`).
+                    SK::LeftBracket | SK::LeftCurlyBracket | SK::String => !expect_operand && newline_before,
+                    SK::AndKeyword | SK::OrKeyword => false,
+                    kind => kind.is_keyword(),
+                };
+                if ends_expression {
+                    break;
+                }
+            }
+            match tok.kind {
+                SK::LeftBracket | SK::LeftCurlyBracket | SK::LeftSquareBracket => {
+                    depth += 1;
+                    expect_operand = true;
+                }
+                SK::FunctionKeyword | SK::IfKeyword | SK::DoKeyword | SK::RepeatKeyword => depth += 1,
+                SK::RightBracket | SK::RightCurlyBracket | SK::RightSquareBracket | SK::EndKeyword | SK::UntilKeyword => {
+                    depth = depth.saturating_sub(1);
+                    expect_operand = false;
+                }
+                SK::Name | SK::Number | SK::String | SK::TripleDot
+                | SK::NilKeyword | SK::TrueKeyword | SK::FalseKeyword => expect_operand = false,
+                _ => expect_operand = true,
+            }
+            newline_before = false;
+            end = self.bump().map_or(end, |t| t.end);
+        }
+        if end == start {
+            return false;
+        }
+        let message = if after_operand {
+            "expression too long to analyze; it is not analyzed from here on"
+        } else {
+            "expression nested too deeply to analyze; it is not analyzed"
+        };
+        self.builder.error_too_deep(start, end, message.to_string());
+        true
+    }
+
+    /// Consume the statements of a block nested past `MAX_NESTING_DEPTH` as bare
+    /// tokens, up to the keyword that ends it (left for the caller), balancing
+    /// the blocks inside it.
+    fn skip_too_deep_block(&mut self) {
+        let start = self.current_pos();
+        let mut end = start;
+        let mut depth = 0u32;
+        while let Some(tok) = self.peek() {
+            match tok.kind {
+                kind if is_block_terminator(kind) && depth == 0 => break,
+                SK::FunctionKeyword | SK::IfKeyword | SK::DoKeyword | SK::RepeatKeyword => depth += 1,
+                SK::EndKeyword | SK::UntilKeyword => depth -= 1,
+                _ => {}
+            }
+            let tok = self.bump().unwrap();
+            if !tok.kind.is_trivia() {
+                end = tok.end;
+            }
+        }
+        if end > start {
+            self.builder.error_too_deep(start, end, "block nested too deeply to analyze; it is not analyzed".to_string());
         }
     }
 
@@ -1545,6 +1692,147 @@ mod tests {
         assert_eq!(tree.errors.len(), 1, "expected single error, got: {:?}", tree.errors);
         let dump = dump_tree(&tree);
         assert!(dump.contains("LocalAssignStatement"), "tree:\n{}", dump);
+    }
+
+    // ── Depth limits ──
+
+    /// The deepest node in the tree, walked without recursion.
+    fn tree_depth(tree: &SyntaxTree) -> u32 {
+        let mut deepest = 0;
+        let mut stack = vec![(tree.root(), 1u32)];
+        while let Some((id, depth)) = stack.pop() {
+            deepest = deepest.max(depth);
+            stack.extend(tree.child_nodes(id).map(|child| (child, depth + 1)));
+        }
+        deepest
+    }
+
+    fn errors_of(tree: &SyntaxTree, kind: crate::syntax::tree::ParseErrorKind) -> Vec<&crate::syntax::tree::ParseError> {
+        tree.errors.iter().filter(|e| e.kind == kind).collect()
+    }
+
+    /// The source's last statement, `print(x)` in every case below, parsed on
+    /// its own: what follows a cut-off expression or block still parses.
+    fn assert_last_statement_is_print(tree: &SyntaxTree, what: &str) {
+        let last = tree.child_nodes(tree.root()).last().expect("statements");
+        let node = tree.node(last);
+        assert_eq!(node.kind, SK::FunctionCall, "{what}: last statement");
+        assert!(tree.source()[node.start as usize..node.end as usize].starts_with("print"), "{what}: last statement");
+    }
+
+    /// Generated code's long left-associative chains are as deep as they are
+    /// long. Well within `MAX_SYNTAX_DEPTH`, they parse whole.
+    #[test]
+    fn long_chains_parse_whole() {
+        let n = 5_000;
+        let cases = [
+            ("+", format!("local x = {}", vec!["a"; n].join(" + "))),
+            ("or", format!("local x = {}", (0..n).map(|i| format!("y == {i}")).collect::<Vec<_>>().join(" or "))),
+            ("sum of groups", format!("local x = {}", (1..=n).map(|i| format!("(w[{i}] or 0)")).collect::<Vec<_>>().join(" + "))),
+            ("field", format!("local x = t{}", ".a".repeat(n))),
+            ("call", format!("local x = f{}", "()".repeat(n))),
+            ("method", format!("local x = t{}", ":m()".repeat(n))),
+            ("index", format!("local x = t{}", "[1]".repeat(n))),
+            ("field write", format!("t{} = 1", ".a".repeat(n))),
+        ];
+        for (what, code) in cases {
+            let tree = parse(&format!("{code}\nprint(x)\n"));
+            assert!(tree.errors.is_empty(), "{what}: {:?}", tree.errors.first());
+            assert!(tree_depth(&tree) > n as u32, "{what}: the chain is in the tree");
+            assert_last_statement_is_print(&tree, what);
+        }
+    }
+
+    /// Past `MAX_SYNTAX_DEPTH`, the rest of a chain is left out of the tree and
+    /// reported once, from the link that would have gone past it to the chain's
+    /// end; the tree stays within the limit.
+    #[test]
+    fn chain_past_the_depth_limit_is_cut_off() {
+        let n = 2 * MAX_SYNTAX_DEPTH as usize;
+        let cases = [
+            ("+", format!("local x = {}", vec!["a"; n].join(" + ")), "+"),
+            ("and", format!("local x = {}", vec!["a"; n].join(" and ")), "and"),
+            ("field", format!("local x = t{}", ".a".repeat(n)), "."),
+            ("call", format!("local x = f{}", "(1)".repeat(n)), "("),
+            ("method", format!("local x = t{}", ":m()".repeat(n)), ":"),
+            ("index", format!("local x = t{}", "[1]".repeat(n)), "["),
+            ("call statement", format!("f{}", "()".repeat(n)), "("),
+        ];
+        for (what, code, link) in cases {
+            let source = format!("{code}\nprint(x)\n");
+            let tree = parse(&source);
+            assert!(errors_of(&tree, crate::syntax::tree::ParseErrorKind::Syntax).is_empty(), "{what}: {:?}", tree.errors.first());
+            let too_deep = errors_of(&tree, crate::syntax::tree::ParseErrorKind::TooDeep);
+            assert_eq!(too_deep.len(), 1, "{what}");
+            let (start, end) = (too_deep[0].start as usize, too_deep[0].end as usize);
+            assert!(source[start..].starts_with(link), "{what}: reported from the first link left out");
+            assert_eq!(end, code.len(), "{what}: reported to the end of the chain");
+            assert!(tree_depth(&tree) <= MAX_SYNTAX_DEPTH + 2, "{what}: depth {}", tree_depth(&tree));
+            assert_last_statement_is_print(&tree, what);
+        }
+    }
+
+    /// Nesting past `MAX_NESTING_DEPTH` — Lua 5.1 itself rejects nesting past
+    /// 200 levels — is cut off the same way, without the parser recursing past
+    /// the limit.
+    #[test]
+    fn nesting_past_the_limit_is_cut_off() {
+        let n = 2 * MAX_NESTING_DEPTH as usize;
+        let cases = [
+            ("parentheses", format!("local x = {}1{}", "(".repeat(n), ")".repeat(n))),
+            ("calls in arguments", format!("local x = {}1{}", "f(".repeat(n), ")".repeat(n))),
+            ("tables", format!("local x = {}{}", "{".repeat(n), "}".repeat(n))),
+            ("keyed tables", format!("local x = {}1{}", "{a = ".repeat(n), "}".repeat(n))),
+            ("index keys", format!("local x = {}1{}", "t[".repeat(n), "]".repeat(n))),
+            ("not", format!("local x = {}true", "not ".repeat(n))),
+            ("unary minus", format!("local x = {}1", "- ".repeat(n))),
+            ("..", format!("local x = {}", vec!["a"; n].join(" .. "))),
+            ("^", format!("local x = {}", vec!["a"; n].join(" ^ "))),
+            ("functions", format!("local x = {}1{}", "function() return ".repeat(n), " end".repeat(n))),
+            ("function bodies", format!("local x = {}1{}", "function() if a then return ".repeat(n), " end end".repeat(n))),
+            ("ifs", format!("{}x(){}", "if a then\n".repeat(n), "\nend".repeat(n))),
+            ("loops", format!("{}x(){}", "while a do repeat\n".repeat(n), "\nuntil b end".repeat(n))),
+            ("else branches", format!("{}x(){}", "if a then elseif b then else\n".repeat(n), "\nend".repeat(n))),
+        ];
+        for (what, code) in cases {
+            let source = format!("{code}\nprint(x)\n");
+            let tree = parse(&source);
+            assert!(errors_of(&tree, crate::syntax::tree::ParseErrorKind::Syntax).is_empty(), "{what}: {:?}", tree.errors.first());
+            assert_eq!(errors_of(&tree, crate::syntax::tree::ParseErrorKind::TooDeep).len(), 1, "{what}");
+            assert!(tree_depth(&tree) <= MAX_NESTING_DEPTH + 8, "{what}: depth {}", tree_depth(&tree));
+            assert_last_statement_is_print(&tree, what);
+        }
+    }
+
+    /// Nesting within the limit is no error.
+    #[test]
+    fn nesting_within_the_limit_parses_whole() {
+        let n = 200;
+        for code in [
+            format!("local x = {}1{}", "(".repeat(n), ")".repeat(n)),
+            format!("local x = {}", vec!["a"; n].join(" .. ")),
+            format!("{}x(){}", "if a then\n".repeat(n), "\nend".repeat(n)),
+        ] {
+            let tree = parse(&code);
+            assert!(tree.errors.is_empty(), "{:?}", tree.errors.first());
+        }
+    }
+
+    /// The parser never recurses past `MAX_NESTING_DEPTH`, and does its
+    /// recursion on stack segments of its own, so even a thread with a small
+    /// stack parses any nesting.
+    #[test]
+    fn deep_nesting_parses_on_a_small_stack() {
+        let n = 200_000;
+        let source = format!("local x = {}1{}\nlocal y = {}\nprint(x)\n", "(".repeat(n), ")".repeat(n), vec!["a"; n].join(" + "));
+        let tree = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || parse(&source))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(tree.errors.len(), 2, "{:?}", tree.errors);
+        assert_last_statement_is_print(&tree, "small stack");
     }
 
     fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -1,7 +1,7 @@
 use crate::analysis::AnalysisResult;
 use crate::ast::Operator;
 use crate::types::{Expr, ExprId, ScopeIndex, Symbol, SymbolIndex};
-use super::{DiagnosticPass, WowDiagnostic, effective_type, is_type_permissive, is_expr_truthiness_uncertain, unwrap_to_inner_expr};
+use super::{DiagnosticPass, WowDiagnostic, effective_type, is_type_permissive, unwrap_to_inner_expr, TruthinessUncertainty};
 
 pub struct RedundantLogical;
 
@@ -155,6 +155,7 @@ fn lhs_symbol_has_loop_body_reassignment(analysis: &AnalysisResult, lhs: ExprId,
 
 impl DiagnosticPass for RedundantLogical {
     fn run(&self, analysis: &AnalysisResult, _tree: &crate::syntax::tree::SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
+        let mut uncertainty = TruthinessUncertainty::default();
         for site in &analysis.ir.binary_op_sites {
             let Expr::BinaryOp { op, lhs, .. } = *analysis.expr(site.expr_id) else { continue };
 
@@ -192,7 +193,7 @@ impl DiagnosticPass for RedundantLogical {
             // could be nil at runtime, so they only matter for the truthy-LHS
             // (`Or`) path — a lateinit/unannotated field won't resolve to a
             // falsy type, making the `And` path a no-op.
-            if is_expr_truthiness_uncertain(analysis, lhs) { continue; }
+            if uncertainty.of(analysis, lhs) { continue; }
 
             // Skip symbols whose initial definition (version 0) was nil/falsy:
             // loop-body branch merges can make a later version appear always

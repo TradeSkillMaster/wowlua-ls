@@ -3495,6 +3495,31 @@ mod tests {
         }
     }
 
+    /// Code past the parser's depth limit is a parse error, but no syntax error:
+    /// unlike a typo it never goes away by typing on, so it mustn't make each
+    /// edit of the file skip the rescans a broken tree skips — the instance
+    /// fields its methods write would drop out of the workspace until restart.
+    #[test]
+    fn too_deep_code_keeps_the_files_instance_fields() {
+        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let file_path = PathBuf::from("/project/test.lua");
+        let class = "---@class Counter\nlocal Counter = {}\nfunction Counter:Reset() self.count = 0 end\n";
+        let rebuild = |ws: &mut WorkspaceState, src: &str| {
+            let tree = crate::syntax::parser::parse(src);
+            maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), ws);
+            tree.errors.iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        rebuild(&mut ws, class);
+        rebuild(&mut ws, class);
+        assert!(ws.ws_file_self_fields.contains_key(&file_path), "seeded");
+
+        let terms = crate::syntax::parser::MAX_SYNTAX_DEPTH as usize + 10;
+        let deep = format!("{class}local total = {}\n", vec!["1"; terms].join(" + "));
+        assert_eq!(rebuild(&mut ws, &deep), [crate::syntax::tree::ParseErrorKind::TooDeep]);
+        assert!(ws.ws_file_self_fields.contains_key(&file_path), "an edit of a file holding too-deep code keeps its instance fields");
+    }
+
     #[test]
     fn secret_annotation_edits_trigger_rebuild() {
         // A `@secret-*` edit changes other files' analysis (guard narrowing,

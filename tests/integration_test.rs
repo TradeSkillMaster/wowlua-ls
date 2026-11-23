@@ -848,8 +848,9 @@ fn collect_diagnostics_inprocess(
     // Syntax errors are still testable via `diag:` assertions but are excluded
     // from the unasserted diagnostic check — they are structural parse failures
     // (always visible in the editor) and their codes are free-form messages that
-    // can't be suppressed via `---@diagnostic disable`.
-    for e in &tree.errors {
+    // can't be suppressed via `---@diagnostic disable`. Depth-limit errors come
+    // from `run_diagnostics`, as `safety-limit`.
+    for e in tree.errors.iter().filter(|e| e.kind == wowlua_ls::syntax::tree::ParseErrorKind::Syntax) {
         let start = numbers.from_offset(e.start as usize);
         let start_line = start.0.0;
         if !lsp::diagnostics::is_suppressed("syntax", start_line, suppressions) {
@@ -1598,6 +1599,15 @@ fn event_register_by_name() {
 fn call_func_generics() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/call-func-generics.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn deep_annotation_type() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/deep-annotation-type.lua",
         with_stubs: false,
         scan_dir: None,
     });

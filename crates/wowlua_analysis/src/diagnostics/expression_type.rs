@@ -4,6 +4,7 @@ use crate::syntax::tree::SyntaxTree;
 use crate::syntax::{SyntaxKind, SyntaxNode, TextSize};
 use crate::types::{TableIndex, ValueType};
 use super::{DiagnosticPass, WowDiagnostic};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub struct ExpressionType;
 
@@ -158,11 +159,11 @@ fn infer_node_type(node: SyntaxNode<'_>, name_type: &dyn Fn(&str) -> Option<Valu
             if let Some(op) = op_token {
                 match op.kind() {
                     SyntaxKind::AndKeyword => {
-                        rhs.and_then(|r| infer_node_type(r, name_type))
+                        rhs.and_then(|r| ensure_sufficient_stack(|| infer_node_type(r, name_type)))
                     }
                     SyntaxKind::OrKeyword => {
-                        let lhs_type = infer_node_type(lhs, name_type);
-                        let rhs_type = rhs.and_then(|r| infer_node_type(r, name_type));
+                        let lhs_type = ensure_sufficient_stack(|| infer_node_type(lhs, name_type));
+                        let rhs_type = rhs.and_then(|r| ensure_sufficient_stack(|| infer_node_type(r, name_type)));
                         match (lhs_type, rhs_type) {
                             (Some(l), Some(r)) => Some(ValueType::make_union(vec![l, r])),
                             (Some(l), None) => Some(l),
@@ -191,7 +192,7 @@ fn infer_node_type(node: SyntaxNode<'_>, name_type: &dyn Fn(&str) -> Option<Valu
         }
         SyntaxKind::GroupedExpression => {
             let inner = node.children().next()?;
-            infer_node_type(inner, name_type)
+            ensure_sufficient_stack(|| infer_node_type(inner, name_type))
         }
         SyntaxKind::NameRef | SyntaxKind::ExpressionList => {
             // NameRef wraps a single Name token; ExpressionList wraps expressions
@@ -209,7 +210,7 @@ fn infer_node_type(node: SyntaxNode<'_>, name_type: &dyn Fn(&str) -> Option<Valu
                         _ => {}
                     }
                     crate::syntax::NodeOrToken::Node(child_node) => {
-                        if let Some(t) = infer_node_type(child_node, name_type) {
+                        if let Some(t) = ensure_sufficient_stack(|| infer_node_type(child_node, name_type)) {
                             return Some(t);
                         }
                     }
@@ -220,7 +221,7 @@ fn infer_node_type(node: SyntaxNode<'_>, name_type: &dyn Fn(&str) -> Option<Valu
         SyntaxKind::ReturnStatement => {
             // "return <expr>" — descend into the expression list child
             node.children().next()
-                .and_then(|child| infer_node_type(child, name_type))
+                .and_then(|child| ensure_sufficient_stack(|| infer_node_type(child, name_type)))
         }
         _ => None,
     }

@@ -1,5 +1,6 @@
 pub mod lexer;
 pub mod syntax_kind;
+pub mod stack;
 
 pub use syntax_kind::SyntaxKind;
 

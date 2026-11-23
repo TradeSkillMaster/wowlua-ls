@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 impl AnalysisResult {
     pub fn code_lens(&self) -> Vec<CodeLensData> {
@@ -137,7 +138,7 @@ impl AnalysisResult {
             if class_methods.get(parent_name).is_some_and(|m| m.contains(method_name)) {
                 return Some(parent_name.to_string());
             }
-            if let Some(name) = self.find_overridden_parent_inner(parent_idx, method_name, class_methods, visited) {
+            if let Some(name) = ensure_sufficient_stack(|| self.find_overridden_parent_inner(parent_idx, method_name, class_methods, visited)) {
                 return Some(name);
             }
         }

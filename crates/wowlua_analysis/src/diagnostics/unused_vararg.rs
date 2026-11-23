@@ -2,6 +2,7 @@ use crate::analysis::AnalysisResult;
 use crate::ast::{AstNode, FunctionDefinition};
 use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 use super::{DiagnosticPass, WowDiagnostic};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub struct UnusedVararg;
 
@@ -47,7 +48,7 @@ fn body_uses_varargs(body: SyntaxNode<'_>) -> bool {
                 if n.kind() == SyntaxKind::FunctionDefinition {
                     continue;
                 }
-                if body_uses_varargs(n) {
+                if ensure_sufficient_stack(|| body_uses_varargs(n)) {
                     return true;
                 }
             }

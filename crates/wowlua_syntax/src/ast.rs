@@ -2,6 +2,7 @@
 
 use crate::syntax::{SyntaxNode, SyntaxToken, NodeOrToken};
 use crate::syntax::SyntaxKind;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub trait AstNode<'a>: Sized {
     fn cast(node: SyntaxNode<'a>) -> Option<Self>;
@@ -199,7 +200,7 @@ impl<'a> Identifier<'a> {
                     NodeOrToken::Node(n) => match n.kind() {
                         SyntaxKind::NameRef
                         | SyntaxKind::DotAccess
-                        | SyntaxKind::BracketAccess => Self::collect_names(n, out),
+                        | SyntaxKind::BracketAccess => ensure_sufficient_stack(|| Self::collect_names(n, out)),
                         _ => {}
                     }
                     NodeOrToken::Token(t) if t.kind() == SyntaxKind::Name => {
@@ -220,7 +221,7 @@ impl<'a> Identifier<'a> {
                         SyntaxKind::NameRef
                         | SyntaxKind::DotAccess
                         | SyntaxKind::BracketAccess => {
-                            Self::collect_names(n, out);
+                            ensure_sufficient_stack(|| Self::collect_names(n, out));
                         }
                         SyntaxKind::MethodCall
                         | SyntaxKind::FunctionCall
@@ -304,7 +305,7 @@ impl<'a> Identifier<'a> {
             match child.kind() {
                 SyntaxKind::MethodCall | SyntaxKind::FunctionCall => return true,
                 SyntaxKind::NameRef | SyntaxKind::DotAccess | SyntaxKind::BracketAccess => {
-                    if Self::has_call_descendant(child) {
+                    if ensure_sufficient_stack(|| Self::has_call_descendant(child)) {
                         return true;
                     }
                 }
@@ -335,7 +336,7 @@ impl<'a> Identifier<'a> {
         for child in node.children() {
             match child.kind() {
                 SyntaxKind::NameRef | SyntaxKind::DotAccess | SyntaxKind::BracketAccess => {
-                    if Self::check_non_string_bracket(child) {
+                    if ensure_sufficient_stack(|| Self::check_non_string_bracket(child)) {
                         return true;
                     }
                 }
@@ -365,7 +366,7 @@ impl<'a> Identifier<'a> {
                     NodeOrToken::Node(n) => match n.kind() {
                         SyntaxKind::NameRef
                         | SyntaxKind::DotAccess
-                        | SyntaxKind::BracketAccess => Self::collect_names_with_brackets(n, out),
+                        | SyntaxKind::BracketAccess => ensure_sufficient_stack(|| Self::collect_names_with_brackets(n, out)),
                         _ => {}
                     }
                     NodeOrToken::Token(t) if t.kind() == SyntaxKind::Name => {
@@ -388,7 +389,7 @@ impl<'a> Identifier<'a> {
                         SyntaxKind::NameRef
                         | SyntaxKind::DotAccess
                         | SyntaxKind::BracketAccess => {
-                            Self::collect_names_with_brackets(n, out);
+                            ensure_sufficient_stack(|| Self::collect_names_with_brackets(n, out));
                         }
                         _ => {}
                     }
@@ -422,7 +423,7 @@ impl<'a> Identifier<'a> {
         for child in node.children() {
             match child.kind() {
                 SyntaxKind::NameRef | SyntaxKind::DotAccess | SyntaxKind::BracketAccess => {
-                    if Self::check_dynamic_bracket_in_chain(child) {
+                    if ensure_sufficient_stack(|| Self::check_dynamic_bracket_in_chain(child)) {
                         return true;
                     }
                 }
@@ -441,7 +442,7 @@ impl<'a> Identifier<'a> {
         for child in node.children() {
             match child.kind() {
                 SyntaxKind::NameRef | SyntaxKind::DotAccess | SyntaxKind::BracketAccess => {
-                    if Self::check_complex_dynamic_bracket_in_chain(child) {
+                    if ensure_sufficient_stack(|| Self::check_complex_dynamic_bracket_in_chain(child)) {
                         return true;
                     }
                 }

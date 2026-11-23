@@ -1,12 +1,15 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use crate::collections::HashSet;
 use crate::ast::*;
 use crate::syntax::SyntaxKind;
 use crate::syntax::{SyntaxNode, NodeOrToken};
+use crate::syntax::tree::NodeId;
 use crate::types::*;
 use super::{Analysis, AssertImplication, Ir, NarrowTarget};
 use super::build_ir::OverloadCheck;
 use super::guard_functions::GuardSite;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 enum OrTermEffect {
     /// `x == nil` — value is nil
@@ -16,7 +19,7 @@ enum OrTermEffect {
 }
 
 /// How an `and`/`or` LHS guard narrows a symbol for the RHS.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum GuardNarrow {
     /// Nil comparison (`x ~= nil and ...`): strip only nil
     StripNil,
@@ -44,32 +47,112 @@ pub(super) type SymbolGuards = Vec<(SymbolIndex, GuardNarrow)>;
 /// Field-chain targets with the narrowing each receives.
 pub(super) type FieldGuards = Vec<(SymbolIndex, Vec<String>, GuardNarrow)>;
 
-/// The operands of an `op` (`and`/`or`) chain, left to right: `a and b and c` →
-/// `[a, b, c]`. Mirrors the parser's shapes — left-nested chains, parentheses,
-/// and the flat `None[x, And[y, z]]` form it produces for mixed precedence.
-pub(super) fn chain_operands<'t>(expr: Expression<'t>, op: Operator, out: &mut Vec<Expression<'t>>) {
-    match expr {
-        Expression::GroupedExpression(g) => {
-            if let Some(inner) = g.get_expression() {
-                chain_operands(inner, op, out);
-            }
+/// Add `guard` to a chain collector's answer unless an earlier operand already
+/// gave it: narrowing a symbol again the same way changes nothing, and lowering
+/// pays a narrowed version per guard at every later level, so a chain repeating
+/// one (`not a or not a or …`) would grow its IR with the square of its length.
+pub(super) fn push_guard<T: PartialEq>(guards: &mut Vec<T>, guard: T) {
+    if !guards.contains(&guard) {
+        guards.push(guard);
+    }
+}
+
+/// What a chain guard collector last found, and for which chain prefix.
+///
+/// Lowering an `and`/`or` chain asks each collector (`collect_or_chain_guards`,
+/// `secret_chain_guards`, …) about the left operand of every level: each prefix
+/// of the chain in turn, bottom up, each one operand longer than the last. Every
+/// collector's answer for a prefix is its answer for the prefix one shorter plus
+/// the last operand's, so it starts from the answer it kept rather than walking
+/// the whole prefix again — once per chain, not once per level, which a chain
+/// thousands of operands long otherwise pays for quadratically. One answer is
+/// kept, keyed by the prefix's node, the scope and the collector's polarity: an
+/// operand containing a chain of its own replaces it, and the level after reads
+/// that prefix the slow way.
+pub(super) struct PrefixCache<T>(RefCell<Option<(NodeId, ScopeIndex, bool, T)>>);
+
+impl<T> Default for PrefixCache<T> {
+    fn default() -> Self {
+        Self(RefCell::new(None))
+    }
+}
+
+impl<T: Clone> PrefixCache<T> {
+    pub(super) fn get(&self, prefix: &Expression<'_>, scope: ScopeIndex, polarity: bool) -> Option<T> {
+        let id = prefix.syntax().id;
+        self.0.borrow().as_ref()
+            .filter(|(node, s, p, _)| *node == id && *s == scope && *p == polarity)
+            .map(|(_, _, _, answer)| answer.clone())
+    }
+
+    pub(super) fn set(&self, prefix: &Expression<'_>, scope: ScopeIndex, polarity: bool, answer: &T) {
+        *self.0.borrow_mut() = Some((prefix.syntax().id, scope, polarity, answer.clone()));
+    }
+}
+
+/// A [`PrefixCache`] per chain guard collector.
+#[derive(Default)]
+pub(super) struct ChainPrefixCaches {
+    pub(super) and_lhs_guard: PrefixCache<Option<(SymbolIndex, GuardNarrow)>>,
+    pub(super) and_guards: PrefixCache<SymbolGuards>,
+    pub(super) or_guards: PrefixCache<SymbolGuards>,
+    pub(super) and_field_guards: PrefixCache<FieldGuards>,
+    pub(super) or_field_guards: PrefixCache<FieldGuards>,
+    pub(super) and_flavor_guards: PrefixCache<u8>,
+    pub(super) secret_guards: PrefixCache<(SymbolGuards, FieldGuards)>,
+    pub(super) guard_call_guards: PrefixCache<(SymbolGuards, FieldGuards)>,
+    pub(super) secret_context: PrefixCache<super::secret_context::SecretContext>,
+}
+
+/// The operands of an `op` (`and`/`or`) chain, left to right (`a and b and c` →
+/// `[a, b, c]`), after the longest prefix of it `cache` holds an answer for:
+/// that answer, and the operands after the prefix. Mirrors the parser's shapes
+/// — left-nested chains, parentheses, and the flat `None[x, And[y, z]]` form it
+/// produces for mixed precedence — walking down the chain's left spine in a
+/// loop, since it is as deep as the chain is long.
+pub(super) fn cached_chain_operands<'t, T: Clone>(
+    cache: &PrefixCache<T>,
+    expr: Expression<'t>,
+    op: Operator,
+    scope: ScopeIndex,
+    polarity: bool,
+) -> (Option<T>, Vec<Expression<'t>>) {
+    let mut reversed = Vec::new();
+    let mut prefix = None;
+    let mut next = Some(expr);
+    while let Some(expr) = next.take() {
+        if let Some(answer) = cache.get(&expr, scope, polarity) {
+            prefix = Some(answer);
+            break;
         }
+        step_chain_operands(expr, op, &mut reversed, &mut next);
+    }
+    reversed.reverse();
+    (prefix, reversed)
+}
+
+/// One step down an `op` chain's left spine: the operands
+/// right of `expr`'s left side, rightmost first, onto `reversed`, and its left
+/// side into `next`.
+fn step_chain_operands<'t>(expr: Expression<'t>, op: Operator, reversed: &mut Vec<Expression<'t>>, next: &mut Option<Expression<'t>>) {
+    match expr {
+        Expression::GroupedExpression(g) => *next = g.get_expression(),
         Expression::BinaryExpression(bin) if bin.kind() == op => {
             if let [lhs, rhs] = bin.get_terms().as_slice() {
-                chain_operands(*lhs, op, out);
-                out.push(*rhs);
+                reversed.push(*rhs);
+                *next = Some(*lhs);
             }
         }
         Expression::BinaryExpression(bin) if bin.kind() == Operator::None => {
             match bin.get_terms().as_slice() {
                 [lhs, Expression::BinaryExpression(inner)] if inner.kind() == op => {
-                    chain_operands(*lhs, op, out);
-                    out.extend(inner.get_terms());
+                    reversed.extend(inner.get_terms().into_iter().rev());
+                    *next = Some(*lhs);
                 }
-                _ => out.push(expr),
+                _ => reversed.push(expr),
             }
         }
-        _ => out.push(expr),
+        _ => reversed.push(expr),
     }
 }
 
@@ -115,18 +198,26 @@ pub fn wow_project_guard_mask(expr: &Expression<'_>) -> Option<u8> {
             let is_eq = match bin.kind() {
                 Operator::Equals => true,
                 Operator::NotEquals => false,
-                Operator::Or => return Some(wow_project_guard_mask(lhs)? | wow_project_guard_mask(rhs)?),
+                // The right operand first: in a chain it is a single comparison,
+                // and when it isn't a `WOW_PROJECT_ID` one the chain isn't
+                // either — settled without walking the left side, which the
+                // narrowing asks about again at every level of a long chain.
+                Operator::Or => {
+                    let rhs = ensure_sufficient_stack(|| wow_project_guard_mask(rhs))?;
+                    return Some(ensure_sufficient_stack(|| wow_project_guard_mask(lhs))? | rhs);
+                }
                 Operator::And => {
-                    return Some(wow_project_guard_mask(lhs)? & wow_project_guard_mask(rhs)?).filter(|&mask| mask != 0);
+                    let rhs = ensure_sufficient_stack(|| wow_project_guard_mask(rhs))?;
+                    return Some(ensure_sufficient_stack(|| wow_project_guard_mask(lhs))? & rhs).filter(|&mask| mask != 0);
                 }
                 _ => return None,
             };
             let mask = crate::flavor::wow_project_constant_flavor(&extract_wow_project_comparison(lhs, rhs)?)?;
             Some(if is_eq { mask } else { crate::flavor::FLAVOR_ALL & !mask })
         }
-        Expression::GroupedExpression(g) => wow_project_guard_mask(&g.get_expression()?),
+        Expression::GroupedExpression(g) => ensure_sufficient_stack(|| wow_project_guard_mask(&g.get_expression()?)),
         Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
-            wow_project_guard_mask(u.get_terms().first()?).map(|mask| crate::flavor::FLAVOR_ALL & !mask)
+            ensure_sufficient_stack(|| wow_project_guard_mask(u.get_terms().first()?)).map(|mask| crate::flavor::FLAVOR_ALL & !mask)
         }
         _ => None,
     }
@@ -222,13 +313,13 @@ impl<'a> Analysis<'a> {
             }
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    return self.try_flavor_narrow(&inner, parent_scope, target_scope, is_then_branch);
+                    return ensure_sufficient_stack(|| self.try_flavor_narrow(&inner, parent_scope, target_scope, is_then_branch));
                 }
                 false
             }
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 if let Some(inner) = u.get_terms().into_iter().next() {
-                    return self.try_flavor_narrow(&inner, parent_scope, target_scope, !is_then_branch);
+                    return ensure_sufficient_stack(|| self.try_flavor_narrow(&inner, parent_scope, target_scope, !is_then_branch));
                 }
                 false
             }
@@ -371,7 +462,7 @@ impl<'a> Analysis<'a> {
             // Unwrap grouping: `if (x) then`
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    self.analyze_nil_guard_inner(&inner, parent_scope, target_scope, is_then_branch);
+                    ensure_sufficient_stack(|| self.analyze_nil_guard_inner(&inner, parent_scope, target_scope, is_then_branch));
                 }
             }
             // Custom type guard: `if IsType(x, "Foo") then`
@@ -380,7 +471,7 @@ impl<'a> Analysis<'a> {
             // `not expr` flips the branch sense
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 if let Some(inner) = u.get_terms().into_iter().next() {
-                    self.analyze_nil_guard_inner(&inner, parent_scope, target_scope, !is_then_branch);
+                    ensure_sufficient_stack(|| self.analyze_nil_guard_inner(&inner, parent_scope, target_scope, !is_then_branch));
                 }
             }
             _ => {}
@@ -505,7 +596,7 @@ impl<'a> Analysis<'a> {
                     if terms.len() >= 2 {
                         for term in &terms {
                             self.try_flavor_narrow(term, parent_scope, target_scope, true);
-                            self.analyze_nil_guard_inner(term, parent_scope, target_scope, true);
+                            ensure_sufficient_stack(|| self.analyze_nil_guard_inner(term, parent_scope, target_scope, true));
                         }
                         return;
                     }
@@ -528,7 +619,7 @@ impl<'a> Analysis<'a> {
                     if terms.len() >= 2 {
                         for term in &terms {
                             self.try_flavor_narrow(term, parent_scope, target_scope, false);
-                            self.analyze_nil_guard_inner(term, parent_scope, target_scope, false);
+                            ensure_sufficient_stack(|| self.analyze_nil_guard_inner(term, parent_scope, target_scope, false));
                         }
                         return;
                     }
@@ -902,7 +993,7 @@ impl<'a> Analysis<'a> {
                 None
             }
             Expression::GroupedExpression(g) => {
-                g.get_expression().and_then(|inner| self.extract_or_term_effect(&inner, parent_scope))
+                g.get_expression().and_then(|inner| ensure_sufficient_stack(|| self.extract_or_term_effect(&inner, parent_scope)))
             }
             _ => None,
         }
@@ -913,7 +1004,7 @@ impl<'a> Analysis<'a> {
     fn flatten_or_terms<'b>(expr: &Expression<'b>) -> Vec<Expression<'b>> {
         match expr {
             Expression::BinaryExpression(bin) if matches!(bin.kind(), Operator::Or) => {
-                bin.get_terms().iter().flat_map(|t| Self::flatten_or_terms(t)).collect()
+                bin.get_terms().iter().flat_map(|t| ensure_sufficient_stack(|| Self::flatten_or_terms(t))).collect()
             }
             other => {
                 vec![Expression::cast(other.syntax()).unwrap()]
@@ -1003,7 +1094,7 @@ impl<'a> Analysis<'a> {
                     let terms = bin.get_terms();
                     if terms.len() >= 2 {
                         for term in &terms {
-                            self.analyze_early_exit_guard(term, scope_idx);
+                            ensure_sufficient_stack(|| self.analyze_early_exit_guard(term, scope_idx));
                         }
                         return;
                     }
@@ -1104,7 +1195,7 @@ impl<'a> Analysis<'a> {
             }
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    self.analyze_early_exit_guard(&inner, scope_idx);
+                    ensure_sufficient_stack(|| self.analyze_early_exit_guard(&inner, scope_idx));
                 }
             }
             // `if issecretvalue(x) then return end` → x is not secret after
@@ -1172,7 +1263,7 @@ impl<'a> Analysis<'a> {
             }
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    Self::extract_nil_guard_symbols(&inner, out, ir, scope_idx);
+                    ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(&inner, out, ir, scope_idx));
                 }
             }
             _ => {}
@@ -1236,13 +1327,13 @@ impl<'a> Analysis<'a> {
                 if matches!(bin.kind(), Operator::And | Operator::None) =>
             {
                 for term in &bin.get_terms() {
-                    Self::collect_and_truthiness_terms(term, ir, scope_idx, truthy, falsy)?;
+                    ensure_sufficient_stack(|| Self::collect_and_truthiness_terms(term, ir, scope_idx, truthy, falsy))?;
                 }
                 Some(())
             }
             Expression::GroupedExpression(g) => {
                 let inner = g.get_expression()?;
-                Self::collect_and_truthiness_terms(&inner, ir, scope_idx, truthy, falsy)
+                ensure_sufficient_stack(|| Self::collect_and_truthiness_terms(&inner, ir, scope_idx, truthy, falsy))
             }
             _ => None,
         }
@@ -1277,10 +1368,10 @@ impl<'a> Analysis<'a> {
             let branches = if_chain.if_branches();
             if let Some(else_branch) = if_chain.else_branch() {
                 let all_if_ok = branches.iter().all(|b| {
-                    b.block().is_some_and(|bl| self.block_ensures_assigned_or_exits_in(&bl, var_name, region, scope))
+                    b.block().is_some_and(|bl| ensure_sufficient_stack(|| self.block_ensures_assigned_or_exits_in(&bl, var_name, region, scope)))
                 });
                 let else_ok = else_branch.block().is_some_and(|bl| {
-                    self.block_ensures_assigned_or_exits_in(&bl, var_name, region, scope)
+                    ensure_sufficient_stack(|| self.block_ensures_assigned_or_exits_in(&bl, var_name, region, scope))
                 });
                 if all_if_ok && else_ok {
                     return true;
@@ -1344,7 +1435,7 @@ impl<'a> Analysis<'a> {
             }
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    return Self::extract_nil_guard_field(&inner);
+                    return ensure_sufficient_stack(|| Self::extract_nil_guard_field(&inner));
                 }
                 vec![]
             }
@@ -1494,7 +1585,7 @@ impl<'a> Analysis<'a> {
                 let op = bin.kind();
                 if matches!(op, Operator::And | Operator::None) {
                     for term in &bin.get_terms() {
-                        self.narrow_assert_expr(term, scope_idx);
+                        ensure_sufficient_stack(|| self.narrow_assert_expr(term, scope_idx));
                     }
                     return;
                 }
@@ -1572,7 +1663,7 @@ impl<'a> Analysis<'a> {
             }
             Expression::GroupedExpression(group) => {
                 if let Some(inner) = group.get_expression() {
-                    self.narrow_assert_expr(&inner, scope_idx);
+                    ensure_sufficient_stack(|| self.narrow_assert_expr(&inner, scope_idx));
                 }
             }
             _ => {}
@@ -1584,7 +1675,7 @@ impl<'a> Analysis<'a> {
     fn bare_name_symbol(&self, expr: &Expression<'_>, scope_idx: ScopeIndex) -> Option<SymbolIndex> {
         match expr {
             Expression::GroupedExpression(g) => {
-                g.get_expression().and_then(|inner| self.bare_name_symbol(&inner, scope_idx))
+                g.get_expression().and_then(|inner| ensure_sufficient_stack(|| self.bare_name_symbol(&inner, scope_idx)))
             }
             Expression::Identifier(ident) => {
                 let names = ident.names();
@@ -1603,7 +1694,7 @@ impl<'a> Analysis<'a> {
     fn not_operand_symbol(&self, expr: &Expression<'_>, scope_idx: ScopeIndex) -> Option<SymbolIndex> {
         match expr {
             Expression::GroupedExpression(g) => {
-                g.get_expression().and_then(|inner| self.not_operand_symbol(&inner, scope_idx))
+                g.get_expression().and_then(|inner| ensure_sufficient_stack(|| self.not_operand_symbol(&inner, scope_idx)))
             }
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 u.get_terms().first().and_then(|operand| self.bare_name_symbol(operand, scope_idx))
@@ -1620,7 +1711,7 @@ impl<'a> Analysis<'a> {
             _ => None,
         };
         match expr {
-            Expression::GroupedExpression(g) => g.get_expression().and_then(|inner| self.nil_tested_symbol(&inner, scope_idx)),
+            Expression::GroupedExpression(g) => g.get_expression().and_then(|inner| ensure_sufficient_stack(|| self.nil_tested_symbol(&inner, scope_idx))),
             Expression::BinaryExpression(b) if b.kind() == Operator::Equals => {
                 let is_nil = |e: &Expression<'_>| matches!(e, Expression::Literal(l) if l.is_nil());
                 match b.get_terms().as_slice() {
@@ -3101,7 +3192,7 @@ impl<'a> Analysis<'a> {
             Expression::Literal(lit) => Some(lit.get_number()?.to_string()),
             Expression::UnaryExpression(u) if matches!(u.kind(), Operator::Subtract) => {
                 let inner = u.get_terms().into_iter().next()?;
-                Some(format!("-{}", Self::extract_number_literal(&inner)?))
+                Some(format!("-{}", ensure_sufficient_stack(|| Self::extract_number_literal(&inner))?))
             }
             _ => None,
         }
@@ -3278,7 +3369,7 @@ impl<'a> Analysis<'a> {
                     {
                         continue;
                     }
-                    if Self::node_contains_break(n) {
+                    if ensure_sufficient_stack(|| Self::node_contains_break(n)) {
                         return true;
                     }
                 }
@@ -3328,7 +3419,7 @@ impl<'a> Analysis<'a> {
                     let terms = bin.get_terms();
                     if terms.len() >= 2 {
                         for term in &terms {
-                            self.collect_exit_narrowings_inner(term, scope_idx, true, result);
+                            ensure_sufficient_stack(|| self.collect_exit_narrowings_inner(term, scope_idx, true, result));
                         }
                         return;
                     }
@@ -3338,7 +3429,7 @@ impl<'a> Analysis<'a> {
                     let terms = bin.get_terms();
                     if terms.len() >= 2 {
                         for term in &terms {
-                            self.collect_exit_narrowings_inner(term, scope_idx, false, result);
+                            ensure_sufficient_stack(|| self.collect_exit_narrowings_inner(term, scope_idx, false, result));
                         }
                         return;
                     }
@@ -3369,13 +3460,13 @@ impl<'a> Analysis<'a> {
             // `not expr` flips the branch sense
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 if let Some(inner) = u.get_terms().into_iter().next() {
-                    self.collect_exit_narrowings_inner(&inner, scope_idx, !is_then_branch, result);
+                    ensure_sufficient_stack(|| self.collect_exit_narrowings_inner(&inner, scope_idx, !is_then_branch, result));
                 }
             }
             // Unwrap grouping
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
-                    self.collect_exit_narrowings_inner(&inner, scope_idx, is_then_branch, result);
+                    ensure_sufficient_stack(|| self.collect_exit_narrowings_inner(&inner, scope_idx, is_then_branch, result));
                 }
             }
             _ => {}
@@ -4282,7 +4373,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = lhs
             && let Some(inner) = g.get_expression() {
-                return self.detect_and_lhs_field_guard(&inner, scope_idx);
+                return ensure_sufficient_stack(|| self.detect_and_lhs_field_guard(&inner, scope_idx));
         }
         // Bare field truthiness: `self.field and ...` or `self._state.x and ...`
         if let Expression::Identifier(ident) = lhs {
@@ -4332,10 +4423,20 @@ impl<'a> Analysis<'a> {
     /// `type(x) == "string"`), detect which symbol should be narrowed.
     /// Returns (symbol_index, guard_narrow_kind) if a guard pattern is found.
     pub(super) fn detect_and_lhs_guard(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> Option<(SymbolIndex, GuardNarrow)> {
+        let cache = &self.chain_prefixes.and_lhs_guard;
+        if let Some(found) = cache.get(lhs, scope_idx, true) {
+            return found;
+        }
+        let found = self.detect_and_lhs_guard_uncached(lhs, scope_idx);
+        cache.set(lhs, scope_idx, true, &found);
+        found
+    }
+
+    fn detect_and_lhs_guard_uncached(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> Option<(SymbolIndex, GuardNarrow)> {
         // Unwrap parenthesized expressions: `(x and y) and ...` → look inside
         if let Expression::GroupedExpression(g) = lhs
             && let Some(inner) = g.get_expression() {
-                return self.detect_and_lhs_guard(&inner, scope_idx);
+                return ensure_sufficient_stack(|| self.detect_and_lhs_guard(&inner, scope_idx));
         }
         // Bare name: `x and ...` → truthiness guard (strip nil + false)
         // Also resolves boolean type-guard aliases: `isString and ...` → FilterTo(String) on target
@@ -4358,14 +4459,14 @@ impl<'a> Analysis<'a> {
             if matches!(bin.kind(), Operator::And) {
                 let terms = bin.get_terms();
                 if let Some(first) = terms.first() {
-                    return self.detect_and_lhs_guard(first, scope_idx);
+                    return ensure_sufficient_stack(|| self.detect_and_lhs_guard(first, scope_idx));
                 }
             }
             if matches!(bin.kind(), Operator::None) {
                 let terms = bin.get_terms();
                 if let [first, Expression::BinaryExpression(rhs_bin)] = terms.as_slice()
                     && matches!(rhs_bin.kind(), Operator::And) {
-                        return self.detect_and_lhs_guard(first, scope_idx);
+                        return ensure_sufficient_stack(|| self.detect_and_lhs_guard(first, scope_idx));
                     }
             }
             if matches!(bin.kind(), Operator::Equals) {
@@ -4410,8 +4511,13 @@ impl<'a> Analysis<'a> {
     /// returns guards for `[a, b, c]` — all intermediate operands that must be
     /// truthy for the RHS to execute.
     pub(super) fn collect_and_chain_guards(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> Vec<(SymbolIndex, GuardNarrow)> {
+        let cache = &self.chain_prefixes.and_guards;
+        if let Some(guards) = cache.get(lhs, scope_idx, true) {
+            return guards;
+        }
         let mut guards = Vec::new();
         self.collect_and_chain_guards_inner(lhs, scope_idx, &mut guards);
+        cache.set(lhs, scope_idx, true, &guards);
         guards
     }
 
@@ -4419,7 +4525,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = expr {
             if let Some(inner) = g.get_expression() {
-                self.collect_and_chain_guards_inner(&inner, scope_idx, guards);
+                ensure_sufficient_stack(|| self.collect_and_chain_guards_inner(&inner, scope_idx, guards));
             }
             return;
         }
@@ -4427,11 +4533,14 @@ impl<'a> Analysis<'a> {
             if matches!(bin.kind(), Operator::And) {
                 let terms = bin.get_terms();
                 if let [lhs, rhs] = terms.as_slice() {
-                    // Recurse into LHS to collect earlier guards
-                    self.collect_and_chain_guards_inner(lhs, scope_idx, guards);
+                    // Recurse into LHS to collect earlier guards, unless the level below kept them.
+                    match self.chain_prefixes.and_guards.get(lhs, scope_idx, true) {
+                        Some(earlier) => guards.extend(earlier),
+                        None => ensure_sufficient_stack(|| self.collect_and_chain_guards_inner(lhs, scope_idx, guards)),
+                    }
                     // The RHS of this inner `and` is also a guard for the outer RHS
                     if let Some(g) = self.detect_and_lhs_guard_leaf(rhs, scope_idx) {
-                        guards.push(g);
+                        push_guard(guards, g);
                     }
                 }
                 return;
@@ -4444,14 +4553,14 @@ impl<'a> Analysis<'a> {
                 let terms = bin.get_terms();
                 if let [lhs, Expression::BinaryExpression(rhs_bin)] = terms.as_slice()
                     && matches!(rhs_bin.kind(), Operator::And) {
-                        self.collect_and_chain_guards_inner(lhs, scope_idx, guards);
+                        ensure_sufficient_stack(|| self.collect_and_chain_guards_inner(lhs, scope_idx, guards));
                         let rhs_terms = rhs_bin.get_terms();
                         if let [mid, rhs_of_and] = rhs_terms.as_slice() {
                             if let Some(g) = self.detect_and_lhs_guard_leaf(mid, scope_idx) {
-                                guards.push(g);
+                                push_guard(guards, g);
                             }
                             if let Some(g) = self.detect_and_lhs_guard_leaf(rhs_of_and, scope_idx) {
-                                guards.push(g);
+                                push_guard(guards, g);
                             }
                         }
                         return;
@@ -4460,7 +4569,7 @@ impl<'a> Analysis<'a> {
         }
         // Base case: a leaf expression (identifier or comparison)
         if let Some(g) = self.detect_and_lhs_guard_leaf(expr, scope_idx) {
-            guards.push(g);
+            push_guard(guards, g);
         }
     }
 
@@ -4468,8 +4577,13 @@ impl<'a> Analysis<'a> {
     /// For `self.a and self.b and func(self.a, self.b)`, returns guards for
     /// both `self.a` and `self.b`. Each guard includes `strip_falsy`.
     pub(super) fn collect_and_chain_field_guards(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> Vec<(SymbolIndex, Vec<String>, GuardNarrow)> {
+        let cache = &self.chain_prefixes.and_field_guards;
+        if let Some(guards) = cache.get(lhs, scope_idx, true) {
+            return guards;
+        }
         let mut guards = Vec::new();
         self.collect_and_chain_field_guards_inner(lhs, scope_idx, &mut guards);
+        cache.set(lhs, scope_idx, true, &guards);
         guards
     }
 
@@ -4477,7 +4591,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = expr {
             if let Some(inner) = g.get_expression() {
-                self.collect_and_chain_field_guards_inner(&inner, scope_idx, guards);
+                ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(&inner, scope_idx, guards));
             }
             return;
         }
@@ -4485,9 +4599,12 @@ impl<'a> Analysis<'a> {
             if matches!(bin.kind(), Operator::And) {
                 let terms = bin.get_terms();
                 if let [lhs, rhs] = terms.as_slice() {
-                    self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards);
+                    match self.chain_prefixes.and_field_guards.get(lhs, scope_idx, true) {
+                        Some(earlier) => guards.extend(earlier),
+                        None => ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards)),
+                    }
                     if let Some(g) = self.detect_and_lhs_field_guard(rhs, scope_idx) {
-                        guards.push(g);
+                        push_guard(guards, g);
                     }
                 }
                 return;
@@ -4496,14 +4613,14 @@ impl<'a> Analysis<'a> {
                 let terms = bin.get_terms();
                 if let [lhs, Expression::BinaryExpression(rhs_bin)] = terms.as_slice()
                     && matches!(rhs_bin.kind(), Operator::And) {
-                        self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards);
+                        ensure_sufficient_stack(|| self.collect_and_chain_field_guards_inner(lhs, scope_idx, guards));
                         let rhs_terms = rhs_bin.get_terms();
                         if let [mid, rhs_of_and] = rhs_terms.as_slice() {
                             if let Some(g) = self.detect_and_lhs_field_guard(mid, scope_idx) {
-                                guards.push(g);
+                                push_guard(guards, g);
                             }
                             if let Some(g) = self.detect_and_lhs_field_guard(rhs_of_and, scope_idx) {
-                                guards.push(g);
+                                push_guard(guards, g);
                             }
                         }
                         return;
@@ -4511,7 +4628,7 @@ impl<'a> Analysis<'a> {
             }
         }
         if let Some(g) = self.detect_and_lhs_field_guard(expr, scope_idx) {
-            guards.push(g);
+            push_guard(guards, g);
         }
     }
 
@@ -4520,8 +4637,13 @@ impl<'a> Analysis<'a> {
     /// inferred guards, `WOW_PROJECT_ID` comparisons, and their `not`).
     /// A return of 0 means no flavor guard was detected.
     pub(super) fn collect_and_chain_flavor_guards(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> u8 {
+        let cache = &self.chain_prefixes.and_flavor_guards;
+        if let Some(combined) = cache.get(lhs, scope_idx, true) {
+            return combined;
+        }
         let mut combined: u8 = 0;
         self.collect_and_chain_flavor_guards_inner(lhs, scope_idx, &mut combined);
+        cache.set(lhs, scope_idx, true, &combined);
         combined
     }
 
@@ -4529,7 +4651,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = expr {
             if let Some(inner) = g.get_expression() {
-                self.collect_and_chain_flavor_guards_inner(&inner, scope_idx, combined);
+                ensure_sufficient_stack(|| self.collect_and_chain_flavor_guards_inner(&inner, scope_idx, combined));
             }
             return;
         }
@@ -4537,7 +4659,11 @@ impl<'a> Analysis<'a> {
             if matches!(bin.kind(), Operator::And) {
                 let terms = bin.get_terms();
                 if let [lhs, rhs] = terms.as_slice() {
-                    self.collect_and_chain_flavor_guards_inner(lhs, scope_idx, combined);
+                    // The level below kept its mask, computed from no mask.
+                    match self.chain_prefixes.and_flavor_guards.get(lhs, scope_idx, true) {
+                        Some(earlier) if *combined == 0 => *combined = earlier,
+                        _ => ensure_sufficient_stack(|| self.collect_and_chain_flavor_guards_inner(lhs, scope_idx, combined)),
+                    }
                     if let Some(mask) = self.detect_and_lhs_flavor_guard_leaf(rhs, scope_idx) {
                         *combined = if *combined == 0 { mask } else { *combined & mask };
                     }
@@ -4548,7 +4674,7 @@ impl<'a> Analysis<'a> {
                 let terms = bin.get_terms();
                 if let [lhs, Expression::BinaryExpression(rhs_bin)] = terms.as_slice()
                     && matches!(rhs_bin.kind(), Operator::And) {
-                        self.collect_and_chain_flavor_guards_inner(lhs, scope_idx, combined);
+                        ensure_sufficient_stack(|| self.collect_and_chain_flavor_guards_inner(lhs, scope_idx, combined));
                         let rhs_terms = rhs_bin.get_terms();
                         if let [mid, _] = rhs_terms.as_slice()
                             && let Some(mask) = self.detect_and_lhs_flavor_guard_leaf(mid, scope_idx) {
@@ -4569,12 +4695,12 @@ impl<'a> Analysis<'a> {
             Expression::Identifier(ident) => self.flavor_guard_mask_for_ident(ident, scope_idx),
             Expression::BinaryExpression(_) => wow_project_guard_mask(expr),
             Expression::GroupedExpression(g) => {
-                g.get_expression().and_then(|inner| self.detect_and_lhs_flavor_guard_leaf(&inner, scope_idx))
+                g.get_expression().and_then(|inner| ensure_sufficient_stack(|| self.detect_and_lhs_flavor_guard_leaf(&inner, scope_idx)))
             }
             // `not guard and ...`: the RHS only runs where the guard is false.
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 let inner = u.get_terms().into_iter().next()?;
-                self.detect_and_lhs_flavor_guard_leaf(&inner, scope_idx)
+                ensure_sufficient_stack(|| self.detect_and_lhs_flavor_guard_leaf(&inner, scope_idx))
                     .map(|mask| crate::flavor::FLAVOR_ALL & !mask)
                     .filter(|&mask| mask != 0)
             }
@@ -4587,7 +4713,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = expr
             && let Some(inner) = g.get_expression() {
-                return self.detect_and_lhs_guard_leaf(&inner, scope_idx);
+                return ensure_sufficient_stack(|| self.detect_and_lhs_guard_leaf(&inner, scope_idx));
         }
         if let Expression::Identifier(ident) = expr {
             let names = ident.names();
@@ -4647,7 +4773,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = lhs
             && let Some(inner) = g.get_expression() {
-                return self.detect_or_lhs_guard(&inner, scope_idx);
+                return ensure_sufficient_stack(|| self.detect_or_lhs_guard(&inner, scope_idx));
         }
         // `not x or ...` → x is truthy in RHS (strip nil + false)
         if let Expression::UnaryExpression(u) = lhs
@@ -4690,8 +4816,13 @@ impl<'a> Analysis<'a> {
     /// `[g1, g2]` — every inverse-nil guard (`not x`, `x == nil`) that must be
     /// falsy for the RHS to execute, so each guarded symbol is non-nil in the RHS.
     pub(super) fn collect_or_chain_guards(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> Vec<(SymbolIndex, GuardNarrow)> {
+        let cache = &self.chain_prefixes.or_guards;
+        if let Some(guards) = cache.get(lhs, scope_idx, false) {
+            return guards;
+        }
         let mut guards = Vec::new();
         self.collect_or_chain_guards_inner(lhs, scope_idx, &mut guards);
+        cache.set(lhs, scope_idx, false, &guards);
         guards
     }
 
@@ -4699,7 +4830,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = expr {
             if let Some(inner) = g.get_expression() {
-                self.collect_or_chain_guards_inner(&inner, scope_idx, guards);
+                ensure_sufficient_stack(|| self.collect_or_chain_guards_inner(&inner, scope_idx, guards));
             }
             return;
         }
@@ -4707,11 +4838,14 @@ impl<'a> Analysis<'a> {
             if matches!(bin.kind(), Operator::Or) {
                 let terms = bin.get_terms();
                 if let [lhs, rhs] = terms.as_slice() {
-                    // Recurse into LHS to collect earlier guards
-                    self.collect_or_chain_guards_inner(lhs, scope_idx, guards);
+                    // Recurse into LHS to collect earlier guards, unless the level below kept them.
+                    match self.chain_prefixes.or_guards.get(lhs, scope_idx, false) {
+                        Some(earlier) => guards.extend(earlier),
+                        None => ensure_sufficient_stack(|| self.collect_or_chain_guards_inner(lhs, scope_idx, guards)),
+                    }
                     // The RHS of this inner `or` is also a guard for the outer RHS
                     if let Some(g) = self.detect_or_lhs_guard(rhs, scope_idx) {
-                        guards.push(g);
+                        push_guard(guards, g);
                     }
                 }
                 return;
@@ -4724,14 +4858,14 @@ impl<'a> Analysis<'a> {
                 let terms = bin.get_terms();
                 if let [lhs, Expression::BinaryExpression(rhs_bin)] = terms.as_slice()
                     && matches!(rhs_bin.kind(), Operator::Or) {
-                        self.collect_or_chain_guards_inner(lhs, scope_idx, guards);
+                        ensure_sufficient_stack(|| self.collect_or_chain_guards_inner(lhs, scope_idx, guards));
                         let rhs_terms = rhs_bin.get_terms();
                         if let [mid, rhs_of_or] = rhs_terms.as_slice() {
                             if let Some(g) = self.detect_or_lhs_guard(mid, scope_idx) {
-                                guards.push(g);
+                                push_guard(guards, g);
                             }
                             if let Some(g) = self.detect_or_lhs_guard(rhs_of_or, scope_idx) {
-                                guards.push(g);
+                                push_guard(guards, g);
                             }
                         }
                         return;
@@ -4740,7 +4874,7 @@ impl<'a> Analysis<'a> {
         }
         // Base case: a leaf expression (`not x`, `x == nil`)
         if let Some(g) = self.detect_or_lhs_guard(expr, scope_idx) {
-            guards.push(g);
+            push_guard(guards, g);
         }
     }
 
@@ -4751,7 +4885,7 @@ impl<'a> Analysis<'a> {
         // Unwrap parenthesized expressions
         if let Expression::GroupedExpression(g) = lhs
             && let Some(inner) = g.get_expression() {
-                return self.detect_or_lhs_field_guard(&inner, scope_idx);
+                return ensure_sufficient_stack(|| self.detect_or_lhs_field_guard(&inner, scope_idx));
         }
         // `not self.field or ...` or `not self._state.x or ...`
         if let Expression::UnaryExpression(u) = lhs
@@ -4793,9 +4927,14 @@ impl<'a> Analysis<'a> {
     /// runs only when all of them are falsy, so in `a or self.f == nil or self.f()`
     /// `self.f` is non-nil at the call.
     pub(super) fn collect_or_chain_field_guards(&self, lhs: &Expression<'_>, scope_idx: ScopeIndex) -> FieldGuards {
-        let mut operands = Vec::new();
-        chain_operands(*lhs, Operator::Or, &mut operands);
-        operands.iter().filter_map(|operand| self.detect_or_lhs_field_guard(operand, scope_idx)).collect()
+        let cache = &self.chain_prefixes.or_field_guards;
+        let (earlier, operands) = cached_chain_operands(cache, *lhs, Operator::Or, scope_idx, false);
+        let mut guards = earlier.unwrap_or_default();
+        for guard in operands.iter().filter_map(|operand| self.detect_or_lhs_field_guard(operand, scope_idx)) {
+            push_guard(&mut guards, guard);
+        }
+        cache.set(lhs, scope_idx, false, &guards);
+        guards
     }
 
     /// Detect `event == "EVENT_NAME"` where `event` is a simple identifier being

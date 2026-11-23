@@ -15,6 +15,7 @@ use super::annotation_scanning::{
     is_select_varargs, collect_statements_recursive, infer_type_category, receiver_name,
     build_var_to_class, funcall_has_chained_receiver,
 };
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// First string-literal argument of `call`'s (outer) argument list — used as a
 /// class-name hint for defclass resolution (`DefineClass("X")`).
@@ -432,7 +433,7 @@ fn collect_table_globals(root: &SyntaxNode<'_>, locals: &HashSet<String>) -> Has
 fn classify_body_ctor_entry(field: SyntaxNode<'_>, value: &Expression<'_>, scope: &CalleeScope<'_>, body_calls: &BodyCalls<'_>) -> FieldValueKind {
     match value {
         Expression::TableConstructor(tc) => FieldValueKind::Table(
-            ctor_entry_kinds(tc, |field, value| classify_body_ctor_entry(field, value, scope, body_calls))
+            ctor_entry_kinds(tc, |field, value| ensure_sufficient_stack(|| classify_body_ctor_entry(field, value, scope, body_calls)))
                 .into_iter()
                 .map(|f| (f.name, f.kind))
                 .collect(),
@@ -871,7 +872,7 @@ fn classify_value_kind_resolving_scalars(
     }
     match expr {
         Expression::TableConstructor(tc) => FieldValueKind::Table(
-            ctor_entry_kinds(tc, |_, value| classify_value_kind_resolving_scalars(value, scalars, scope))
+            ctor_entry_kinds(tc, |_, value| ensure_sufficient_stack(|| classify_value_kind_resolving_scalars(value, scalars, scope)))
                 .into_iter()
                 .map(|f| (f.name, f.kind))
                 .collect(),
@@ -1209,7 +1210,7 @@ impl CtorEntryScan<'_> {
                 Expression::TableConstructor(nested) if super::extract_class_from_field_comments(field.syntax()).is_none() => {
                     let mut nested_path = path.to_vec();
                     nested_path.push(name);
-                    self.push(globals, entries, owner, &nested_path, nested);
+                    ensure_sufficient_stack(|| self.push(globals, entries, owner, &nested_path, nested));
                 }
                 _ => {}
             }
@@ -1335,25 +1336,25 @@ fn collect_return_bareness(block: &Block<'_>, out: &mut Vec<bool>) {
             }
             Statement::If(chain) => {
                 for branch in chain.if_branches() {
-                    if let Some(inner) = branch.block() { collect_return_bareness(&inner, out); }
+                    if let Some(inner) = branch.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
                 }
                 if let Some(eb) = chain.else_branch()
-                    && let Some(inner) = eb.block() { collect_return_bareness(&inner, out); }
+                    && let Some(inner) = eb.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
             }
             Statement::Do(g) => {
-                if let Some(inner) = g.block() { collect_return_bareness(&inner, out); }
+                if let Some(inner) = g.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
             }
             Statement::While(w) => {
-                if let Some(inner) = w.block() { collect_return_bareness(&inner, out); }
+                if let Some(inner) = w.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
             }
             Statement::Repeat(r) => {
-                if let Some(inner) = r.block() { collect_return_bareness(&inner, out); }
+                if let Some(inner) = r.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
             }
             Statement::ForCountLoop(f) => {
-                if let Some(inner) = f.block() { collect_return_bareness(&inner, out); }
+                if let Some(inner) = f.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
             }
             Statement::ForInLoop(f) => {
-                if let Some(inner) = f.block() { collect_return_bareness(&inner, out); }
+                if let Some(inner) = f.block() { ensure_sufficient_stack(|| collect_return_bareness(&inner, out)); }
             }
             _ => {}
         }
@@ -1605,7 +1606,7 @@ fn scan_nested_typed_local_methods(
                     child.remove(&p);
                 }
             }
-            scan_nested_typed_local_methods(&body, &child, true, owned_path, out);
+            ensure_sufficient_stack(|| scan_nested_typed_local_methods(&body, &child, true, owned_path, out));
         }
     }
 }
@@ -3410,7 +3411,7 @@ fn extract_string_arg_from_call_chain(call: &FunctionCall<'_>) -> Option<String>
         }
     // Check nested call in the identifier (for method chains)
     let nested = ident.syntax().children().find_map(FunctionCall::cast)?;
-    extract_string_arg_from_call_chain(&nested)
+    ensure_sufficient_stack(|| extract_string_arg_from_call_chain(&nested))
 }
 
 /// The nested *receiver* call of `call`, if any — the call whose result `call` is
@@ -3451,7 +3452,7 @@ fn chain_is_string_keyed_navigation(call: &FunctionCall<'_>) -> bool {
         return false;
     }
     match nested_receiver_call(call) {
-        Some(nested) => chain_is_string_keyed_navigation(&nested),
+        Some(nested) => ensure_sufficient_stack(|| chain_is_string_keyed_navigation(&nested)),
         None => true, // reached the bare-name root
     }
 }
@@ -3765,7 +3766,7 @@ impl<'g> MovedMembers<'g, '_> {
                 continue;
             }
             out.push(typed_from_call(&write, self.undone));
-            self.push_at(&write, next, out);
+            ensure_sufficient_stack(|| self.push_at(&write, next, out));
         }
         self.expanding.pop();
     }
@@ -3980,7 +3981,7 @@ pub fn extract_table_literal_annotation(tc: &crate::ast::TableConstructor<'_>) -
             } else {
                 match &value {
                     Expression::TableConstructor(nested) => {
-                        extract_table_literal_annotation(nested)
+                        ensure_sufficient_stack(|| extract_table_literal_annotation(nested))
                             .unwrap_or_else(|| AnnotationType::Simple("table".into()))
                     }
                     // Typed by its shape (an operator's result, `a == b`, too), as a

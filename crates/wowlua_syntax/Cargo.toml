@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 serde = { version = "1.0.219", features = ["derive"] }
 log = "0.4"
+stacker = "0.1"

@@ -92,8 +92,8 @@ fn analyze_one_file(
     let suppressions = annotations::scan_diagnostic_directives(root);
     let numbers = line_numbers::LinePositions::from(text.as_str());
 
-    // Syntax errors
-    for e in &tree.errors {
+    // Syntax errors (depth-limit errors are reported by `run_diagnostics`, as `safety-limit`)
+    for e in tree.errors.iter().filter(|e| e.kind == syntax::tree::ParseErrorKind::Syntax) {
         let start = numbers.from_offset(e.start as usize);
         let start_line = start.0.0;
         if !lsp::diagnostics::is_suppressed(SYNTAX_CODE, start_line, &suppressions) {

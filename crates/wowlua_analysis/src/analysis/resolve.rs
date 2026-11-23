@@ -3,6 +3,7 @@ use crate::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::types::*;
 use super::Analysis;
+use crate::syntax::stack::ensure_sufficient_stack;
 use super::build_ir::OverloadCheck;
 
 // ── Type Resolution (Phase 2) ──────────────────────────────────────────────────
@@ -755,7 +756,7 @@ impl<'a> Analysis<'a> {
     fn assigned_non_nil(&mut self, rhs: ExprId) -> bool {
         if let Expr::BranchMerge(paths) = self.expr(rhs) {
             let paths = paths.clone();
-            return paths.into_iter().all(|path| self.assigned_non_nil(path));
+            return paths.into_iter().all(|path| ensure_sufficient_stack(|| self.assigned_non_nil(path)));
         }
         self.resolve_expr(rhs).is_some_and(|t| !t.contains_nil())
     }
@@ -3160,9 +3161,9 @@ impl<'a> Analysis<'a> {
     fn or_chain_table_index(&self, expr_id: ExprId) -> Option<TableIndex> {
         match self.ir.expr(expr_id) {
             Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) => {
-                self.or_chain_table_index(*inner)
+                ensure_sufficient_stack(|| self.or_chain_table_index(*inner))
             }
-            Expr::AssignNarrow { inner, .. } => self.or_chain_table_index(*inner),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.or_chain_table_index(*inner)),
             Expr::BinaryOp { op: Operator::Or, lhs, rhs } => {
                 // Prefer the constructor side (RHS of `x or CreateFrame(...)`).
                 self.or_operand_table_index(*rhs)
@@ -3963,9 +3964,8 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Maximum recursion depth for expression resolution. Prevents stack overflow
-    /// on deeply nested builder chains or pathological field access patterns.
-    const MAX_RESOLVE_DEPTH: usize = 200;
+    /// Maximum recursion depth for expression resolution (see `super::MAX_RESOLVE_DEPTH`).
+    const MAX_RESOLVE_DEPTH: usize = super::MAX_RESOLVE_DEPTH;
 
     /// Maximum number of `resolve_expr` calls per analysis. Pathological inputs
     /// (e.g. deeply nested braces with repeated function patterns from fuzzing)
@@ -4039,7 +4039,7 @@ impl<'a> Analysis<'a> {
                 *slot = true;
             }
             self.resolve_depth += 1;
-            let result = self.resolve_expr_inner(expr_id);
+            let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id));
             self.resolve_depth -= 1;
             if let Some(slot) = self.resolving_exprs.get_mut(expr_id.val()) {
                 *slot = false;
@@ -4167,7 +4167,9 @@ impl<'a> Analysis<'a> {
                 return self.resolve_chain_iteratively(&chain);
             }
         }
-        // Depth limit: prevent stack overflow on deeply nested chains
+        // Depth limit: bounds how far resolution follows one statement's value
+        // into another's (`MAX_RESOLVE_DEPTH`); its stack comes from
+        // `ensure_sufficient_stack`.
         if self.resolve_depth >= Self::MAX_RESOLVE_DEPTH {
             if self.safety_limit_hit.is_none() {
                 self.safety_limit_hit = Some(format!(
@@ -4183,7 +4185,7 @@ impl<'a> Analysis<'a> {
         }
         self.resolve_depth += 1;
         let waits = self.placeholder_waits;
-        let result = self.resolve_expr_inner(expr_id);
+        let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id));
         self.resolve_depth -= 1;
         if let Some(slot) = self.resolving_exprs.get_mut(expr_id.val()) {
             *slot = false;
@@ -4830,10 +4832,10 @@ impl<'a> Analysis<'a> {
         if let Some(&copy) = self.ir.exported_tables.get(&idx)
             && !self.ir.table(idx).fields.contains_key(field)
         {
-            self.fetch_cross_file_field(copy, field);
+            ensure_sufficient_stack(|| self.fetch_cross_file_field(copy, field));
         }
         if let Some(class) = self.ir.class_table_field(idx, field) {
-            self.fetch_cross_file_field(class, field);
+            ensure_sufficient_stack(|| self.fetch_cross_file_field(class, field));
         }
         let fetch = |ir: &super::Ir| ir.get_field(idx, field).map(|fi| FetchedField::of(fi, &ir.ext));
         let mut fetched = fetch(&self.ir);

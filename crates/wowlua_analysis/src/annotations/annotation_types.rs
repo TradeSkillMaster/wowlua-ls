@@ -368,11 +368,49 @@ pub fn detect_event_params_from_generic(
     Some((constraint.clone(), param_idx))
 }
 
+/// The deepest an annotation type nests (`fun(a: fun(b: ...))`,
+/// `table<K, table<K, ...>>`, `T[][]...`, `T??...`): each step through the type
+/// parser is a level. Every walk over the parsed type and the `ValueType` built
+/// from it recurses about this deep, so the cap keeps those walks small;
+/// hand-written types stay within a handful of levels. A type nested past it
+/// reads as `any` from that level down, and `malformed-annotation` reports it
+/// (`type_exceeds_depth_limit`).
+pub const MAX_TYPE_DEPTH: u32 = 64;
+
+/// How deep the type parser is, and whether it went past [`MAX_TYPE_DEPTH`].
+#[derive(Default)]
+struct TypeDepth {
+    level: u32,
+    exceeded: bool,
+}
+
 pub fn parse_type(s: &str) -> AnnotationType {
+    parse_type_at(s, &mut TypeDepth::default())
+}
+
+/// Whether the type `s` nests deeper than [`MAX_TYPE_DEPTH`].
+pub fn type_exceeds_depth_limit(s: &str) -> bool {
+    let mut nesting = TypeDepth::default();
+    parse_type_at(s, &mut nesting);
+    nesting.exceeded
+}
+
+fn parse_type_at(s: &str, nesting: &mut TypeDepth) -> AnnotationType {
+    if nesting.level >= MAX_TYPE_DEPTH {
+        nesting.exceeded = true;
+        return AnnotationType::Simple("any".to_string());
+    }
+    nesting.level += 1;
+    let parsed = crate::syntax::stack::ensure_sufficient_stack(|| parse_type_body(s, nesting));
+    nesting.level -= 1;
+    parsed
+}
+
+fn parse_type_body(s: &str, nesting: &mut TypeDepth) -> AnnotationType {
     let s = s.trim();
     if s.is_empty() { return AnnotationType::Simple(s.to_string()); }
     if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
-        return AnnotationType::Backtick(Box::new(parse_type(&s[1..s.len()-1])));
+        return AnnotationType::Backtick(Box::new(parse_type_at(&s[1..s.len()-1], nesting)));
     }
     // `& ...M` — intersection-of-varargs: a single value that is the intersection
     // of all types collected by the variadic generic `...M`.  Parses as
@@ -381,7 +419,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
     if let Some(rest) = s.strip_prefix('&') {
         let rest = rest.trim();
         if rest.starts_with("...") {
-            let inner = parse_type(rest);
+            let inner = parse_type_at(rest, nesting);
             return AnnotationType::Intersection(vec![inner]);
         }
     }
@@ -392,7 +430,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
         let inner_type = if inner.is_empty() {
             AnnotationType::Simple("any".to_string())
         } else {
-            parse_type(inner)
+            parse_type_at(inner, nesting)
         };
         return AnnotationType::VarArgs(Box::new(inner_type));
     }
@@ -405,7 +443,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
         let base = if rest.is_empty() {
             AnnotationType::Simple("any".to_string())
         } else {
-            parse_type(rest)
+            parse_type_at(rest, nesting)
         };
         return AnnotationType::Union(vec![base, AnnotationType::Simple("nil".to_string())]);
     }
@@ -422,7 +460,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
             }
         }
         if depth == 0 && !found_return_colon {
-            let base_type = parse_type(without_bang);
+            let base_type = parse_type_at(without_bang, nesting);
             return AnnotationType::NonNil(Box::new(base_type));
         }
     }
@@ -442,19 +480,19 @@ pub fn parse_type(s: &str) -> AnnotationType {
             let base_type = if without_q.is_empty() {
                 AnnotationType::Simple("any".to_string())
             } else {
-                parse_type(without_q)
+                parse_type_at(without_q, nesting)
             };
             return AnnotationType::Union(vec![base_type, AnnotationType::Simple("nil".to_string())]);
         }
     }
     let union_parts = split_at_top_level(s, '|');
     if union_parts.len() > 1 {
-        let parts: Vec<AnnotationType> = union_parts.iter().map(|p| parse_type(p.trim())).collect();
+        let parts: Vec<AnnotationType> = union_parts.iter().map(|p| parse_type_at(p.trim(), nesting)).collect();
         return AnnotationType::Union(parts);
     }
     let intersection_parts = split_at_top_level(s, '&');
     if intersection_parts.len() > 1 {
-        let parts: Vec<AnnotationType> = intersection_parts.iter().map(|p| parse_type(p.trim())).collect();
+        let parts: Vec<AnnotationType> = intersection_parts.iter().map(|p| parse_type_at(p.trim(), nesting)).collect();
         return AnnotationType::Intersection(parts);
     }
     // `keyof X` — checked after `|`/`&` splits so `FrameEvent & keyof self` parses
@@ -480,14 +518,14 @@ pub fn parse_type(s: &str) -> AnnotationType {
             let inner = &s[1..s.len() - 1];
             let parts = split_at_top_level(inner, ',');
             if parts.len() > 1 {
-                return AnnotationType::Tuple(parse_tuple_positions(&parts), None);
+                return AnnotationType::Tuple(parse_tuple_positions(&parts, nesting), None);
             }
-            return parse_type(inner);
+            return parse_type_at(inner, nesting);
         }
     }
     let fun_str = s.strip_prefix("async ").unwrap_or(s);
     if fun_str.starts_with("fun(")
-        && let Some(sig) = parse_overload(fun_str) {
+        && let Some(sig) = parse_overload_at(fun_str, nesting) {
             return AnnotationType::Fun(sig.params, sig.returns, sig.is_vararg);
         }
     // `[T1, T2, ...]` — LuaLS fixed-shape tuple syntax. Lower to a table literal
@@ -507,7 +545,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .enumerate()
-            .map(|(i, p)| (format!("[{}]", i + 1), parse_type(p)))
+            .map(|(i, p)| (format!("[{}]", i + 1), parse_type_at(p, nesting)))
             .collect();
         if fields.is_empty() {
             return AnnotationType::Simple("table".to_string());
@@ -532,13 +570,13 @@ pub fn parse_type(s: &str) -> AnnotationType {
             let inner = s[bstart + 1..s.len() - 1].trim();
             if inner.is_empty() {
                 // T[] — array type
-                let base = parse_type(base_str);
+                let base = parse_type_at(base_str, nesting);
                 return AnnotationType::Array(Box::new(base));
             } else if !base_str.is_empty()
                 && base_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
                 // T[K] — indexed access type (base must be a simple identifier)
-                let key = parse_type(inner);
+                let key = parse_type_at(inner, nesting);
                 return AnnotationType::IndexedAccess(base_str.to_string(), Box::new(key));
             }
         }
@@ -548,7 +586,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
             let base = s[..lt_pos].trim();
             let args_str = &s[lt_pos+1..s.len()-1];
             let args = split_at_top_level(args_str, ',');
-            let arg_types: Vec<AnnotationType> = args.iter().map(|a| parse_type(a.trim())).collect();
+            let arg_types: Vec<AnnotationType> = args.iter().map(|a| parse_type_at(a.trim(), nesting)).collect();
             return AnnotationType::Parameterized(base.to_string(), arg_types);
         }
     if s.starts_with('{') && s.ends_with('}') {
@@ -574,10 +612,10 @@ pub fn parse_type(s: &str) -> AnnotationType {
                         // matching extract_bracket_literal_key format for bracket access.
                         if key_str.bytes().all(|b| b.is_ascii_digit()) {
                             let field_name = format!("[{}]", key_str);
-                            let field_type = parse_type(val_str);
+                            let field_type = parse_type_at(val_str, nesting);
                             fields.push((field_name, field_type));
                         } else if indexed_key.is_none() {
-                            indexed_key = Some((parse_type(key_str), parse_type(val_str)));
+                            indexed_key = Some((parse_type_at(key_str, nesting), parse_type_at(val_str, nesting)));
                         }
                     }
                     continue;
@@ -592,7 +630,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
                     (name, false)
                 };
                 if !name.is_empty() && !type_str.is_empty() {
-                    let mut field_type = parse_type(type_str);
+                    let mut field_type = parse_type_at(type_str, nesting);
                     if optional {
                         field_type = AnnotationType::Union(vec![field_type, AnnotationType::Simple("nil".to_string())]);
                     }
@@ -620,7 +658,7 @@ pub fn parse_type(s: &str) -> AnnotationType {
     }
     if let Some(inner) = s.strip_prefix("...")
         && !inner.is_empty() {
-            return parse_type(inner);
+            return parse_type_at(inner, nesting);
         }
     AnnotationType::Simple(s.to_string())
 }
@@ -634,6 +672,10 @@ pub struct OverloadSig {
 }
 
 pub fn parse_overload(s: &str) -> Option<OverloadSig> {
+    parse_overload_at(s, &mut TypeDepth::default())
+}
+
+fn parse_overload_at(s: &str, nesting: &mut TypeDepth) -> Option<OverloadSig> {
     let s = s.trim();
     let rest = s.strip_prefix("fun(")?;
     let mut depth = 1u32;
@@ -662,7 +704,7 @@ pub fn parse_overload(s: &str) -> Option<OverloadSig> {
                 is_vararg = true;
                 let vararg_type_str = vararg_type_str.trim();
                 if !vararg_type_str.is_empty() {
-                    let ann_type = parse_type(vararg_type_str);
+                    let ann_type = parse_type_at(vararg_type_str, nesting);
                     params.push(ParamInfo { name: "...".to_string(), typ: ann_type, optional: false, description: None });
                 }
                 continue;
@@ -671,7 +713,7 @@ pub fn parse_overload(s: &str) -> Option<OverloadSig> {
                 let trimmed = name.trim();
                 let optional = trimmed.ends_with('?');
                 let name = trimmed.trim_end_matches('?').to_string();
-                let ann_type = parse_type(type_str.trim());
+                let ann_type = parse_type_at(type_str.trim(), nesting);
                 params.push(ParamInfo { name, typ: ann_type, optional, description: None });
             } else {
                 let optional = part.ends_with('?');
@@ -688,19 +730,19 @@ pub fn parse_overload(s: &str) -> Option<OverloadSig> {
     let returns = if let Some(ret_str) = after_paren.strip_prefix(':') {
         let ret_str = ret_str.trim();
         if ret_str.is_empty() { Vec::new() }
-        else { split_params(ret_str).iter().map(|r| parse_type(r.trim())).collect() }
+        else { split_params(ret_str).iter().map(|r| parse_type_at(r.trim(), nesting)).collect() }
     } else { Vec::new() };
 
     Some(OverloadSig { params, returns, is_vararg, is_return_only: false })
 }
 
-fn parse_tuple_positions(parts: &[&str]) -> Vec<TuplePosition> {
+fn parse_tuple_positions(parts: &[&str], nesting: &mut TypeDepth) -> Vec<TuplePosition> {
     parts.iter().filter_map(|part| {
         let part = part.trim();
         if part.is_empty() { return None; }
         let type_text = extract_type_prefix(part);
         let name = extract_trailing_ident(part[type_text.len()..].trim());
-        Some(TuplePosition { typ: parse_type(type_text), name })
+        Some(TuplePosition { typ: parse_type_at(type_text, nesting), name })
     }).collect()
 }
 
@@ -782,7 +824,7 @@ pub fn parse_return_line(s: &str, force_tuple: bool) -> (AnnotationType, Option<
             let inner = &rem[1..end];
             let after = rem[end + 1..].trim_start();
             let parts = split_at_top_level(inner, ',');
-            let positions = parse_tuple_positions(&parts);
+            let positions = parse_tuple_positions(&parts, &mut TypeDepth::default());
             let (case_trailing, next_rem) = {
                 let mut split = None;
                 let bytes = after.as_bytes();

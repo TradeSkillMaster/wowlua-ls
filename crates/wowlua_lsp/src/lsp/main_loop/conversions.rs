@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub(super) fn defnode_to_range(def: crate::types::DefNode, numbers: &crate::lsp::SafeLinePositions) -> Range {
     numbers.lsp_range(def.start as usize, def.end as usize, use_utf8())
@@ -21,7 +22,7 @@ pub(super) fn entry_to_document_symbol(
         None
     } else {
         Some(entry.children.into_iter()
-            .map(|c| entry_to_document_symbol(c, numbers))
+            .map(|c| ensure_sufficient_stack(|| entry_to_document_symbol(c, numbers)))
             .collect())
     };
     let tags = if entry.deprecated {

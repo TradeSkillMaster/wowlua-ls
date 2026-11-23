@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// Union the resolved types of every `FunctionRet` symbol in `rets` whose
 /// slot index matches `slot`. Returns `None` when no matching symbols exist
@@ -176,8 +177,8 @@ pub fn inferred_return_types(ir: &Ir, func: &Function) -> Vec<ValueType> {
     }).collect()
 }
 
-/// Maximum recursion depth for read-only expression resolution.
-const MAX_QUERY_RESOLVE_DEPTH: usize = 200;
+/// Maximum recursion depth for read-only expression resolution, the fixpoint's.
+const MAX_QUERY_RESOLVE_DEPTH: usize = crate::analysis::MAX_RESOLVE_DEPTH;
 
 /// Refine an `Any`-annotated field to the concrete type(s) of its own assignment
 /// expressions, appending them to `out`. An `Any` field annotation is a
@@ -244,7 +245,7 @@ fn assigned_non_nil(
 ) -> bool {
     if let Expr::BranchMerge(paths) = ir.expr(rhs) {
         return paths.iter()
-            .all(|&path| assigned_non_nil(ir, resolved_expr_cache, path, &mut visited.clone(), depth + 1));
+            .all(|&path| ensure_sufficient_stack(|| assigned_non_nil(ir, resolved_expr_cache, path, &mut visited.clone(), depth + 1)));
     }
     resolve_expr_type_impl(ir, resolved_expr_cache, rhs, visited, depth)
         .is_some_and(|t| !t.contains_nil())
@@ -259,7 +260,9 @@ pub(crate) fn resolve_expr_type_impl(
     visited: &mut HashSet<ExprId>,
     depth: usize,
 ) -> Option<ValueType> {
-    let mut result = resolve_expr_type_uncleared(ir, resolved_expr_cache, expr_id, visited, depth)?;
+    let mut result = crate::syntax::stack::ensure_sufficient_stack(|| {
+        resolve_expr_type_uncleared(ir, resolved_expr_cache, expr_id, visited, depth)
+    })?;
     if ir.secret_context_regions.is_empty() || (!result.has_secret() && !result.contains_nil()) {
         return Some(result);
     }
@@ -306,7 +309,7 @@ fn resolve_expr_type_uncleared(
     if let Some(cached) = resolved_expr_cache.get(expr_id.val()).and_then(|v| v.as_ref()) {
         return Some(cached.clone());
     }
-    // Depth limit: prevent stack overflow on deeply nested chains
+    // Depth limit: the fixpoint's (`MAX_RESOLVE_DEPTH`).
     if depth >= MAX_QUERY_RESOLVE_DEPTH {
         return None;
     }
@@ -1159,9 +1162,9 @@ impl AnalysisResult {
         let expr = self.expr(expr_id).clone();
         match expr {
             Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::Grouped(inner) => {
-                self.get_type_args_for_expr(inner)
+                ensure_sufficient_stack(|| self.get_type_args_for_expr(inner))
             }
-            Expr::AssignNarrow { inner, .. } => self.get_type_args_for_expr(inner),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_type_args_for_expr(inner)),
             Expr::SymbolRef(sym_idx, ver) => {
                 self.ir.version_type_args(sym_idx, ver, &self.call_type_args).cloned().unwrap_or_default()
             }

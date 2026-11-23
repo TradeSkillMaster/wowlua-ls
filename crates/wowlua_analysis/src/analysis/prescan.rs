@@ -6,6 +6,7 @@ use crate::syntax::SyntaxKind;
 use crate::syntax::{SyntaxNode, NodeOrToken};
 use crate::types::*;
 use super::Analysis;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── Annotation Pre-scan (Phase 0) ─────────────────────────────────────────────
 
@@ -1508,7 +1509,7 @@ impl<'a> Analysis<'a> {
         for child in children {
             if !child.children.is_empty() {
                 // Recursively create sub-table for deeper nesting
-                let nested_idx = Self::create_nested_placeholder_table(&child.children, ir, index_sig_type, implicit_protected_prefix);
+                let nested_idx = ensure_sufficient_stack(|| Self::create_nested_placeholder_table(&child.children, ir, index_sig_type, implicit_protected_prefix));
                 let nested_type = ValueType::Table(Some(nested_idx));
                 let expr_id = ir.push_expr(Expr::Literal(nested_type.clone()));
                 sub_fields.insert(child.name.clone(), FieldInfo {
@@ -1568,7 +1569,7 @@ impl<'a> Analysis<'a> {
         use crate::ast::{AstNode, FunctionCall};
         let Some(ident) = call.identifier() else { return (*call, false) };
         if let Some(nested) = ident.syntax().children().find_map(FunctionCall::cast) {
-            let (inner, _) = Self::find_defclass_call_in_chain(&nested);
+            let (inner, _) = ensure_sufficient_stack(|| Self::find_defclass_call_in_chain(&nested));
             (inner, true)
         } else {
             (*call, false)

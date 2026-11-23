@@ -8,8 +8,9 @@
 use crate::ast::*;
 use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 use crate::types::*;
-use super::narrowing::{chain_operands, FieldGuards, GuardNarrow, SymbolGuards};
+use super::narrowing::{cached_chain_operands, push_guard, FieldGuards, GuardNarrow, SymbolGuards};
 use super::Analysis;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// The guard `func` is, when its body is a single `return` of one value that
 /// says something about its parameters (`is_colon`: `self` is the first).
@@ -33,12 +34,12 @@ fn collect_facts(expr: &Expression<'_>, truthy: bool, params: &[String], out: &m
     match expr {
         Expression::GroupedExpression(g) => {
             if let Some(inner) = g.get_expression() {
-                collect_facts(&inner, truthy, params, out);
+                ensure_sufficient_stack(|| collect_facts(&inner, truthy, params, out));
             }
         }
         Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
             if let Some(operand) = u.get_terms().first() {
-                collect_facts(operand, !truthy, params, out);
+                ensure_sufficient_stack(|| collect_facts(operand, !truthy, params, out));
             }
         }
         Expression::Identifier(ident) => {
@@ -53,14 +54,14 @@ fn collect_facts(expr: &Expression<'_>, truthy: bool, params: &[String], out: &m
                     let is_and = op == Operator::And;
                     if truthy == is_and {
                         // A truthy `and` or a falsy `or`: so is each operand.
-                        collect_facts(lhs, truthy, params, out);
-                        collect_facts(rhs, truthy, params, out);
+                        ensure_sufficient_stack(|| collect_facts(lhs, truthy, params, out));
+                        ensure_sufficient_stack(|| collect_facts(rhs, truthy, params, out));
                     } else if literal_truthiness(rhs) == Some(is_and) {
                         // Otherwise only an operand of fixed truthiness drops out:
                         // `x ~= nil and true or false` is decided by `x ~= nil`.
-                        collect_facts(lhs, truthy, params, out);
+                        ensure_sufficient_stack(|| collect_facts(lhs, truthy, params, out));
                     } else if literal_truthiness(lhs) == Some(is_and) {
-                        collect_facts(rhs, truthy, params, out);
+                        ensure_sufficient_stack(|| collect_facts(rhs, truthy, params, out));
                     }
                 }
                 op @ (Operator::Equals | Operator::NotEquals) => {
@@ -112,7 +113,7 @@ fn push_fact(subject: SyntaxNode<'_>, kind: GuardFactKind, params: &[String], ou
 /// The truthiness of a literal operand, which no value changes.
 fn literal_truthiness(expr: &Expression<'_>) -> Option<bool> {
     match expr {
-        Expression::GroupedExpression(g) => literal_truthiness(&g.get_expression()?),
+        Expression::GroupedExpression(g) => ensure_sufficient_stack(|| literal_truthiness(&g.get_expression()?)),
         Expression::Literal(lit) => Some(!lit.is_nil() && lit.get_bool() != Some(false)),
         Expression::TableConstructor(_) | Expression::Function(_) => Some(true),
         _ => None,
@@ -129,7 +130,7 @@ fn dotted_names(node: SyntaxNode<'_>) -> Option<Vec<String>> {
     match node.kind() {
         SyntaxKind::NameRef => Some(vec![own_name()?]),
         SyntaxKind::DotAccess => {
-            let mut names = dotted_names(node.children().next()?)?;
+            let mut names = ensure_sufficient_stack(|| dotted_names(node.children().next()?))?;
             names.push(own_name()?);
             Some(names)
         }
@@ -311,21 +312,22 @@ impl<'a> Analysis<'a> {
     /// (each truthy) or an `or` chain (each falsy) establish for its right
     /// operand, split into symbol and field-chain targets.
     pub(super) fn guard_call_chain_guards(&self, lhs: &Expression<'_>, scope: ScopeIndex, op: Operator) -> (SymbolGuards, FieldGuards) {
-        let mut operands = Vec::new();
-        chain_operands(*lhs, op, &mut operands);
-        let (mut symbols, mut fields) = (Vec::new(), Vec::new());
+        let cache = &self.chain_prefixes.guard_call_guards;
+        let (earlier, operands) = cached_chain_operands(cache, *lhs, op, scope, op == Operator::And);
+        let (mut symbols, mut fields) = earlier.unwrap_or_default();
         for operand in &operands {
             let Some((call, truthy)) = negated_call(operand, op == Operator::And) else { continue };
             for (names, kind) in self.guard_call_facts(&call, scope, truthy) {
                 let Some(narrow) = operand_narrow(&kind) else { continue };
                 let Some(sym) = self.get_symbol(&SymbolIdentifier::Name(names[0].clone()), scope) else { continue };
                 if names.len() == 1 {
-                    symbols.push((sym, narrow));
+                    push_guard(&mut symbols, (sym, narrow));
                 } else {
-                    fields.push((sym, names[1..].to_vec(), narrow));
+                    push_guard(&mut fields, (sym, names[1..].to_vec(), narrow));
                 }
             }
         }
+        cache.set(lhs, scope, op == Operator::And, &(symbols.clone(), fields.clone()));
         (symbols, fields)
     }
 }
@@ -335,8 +337,8 @@ impl<'a> Analysis<'a> {
 fn negated_call<'t>(expr: &Expression<'t>, truthy: bool) -> Option<(FunctionCall<'t>, bool)> {
     match expr {
         Expression::FunctionCall(call) => Some((*call, truthy)),
-        Expression::GroupedExpression(g) => negated_call(&g.get_expression()?, truthy),
-        Expression::UnaryExpression(u) if u.kind() == Operator::Not => negated_call(u.get_terms().first()?, !truthy),
+        Expression::GroupedExpression(g) => ensure_sufficient_stack(|| negated_call(&g.get_expression()?, truthy)),
+        Expression::UnaryExpression(u) if u.kind() == Operator::Not => ensure_sufficient_stack(|| negated_call(u.get_terms().first()?, !truthy)),
         _ => None,
     }
 }

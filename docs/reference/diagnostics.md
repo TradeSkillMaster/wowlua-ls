@@ -7,7 +7,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | Code | Description |
 |---|---|
 | `syntax` | Lua syntax error: code that doesn't parse |
-| `safety-limit` | Analysis of the file hit an internal limit and stopped early, so some types and diagnostics may be missing. Reported at the top of the file |
+| `safety-limit` | Analysis of the file hit an internal limit and stopped early, so some types and diagnostics may be missing. Reported at the top of the file — except for code too deeply nested or chained to analyze (an expression chain of about 10,000 operations, like `a + b + …` or `t.a.b…`, or nesting several hundred levels deep, deeper than Lua itself loads), which is reported where it starts and left unanalyzed from there |
 
 ## Warning severity
 
@@ -47,7 +47,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `doc-field-no-class` | `@field` on a non-`@class` table |
 | `doc-func-no-function` | Function-level annotation (`@param`, `@return`, etc.) not attached to a function definition |
 | `circle-doc-class` | Circular `@class` inheritance chains |
-| `malformed-annotation` | Unknown or incomplete `---@` annotations |
+| `malformed-annotation` | Unknown or incomplete `---@` annotations, and types nested more than 64 levels deep (read as `any` past that depth) |
 | `multi-return-projection` | `returns<F>` discards extra return values from F |
 | `builds-field-not-self` | `@builds-field` method uses `@return ClassName` instead of `@return self` |
 | `unknown-diag-code` | Unknown code in `@diagnostic` directives |

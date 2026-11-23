@@ -10,6 +10,7 @@ use wowlua_ls::pre_globals::PreResolvedGlobals;
 use wowlua_ls::{lsp, syntax, types};
 
 use super::CliResult;
+use wowlua_ls::syntax::stack::ensure_sufficient_stack;
 
 fn dump_tree_debug(tree: &syntax::tree::SyntaxTree) {
     dump_node_debug(tree, tree.root(), 0);
@@ -21,7 +22,7 @@ fn dump_node_debug(tree: &syntax::tree::SyntaxTree, id: syntax::tree::NodeId, in
     println!("{}Node: {:?}, {}..{}", prefix, node.kind, node.start, node.end);
     for child in tree.node_children(id) {
         match child {
-            syntax::tree::Child::Node(nid) => dump_node_debug(tree, *nid, indent + 1),
+            syntax::tree::Child::Node(nid) => ensure_sufficient_stack(|| dump_node_debug(tree, *nid, indent + 1)),
             syntax::tree::Child::Token(tid) => {
                 let tok = tree.token(*tid);
                 let text = tree.token_text(*tid);

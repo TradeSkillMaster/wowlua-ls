@@ -469,7 +469,7 @@ Circular inheritance chain:
 
 ### `malformed-annotation` <Badge type="warning" text="Warning" />
 
-Unknown or incomplete `---@` annotation.
+Unknown or incomplete `---@` annotation, or a type nested more than 64 levels deep (`fun(a: fun(b: …))`), which reads as `any` past that depth.
 
 ### `unknown-diag-code` <Badge type="warning" text="Warning" />
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 /// Kind returned by [`AnalysisResult::document_highlights_at`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,7 +38,7 @@ pub(super) fn collect_cf_tokens<'a>(
             NodeOrToken::Token(t) if t.kind() == target => out.push(t),
             NodeOrToken::Token(_) => {}
             NodeOrToken::Node(n) if stop_kinds.contains(&n.kind()) => {}
-            NodeOrToken::Node(n) => collect_cf_tokens(n, target, stop_kinds, out),
+            NodeOrToken::Node(n) => ensure_sufficient_stack(|| collect_cf_tokens(n, target, stop_kinds, out)),
         }
     }
 }

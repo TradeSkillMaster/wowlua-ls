@@ -4,6 +4,7 @@ use crate::syntax::SyntaxKind;
 use crate::syntax::{SyntaxNode, NodeOrToken};
 use crate::types::{ResolvedOverload, ValueType};
 use annotation_types::{find_hash_comment, find_inline_description, trailing_description};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 // The annotation type *data model* (`AnnotationType`, `TuplePosition`,
 // `ParamInfo`, `Visibility`, `KEYOF_SELF_TARGET`) lives in `wowlua_core` because
@@ -895,7 +896,8 @@ pub fn alias_registration_order(aliases: &[AliasDecl]) -> Vec<usize> {
                 .collect();
             named.sort_unstable();
             for dep in named {
-                visit(dep, aliases, by_name, visited, order);
+                // As deep as the chain of aliases naming each other.
+                crate::syntax::stack::ensure_sufficient_stack(|| visit(dep, aliases, by_name, visited, order));
             }
             order.push(i);
         }
@@ -937,7 +939,7 @@ pub fn extract_table_literal_fields(tc: &crate::ast::TableConstructor<'_>) -> Ve
                     })
                     .unwrap_or((0, 0));
                 let children = if let Expression::TableConstructor(inner_tc) = &value {
-                    let inner = extract_table_literal_fields(inner_tc);
+                    let inner = ensure_sufficient_stack(|| extract_table_literal_fields(inner_tc));
                     if inner.is_empty() { Vec::new() } else { inner }
                 } else {
                     Vec::new()
@@ -2524,7 +2526,7 @@ pub use annotation_types::{
     format_annotation_type, substitute_alias_type_params, Instantiations, match_projection, is_generic_projection,
     union_drops_projections,
     detect_event_params, detect_event_params_from_generic, parse_type, parse_return_line,
-    strip_return_description, extract_type_prefix,
+    strip_return_description, extract_type_prefix, type_exceeds_depth_limit, MAX_TYPE_DEPTH,
 };
 pub use annotation_types::OverloadSig;
 pub use annotation_types::parse_overload;

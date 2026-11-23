@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 impl AnalysisResult {
     pub(super) fn is_field_position(tree: &SyntaxTree, offset: u32) -> bool {
@@ -871,7 +872,7 @@ impl AnalysisResult {
                 .text().to_string();
             let is_call_node = |k: SyntaxKind| k == SyntaxKind::FunctionCall || k == SyntaxKind::MethodCall;
             let receiver_table = if let Some(funcall_node) = node.children().find(|c| is_call_node(c.kind())) {
-                self.resolve_funcall_node_to_table(&funcall_node, scope_offset)?
+                ensure_sufficient_stack(|| self.resolve_funcall_node_to_table(&funcall_node, scope_offset))?
             } else if let Some(ident_node) = node.children().find(|c| c.kind().is_identifier()) {
                 self.resolve_identifier_to_table(&ident_node, scope_offset)?
             } else if let Some(vt) = Self::resolve_literal_receiver_type(node) {
@@ -897,7 +898,7 @@ impl AnalysisResult {
                 let method_name = names.last()?.text().to_string();
                 let is_call = |k: SyntaxKind| k == SyntaxKind::FunctionCall || k == SyntaxKind::MethodCall;
                 let receiver_table = if let Some(child_funcall) = ident_node.children().find(|c| is_call(c.kind())) {
-                    self.resolve_funcall_node_to_table(&child_funcall, scope_offset)?
+                    ensure_sufficient_stack(|| self.resolve_funcall_node_to_table(&child_funcall, scope_offset))?
                 } else if let Some(child_ident) = ident_node.children().find(|c| c.kind().is_identifier()) {
                     self.resolve_identifier_to_table(&child_ident, scope_offset)?
                 } else if names.len() >= 2 {
@@ -934,7 +935,7 @@ impl AnalysisResult {
             if names.len() >= 2 || has_child {
                 // Dot chain or parser2 DotAccess: resolve base → function field
                 let base_table = if let Some(cf) = child_funcall_node {
-                    self.resolve_funcall_node_to_table(&cf, scope_offset)?
+                    ensure_sufficient_stack(|| self.resolve_funcall_node_to_table(&cf, scope_offset))?
                 } else if let Some(ci) = child_ident_node {
                     self.resolve_identifier_to_table(&ci, scope_offset)?
                 } else {
@@ -1000,7 +1001,7 @@ impl AnalysisResult {
             .text().to_string();
         let is_call3 = |k: SyntaxKind| k == SyntaxKind::FunctionCall || k == SyntaxKind::MethodCall;
         let receiver_table = if let Some(funcall_node) = node.children().find(|c| is_call3(c.kind())) {
-            self.resolve_funcall_node_to_table(&funcall_node, scope_offset)?
+            ensure_sufficient_stack(|| self.resolve_funcall_node_to_table(&funcall_node, scope_offset))?
         } else if let Some(ident_node) = node.children().find(|c| c.kind().is_identifier()) {
             self.resolve_identifier_to_table(&ident_node, scope_offset)?
         } else {
@@ -1047,7 +1048,7 @@ impl AnalysisResult {
             } else {
                 // Chain direct Name tokens as field accesses (parser2 DotAccess has
                 // child NameRef for the base and direct Name for the field)
-                let mut idx = self.resolve_identifier_to_table(&child, scope_offset)?;
+                let mut idx = ensure_sufficient_stack(|| self.resolve_identifier_to_table(&child, scope_offset))?;
                 for name_tok in &child_names {
                     let name = name_tok.text().to_string();
                     idx = self.resolve_field_or_g_env(idx, &name)?;
@@ -1281,7 +1282,7 @@ impl AnalysisResult {
                     }
                 }
                 SyntaxKind::GroupedExpression => {
-                    return Self::resolve_literal_receiver_type(&child);
+                    return ensure_sufficient_stack(|| Self::resolve_literal_receiver_type(&child));
                 }
                 _ => {}
             }

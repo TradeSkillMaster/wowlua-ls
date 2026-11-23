@@ -3,6 +3,7 @@ use crate::collections::{HashMap, HashSet};
 use crate::types::*;
 use super::Analysis;
 use super::NarrowTarget;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub(super) struct CallSiteInfo {
     pub(super) is_method_call: bool,
@@ -4018,9 +4019,9 @@ impl<'a> Analysis<'a> {
         let expr = self.expr(expr_id).clone();
         match expr {
             Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::Grouped(inner) => {
-                self.get_expr_type_args(inner)
+                ensure_sufficient_stack(|| self.get_expr_type_args(inner))
             }
-            Expr::AssignNarrow { inner, .. } => self.get_expr_type_args(inner),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_expr_type_args(inner)),
             Expr::SymbolRef(sym_idx, ver) => {
                 self.ir.version_type_args(sym_idx, ver, &self.call_type_args).cloned().unwrap_or_default()
             }
@@ -4868,11 +4869,11 @@ impl<'a> Analysis<'a> {
         match self.expr(expr) {
             Expr::SymbolRef(s, v) if *s == sym => out.push(*v),
             Expr::BranchMerge(values) => {
-                for &value in values { self.push_source_versions(sym, value, out); }
+                for &value in values { ensure_sufficient_stack(|| self.push_source_versions(sym, value, out)); }
             }
             Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::TypeFilter(inner, _)
             | Expr::CastRemove(inner, _) | Expr::AssignNarrow { inner, .. }
-            | Expr::OverloadNarrow { inner, .. } => self.push_source_versions(sym, *inner, out),
+            | Expr::OverloadNarrow { inner, .. } => ensure_sufficient_stack(|| self.push_source_versions(sym, *inner, out)),
             _ => {}
         }
     }
@@ -5701,9 +5702,9 @@ impl<'a> Analysis<'a> {
                 }
             }
             Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::Grouped(inner) => {
-                self.resolve_string_literal_through_expr(inner)
+                ensure_sufficient_stack(|| self.resolve_string_literal_through_expr(inner))
             }
-            Expr::AssignNarrow { inner, .. } => self.resolve_string_literal_through_expr(inner),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.resolve_string_literal_through_expr(inner)),
             _ => None,
         }
     }
@@ -5832,7 +5833,7 @@ impl<'a> Analysis<'a> {
                 let mut incomplete = false;
                 for part in parts {
                     let (part_tables, part_incomplete) =
-                        self.resolve_expression_tables(part, receiver_table_idx, class_type_param_subs);
+                        ensure_sufficient_stack(|| self.resolve_expression_tables(part, receiver_table_idx, class_type_param_subs));
                     tables.extend(part_tables);
                     incomplete |= part_incomplete;
                 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub(super) fn enclose_range(outer: DefNode, inner: DefNode) -> DefNode {
     DefNode {
@@ -90,7 +91,7 @@ pub(super) fn make_block_entry(
 pub(super) fn sort_entries_recursive(entries: &mut [DocumentSymbolEntry]) {
     entries.sort_by_key(|s| s.range.start);
     for s in entries.iter_mut() {
-        sort_entries_recursive(&mut s.children);
+        ensure_sufficient_stack(|| sort_entries_recursive(&mut s.children));
     }
 }
 
@@ -99,7 +100,7 @@ pub(super) fn sort_entries_recursive(entries: &mut [DocumentSymbolEntry]) {
 /// children positions so the editor knows the cursor is "inside" the parent.
 pub(super) fn extend_ranges_to_children(entries: &mut [DocumentSymbolEntry]) {
     for entry in entries.iter_mut() {
-        extend_ranges_to_children(&mut entry.children);
+        ensure_sufficient_stack(|| extend_ranges_to_children(&mut entry.children));
         for child in &entry.children {
             if child.range.end > entry.range.end {
                 entry.range.end = child.range.end;
@@ -263,7 +264,7 @@ impl AnalysisResult {
                 }
             }
             // Recurse into existing children (e.g. class methods, table methods)
-            self.enrich_with_nested_symbols(&mut entry.children, tree, func_map);
+            ensure_sufficient_stack(|| self.enrich_with_nested_symbols(&mut entry.children, tree, func_map));
         }
     }
 
@@ -311,7 +312,7 @@ impl AnalysisResult {
 
                     // Recurse into function body
                     if let Some(body) = func_def.block() {
-                        entry.children = self.collect_block_symbols(body.syntax(), tree, func_map);
+                        entry.children = ensure_sufficient_stack(|| self.collect_block_symbols(body.syntax(), tree, func_map));
                     }
                     entries.push(entry);
                 }

@@ -26,6 +26,17 @@ use crate::syntax::tree::{SyntaxTree, NodeId};
 use crate::types::*;
 use crate::config::AllowedGlobals;
 use crate::pre_globals::PreResolvedGlobals;
+use crate::syntax::stack::ensure_sufficient_stack;
+
+/// How deep expression resolution (the fixpoint's `resolve_expr` and the
+/// queries' `resolve_expr_type_impl`) recurses before giving up. An expression's
+/// IR is about as deep as its syntax tree, which the parser caps at
+/// `MAX_SYNTAX_DEPTH`, so this leaves room for every expression the parser
+/// builds; deeper recursion comes from resolution following one statement's
+/// value into another's (`a2 = a1.x`, `a3 = a2.x`, …) and is cut off here. Each
+/// step runs through `ensure_sufficient_stack`, so the limit bounds memory and
+/// time, not the thread's stack.
+pub const MAX_RESOLVE_DEPTH: usize = 2 * crate::syntax::parser::MAX_SYNTAX_DEPTH as usize;
 
 /// Map a resolved `ValueType` back to its annotation-style type name (used when a
 /// backtick `@return \`K\`` must materialize the bound type's name as a string
@@ -1624,7 +1635,7 @@ impl Ir {
     fn type_contains_type_variable_deep_inner(&self, vt: &ValueType, visited: &mut HashSet<TableIndex>, bound: &[String]) -> bool {
         match vt {
             ValueType::TypeVariable(name) => !bound.contains(name),
-            ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| self.type_contains_type_variable_deep_inner(t, visited, bound)),
+            ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(t, visited, bound))),
             ValueType::Table(Some(idx)) => {
                 if !visited.insert(*idx) { return false; }
                 let t = self.table(*idx);
@@ -1635,26 +1646,26 @@ impl Ir {
                     with_own = bound.iter().chain(&t.class_type_params).cloned().collect();
                     &with_own
                 };
-                if let Some(v) = &t.value_type && self.type_contains_type_variable_deep_inner(v, visited, bound) { return true; }
-                if let Some(k) = &t.key_type && self.type_contains_type_variable_deep_inner(k, visited, bound) { return true; }
-                t.fields.values().any(|fi| fi.annotation.as_ref().is_some_and(|a| self.type_contains_type_variable_deep_inner(a, visited, bound)))
+                if let Some(v) = &t.value_type && ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(v, visited, bound)) { return true; }
+                if let Some(k) = &t.key_type && ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(k, visited, bound)) { return true; }
+                t.fields.values().any(|fi| fi.annotation.as_ref().is_some_and(|a| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(a, visited, bound))))
             }
             ValueType::Function(Some(idx)) => {
                 let idx = *idx;
                 (0..self.func(idx).args.len()).any(|i| {
                     self.param_decl_type(self.func(idx), i)
-                        .is_some_and(|t| self.type_contains_type_variable_deep_inner(t, visited, bound))
+                        .is_some_and(|t| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(t, visited, bound)))
                 })
                 || (0..self.func(idx).return_annotations.len()).any(|i| {
                     let ret = &self.func(idx).return_annotations[i];
-                    self.type_contains_type_variable_deep_inner(ret, visited, bound)
+                    ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(ret, visited, bound))
                 })
             }
             ValueType::FunctionSig(shape) => {
-                shape.params.iter().any(|p| self.type_contains_type_variable_deep_inner(&p.ty, visited, bound))
-                || shape.returns.iter().any(|r| self.type_contains_type_variable_deep_inner(r, visited, bound))
+                shape.params.iter().any(|p| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(&p.ty, visited, bound)))
+                || shape.returns.iter().any(|r| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(r, visited, bound)))
             }
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => self.type_contains_type_variable_deep_inner(inner, visited, bound),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(inner, visited, bound)),
             _ => false,
         }
     }
@@ -2721,7 +2732,7 @@ impl Ir {
     fn reads_path(&self, expr: ExprId, names: &[String]) -> bool {
         let Some((last, receiver)) = names.split_last() else { return false };
         match self.expr(expr) {
-            Expr::FieldAccess { table, field, .. } => field == last && self.reads_path(*table, receiver),
+            Expr::FieldAccess { table, field, .. } => field == last && ensure_sufficient_stack(|| self.reads_path(*table, receiver)),
             Expr::SymbolRef(sym, _) if receiver.is_empty() => {
                 matches!(&self.sym(*sym).id, SymbolIdentifier::Name(name) if name == last)
                     && (sym.is_external() || (self.sym(*sym).scope_idx == ScopeIndex(0) && !self.local_decl_symbols.contains(sym)))
@@ -2736,12 +2747,12 @@ impl Ir {
         match *self.expr(expr) {
             Expr::Grouped(inner) => {
                 out.push(inner);
-                self.or_operands(inner, out);
+                ensure_sufficient_stack(|| self.or_operands(inner, out));
             }
             Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => {
                 for operand in [lhs, rhs] {
                     out.push(operand);
-                    self.or_operands(operand, out);
+                    ensure_sufficient_stack(|| self.or_operands(operand, out));
                 }
             }
             _ => {}
@@ -2765,7 +2776,7 @@ impl Ir {
             return vec![expr];
         }
         match *self.expr(expr) {
-            Expr::Grouped(inner) => self.typed_operands(inner, resolve),
+            Expr::Grouped(inner) => ensure_sufficient_stack(|| self.typed_operands(inner, resolve)),
             Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => {
                 // `c and x or y`: where the `and` holds, the `or` gives `x`.
                 let mut lhs = lhs;
@@ -2775,8 +2786,8 @@ impl Ir {
                 if let Expr::BinaryOp { op: crate::ast::Operator::And, rhs: held, .. } = *self.expr(lhs) {
                     lhs = held;
                 }
-                let mut out = self.typed_operands(lhs, resolve);
-                out.extend(self.typed_operands(rhs, resolve));
+                let mut out = ensure_sufficient_stack(|| self.typed_operands(lhs, resolve));
+                out.extend(ensure_sufficient_stack(|| self.typed_operands(rhs, resolve)));
                 out
             }
             _ => Vec::new(),
@@ -2957,7 +2968,7 @@ impl Ir {
                 let ver_idx = *ver_idx;
                 let ver = &self.sym(sym_idx).versions[ver_idx];
                 if let Some(type_source) = ver.type_source {
-                    self.find_table_index(type_source)
+                    ensure_sufficient_stack(|| self.find_table_index(type_source))
                 } else {
                     // External symbols may not have type_source but have resolved_type
                     match &ver.resolved_type {
@@ -2968,8 +2979,8 @@ impl Ir {
             }
             Expr::Grouped(inner)
             | Expr::StripNil(inner)
-            | Expr::StripFalsy(inner) => self.find_table_index(*inner),
-            Expr::AssignNarrow { inner, .. } => self.find_table_index(*inner),
+            | Expr::StripFalsy(inner) => ensure_sufficient_stack(|| self.find_table_index(*inner)),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.find_table_index(*inner)),
             _ => None,
         }
     }
@@ -2988,11 +2999,11 @@ impl Ir {
     pub fn find_root_symbol(&self, expr_id: ExprId) -> Option<SymbolIndex> {
         match self.expr(expr_id) {
             Expr::SymbolRef(sym_idx, _) => Some(*sym_idx),
-            Expr::FieldAccess { table, .. } => self.find_root_symbol(*table),
-            Expr::Grouped(inner) => self.find_root_symbol(*inner),
-            Expr::StripNil(inner) | Expr::StripFalsy(inner) => self.find_root_symbol(*inner),
-            Expr::AssignNarrow { inner, .. } => self.find_root_symbol(*inner),
-            Expr::BranchMerge(exprs) => exprs.first().and_then(|e| self.find_root_symbol(*e)),
+            Expr::FieldAccess { table, .. } => ensure_sufficient_stack(|| self.find_root_symbol(*table)),
+            Expr::Grouped(inner) => ensure_sufficient_stack(|| self.find_root_symbol(*inner)),
+            Expr::StripNil(inner) | Expr::StripFalsy(inner) => ensure_sufficient_stack(|| self.find_root_symbol(*inner)),
+            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.find_root_symbol(*inner)),
+            Expr::BranchMerge(exprs) => exprs.first().and_then(|e| ensure_sufficient_stack(|| self.find_root_symbol(*e))),
             _ => None,
         }
     }
@@ -3319,7 +3330,7 @@ impl Ir {
             return Some(fi);
         }
         // Recurse into __index table's own metatable chain
-        self.get_field_via_metatable(index_idx, field_name, visited)
+        ensure_sufficient_stack(|| self.get_field_via_metatable(index_idx, field_name, visited))
     }
 
     /// Check if a field exists on a table (base, overlay, or inherited).
@@ -3470,7 +3481,7 @@ impl Ir {
             return Some(vis);
         }
         for &parent_idx in &self.table(table_idx).parent_classes {
-            if let Some(vis) = self.get_accessor_recursive(parent_idx, name, visited) {
+            if let Some(vis) = ensure_sufficient_stack(|| self.get_accessor_recursive(parent_idx, name, visited)) {
                 return Some(vis);
             }
         }
@@ -3831,7 +3842,7 @@ impl Ir {
         if self.same_class(child_idx, parent_idx) { return true; }
         if !visited.insert(child_idx) { return false; }
         for &p in &self.table(child_idx).parent_classes {
-            if self.is_subclass_of_inner(p, parent_idx, visited) { return true; }
+            if ensure_sufficient_stack(|| self.is_subclass_of_inner(p, parent_idx, visited)) { return true; }
         }
         false
     }
@@ -4603,6 +4614,8 @@ pub struct Analysis<'a> {
     /// Multi-return sibling groups for return-only overload narrowing.
     /// Maps each symbol to the full list of (ret_index, SymbolIndex) for all siblings (including itself).
     pub multi_return_siblings: HashMap<SymbolIndex, Vec<(usize, SymbolIndex)>>,
+    /// The last answer of each `and`/`or` chain guard collector (`narrowing::ChainPrefixCaches`).
+    chain_prefixes: narrowing::ChainPrefixCaches,
     /// Deferred sibling narrowings for cross-file FieldAccess calls where the function
     /// can't be resolved at build time.
     /// Processed during the resolve fixpoint loop once the function type is available.
@@ -5001,6 +5014,7 @@ impl<'a> Analysis<'a> {
             field_type_args_cache: HashMap::default(),
             method_decl_subs: HashMap::default(),
             multi_return_siblings: HashMap::default(),
+            chain_prefixes: narrowing::ChainPrefixCaches::default(),
             deferred_sibling_narrowings: Vec::new(),
             passthrough_candidates: None,
             table_call_args: HashMap::default(),
@@ -5893,10 +5907,10 @@ fn collect_class_fields_inner_impl(
     if !visited.insert(table_idx) { return; }
     let table = ir.table(table_idx);
     for &parent_idx in &table.parent_classes {
-        collect_class_fields_inner_impl(ir, resolved_expr_cache, parent_idx, result, visited);
+        ensure_sufficient_stack(|| collect_class_fields_inner_impl(ir, resolved_expr_cache, parent_idx, result, visited));
     }
     if let Some(bt_idx) = table.built_table {
-        collect_class_fields_inner_impl(ir, resolved_expr_cache, bt_idx, result, visited);
+        ensure_sufficient_stack(|| collect_class_fields_inner_impl(ir, resolved_expr_cache, bt_idx, result, visited));
     }
     for (name, field) in &table.fields {
         if name.starts_with("__") { continue; }
@@ -6010,3 +6024,4 @@ mod element_write_tests {
         assert!(!written("options"));
     }
 }
+

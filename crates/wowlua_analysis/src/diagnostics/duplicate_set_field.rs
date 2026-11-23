@@ -2,6 +2,7 @@ use crate::collections::HashMap;
 use crate::analysis::AnalysisResult;
 use crate::types::*;
 use super::{DiagnosticPass, RelatedInfo, WowDiagnostic};
+use crate::syntax::stack::ensure_sufficient_stack;
 
 pub struct DuplicateSetField;
 
@@ -15,28 +16,28 @@ fn rhs_reads_field(analysis: &AnalysisResult, expr_id: ExprId, root_name: &str, 
             {
                 return true;
             }
-            rhs_reads_field(analysis, *table, root_name, field_name, depth + 1)
+            ensure_sufficient_stack(|| rhs_reads_field(analysis, *table, root_name, field_name, depth + 1))
         }
         Expr::FunctionCall { func, args, .. } => {
-            rhs_reads_field(analysis, *func, root_name, field_name, depth + 1)
-                || args.iter().any(|a| rhs_reads_field(analysis, *a, root_name, field_name, depth + 1))
+            ensure_sufficient_stack(|| rhs_reads_field(analysis, *func, root_name, field_name, depth + 1))
+                || args.iter().any(|a| ensure_sufficient_stack(|| rhs_reads_field(analysis, *a, root_name, field_name, depth + 1)))
         }
         Expr::BinaryOp { lhs, rhs, .. } => {
-            rhs_reads_field(analysis, *lhs, root_name, field_name, depth + 1)
-                || rhs_reads_field(analysis, *rhs, root_name, field_name, depth + 1)
+            ensure_sufficient_stack(|| rhs_reads_field(analysis, *lhs, root_name, field_name, depth + 1))
+                || ensure_sufficient_stack(|| rhs_reads_field(analysis, *rhs, root_name, field_name, depth + 1))
         }
-        Expr::UnaryOp { operand, .. } => rhs_reads_field(analysis, *operand, root_name, field_name, depth + 1),
+        Expr::UnaryOp { operand, .. } => ensure_sufficient_stack(|| rhs_reads_field(analysis, *operand, root_name, field_name, depth + 1)),
         Expr::BracketIndex { table, key, .. } => {
-            rhs_reads_field(analysis, *table, root_name, field_name, depth + 1)
-                || rhs_reads_field(analysis, *key, root_name, field_name, depth + 1)
+            ensure_sufficient_stack(|| rhs_reads_field(analysis, *table, root_name, field_name, depth + 1))
+                || ensure_sufficient_stack(|| rhs_reads_field(analysis, *key, root_name, field_name, depth + 1))
         }
         Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
         | Expr::CastAdd(inner, _) | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) => {
-            rhs_reads_field(analysis, *inner, root_name, field_name, depth + 1)
+            ensure_sufficient_stack(|| rhs_reads_field(analysis, *inner, root_name, field_name, depth + 1))
         }
-        Expr::OverloadNarrow { inner, .. } => rhs_reads_field(analysis, *inner, root_name, field_name, depth + 1),
-        Expr::AssignNarrow { inner, .. } => rhs_reads_field(analysis, *inner, root_name, field_name, depth + 1),
-        Expr::BranchMerge(exprs) => exprs.iter().any(|e| rhs_reads_field(analysis, *e, root_name, field_name, depth + 1)),
+        Expr::OverloadNarrow { inner, .. } => ensure_sufficient_stack(|| rhs_reads_field(analysis, *inner, root_name, field_name, depth + 1)),
+        Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| rhs_reads_field(analysis, *inner, root_name, field_name, depth + 1)),
+        Expr::BranchMerge(exprs) => exprs.iter().any(|e| ensure_sufficient_stack(|| rhs_reads_field(analysis, *e, root_name, field_name, depth + 1))),
         _ => false,
     }
 }

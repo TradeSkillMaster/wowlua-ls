@@ -35,6 +35,37 @@ fn next_token_is_continuation(tok: &SyntaxToken<'_>) -> bool {
     false
 }
 
+/// Whether a type in the comment `text` nests past `MAX_TYPE_DEPTH`, which the
+/// type parser cuts off. The type sits after up to four words (`---@type T`,
+/// `---@param name T`, `---@field private name T`, `---| T`, `--[[@as T]]`), so
+/// each of those starts is tried.
+fn has_too_deep_type(text: &str) -> bool {
+    use crate::annotations::{extract_type_prefix, type_exceeds_depth_limit, MAX_TYPE_DEPTH};
+    // Only doc comments and annotation block comments hold types.
+    if !(text.starts_with("---") || (text.starts_with("--[") && text.contains('@'))) {
+        return false;
+    }
+    // Every level past the first takes one of these characters, so a comment
+    // with fewer can't reach the limit: the common case, settled without parsing.
+    let marks = text.chars().filter(|c| matches!(c, '(' | '<' | '{' | '[' | '?' | '!' | '.' | '`' | '|' | '&')).count();
+    if marks < MAX_TYPE_DEPTH as usize {
+        return false;
+    }
+    let mut body = text.trim_start_matches('-');
+    if let Some(block) = body.strip_prefix('[') {
+        body = block.trim_start_matches(['=', '[']).trim_end_matches([']', '=']);
+    }
+    let mut body = body.trim_start_matches(['|', ' ', '\t']);
+    for _ in 0..5 {
+        if type_exceeds_depth_limit(extract_type_prefix(body)) {
+            return true;
+        }
+        let Some((_, after)) = body.split_once(char::is_whitespace) else { break };
+        body = after.trim_start();
+    }
+    false
+}
+
 const KNOWN_TAGS: &[&str] = &[
     "class", "field", "alias", "param", "return", "type", "enum",
     "meta", "overload", "defclass", "deprecated", "nodiscard", "noreturn", "constructor",
@@ -68,6 +99,18 @@ impl DiagnosticPass for MalformedAnnotation {
             // isn't mis-parsed as this annotation's content (e.g. a `@class`
             // parent without a `:` separator).
             let text = crate::annotations::strip_trailing_diagnostic_directive(tok.text());
+            if has_too_deep_type(text) {
+                let r = tok.text_range();
+                check(
+                    diags,
+                    format!(
+                        "type nested more than {} levels deep; it reads as `any` past that depth",
+                        crate::annotations::MAX_TYPE_DEPTH,
+                    ),
+                    u32::from(r.start()) as usize,
+                    u32::from(r.end()) as usize,
+                );
+            }
             // Checked ahead of the line-comment tags so the block form (`--[[@cast`) is too.
             if let Some((target, _, _)) = crate::annotations::parse_cast_comment(text)
                 && crate::annotations::cast_target_is_field_path(target)
