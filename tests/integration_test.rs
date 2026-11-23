@@ -8105,6 +8105,26 @@ fn source_action_generate_stubs_writes_plain_returned_frame() {
 }
 
 #[test]
+fn source_action_generate_stubs_declares_inferred_generics() {
+    // A parameter the analysis made generic (`mixin: T1`, bound by the `Mixin` call
+    // whose object the function returns) is declared with the `@generic` the
+    // generated `@param` and `@return` lines name, so applying them leaves no
+    // undefined type behind.
+    let src = "local function MakePanel(parent, mixin)\n    local f = CreateFrame(\"Frame\", nil, parent)\n    Mixin(f, mixin)\n    return f\nend\n";
+    let tree = wowlua_ls::syntax::parser::parse(src);
+    let config = AnalysisConfig { file_path: Some("/tmp/panel.lua".into()), ..AnalysisConfig::default() };
+    let mut a = Analysis::new_with_tree(&tree, Arc::clone(&STUB_GLOBALS), config);
+    a.resolve_types();
+    let analysis = a.into_result();
+    let action = generate_stubs_at(src, &tree, &analysis, 0, 16).expect("source action for MakePanel");
+    let edit = action.edit.unwrap().changes.unwrap().into_values().next().unwrap().into_iter().next().unwrap();
+    let result = apply_text_edit(src, &edit);
+    assert!(result.contains("---@generic T1\n"), "{result}");
+    assert!(result.contains("---@param mixin T1\n"), "{result}");
+    assert!(result.contains("---@return Frame & T1\n"), "{result}");
+}
+
+#[test]
 fn source_action_generate_stubs_skips_self() {
     // Method with implicit self — @param self should not be generated.
     let src = "---@class Greeter\nlocal Greeter = {}\nfunction Greeter:say(msg)\n    return msg\nend\n";

@@ -909,6 +909,16 @@ impl ValueType {
         }
     }
 
+    /// [`Self::contains_type_variable`] for the type variable `name` alone.
+    pub fn mentions_type_variable(&self, name: &str) -> bool {
+        match self {
+            ValueType::TypeVariable(n) => n == name,
+            ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| t.mentions_type_variable(name)),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => inner.mentions_type_variable(name),
+            _ => false,
+        }
+    }
+
     /// Construct a normalized union from a flat Vec (deduplicates, unwraps singletons).
     pub fn make_union(types: Vec<ValueType>) -> ValueType {
         // Flatten nested unions

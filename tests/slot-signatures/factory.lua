@@ -37,6 +37,22 @@ function ns.Recover(info, link, quality)
     return "link", 1
 end
 
+-- So is one a returned call's generic binds: a frame with the caller's mixin,
+-- carrying what the helper writes on it.
+function ns.FrameWithMixin(parent, mixin)
+    local f = CreateFrame("Frame", nil, parent)
+    Mixin(f, mixin)
+    f.Label = f:CreateFontString()
+    return f
+end
+
+-- And a declared generic the inferred return carries.
+---@generic M
+---@param mixin M
+function ns.TableWithMixin(mixin)
+    return Mixin({}, mixin)
+end
+
 -- Returns an author annotates.
 ---@return string info
 ---@return boolean isNew

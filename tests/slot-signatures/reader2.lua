@@ -10,6 +10,24 @@ local ordered = ns.OrderedTable()
 --    ^ hover: (local) ordered: table
 local link, quality = ns.Recover(nil, "item", 3)
 --    ^ hover: (local) link: string
+local SigRowMixin = {}
+function SigRowMixin:Refresh() end
+local frameWithMixin = ns.FrameWithMixin
+--    ^ hover: (local) function frameWithMixin(parent, mixin: T1)\n-> Frame & T1 & { Label: FontString }
+local row = ns.FrameWithMixin(nil, SigRowMixin)
+row:Refresh()
+--  ^ def: local
+local rowLabel = row.Label
+--    ^ hover: (local) rowLabel: FontString {
+row.Label:SetTextt("typo")
+--        ^ diag: undefined-field
+local plainRow = ns.FrameWithMixin(nil)
+--    ^ hover: (local) plainRow: Frame & { Label: FontString } {
+local tableWithMixin = ns.TableWithMixin
+--    ^ hover: (local) function tableWithMixin(mixin: M)\n-> table & M
+local plain = ns.TableWithMixin(SigRowMixin)
+plain:Refresh()
+--    ^ def: local
 local info, isNew = ns.GetInfo(1)
 --          ^ hover: (local) isNew: boolean
 local frame = LibStub("SigLib-1.0"):WithWindow()

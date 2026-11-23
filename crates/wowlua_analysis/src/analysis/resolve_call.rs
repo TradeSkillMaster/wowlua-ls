@@ -438,7 +438,7 @@ impl<'a> Analysis<'a> {
         // arg checks, leaving the binding itself (used for `ipairs` reads etc.)
         // at its precise intersection.
         let mut array_bound_generics: HashSet<String> = HashSet::default();
-        self.infer_call_generic_subs(func_idx, func, func_expr_id, args, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
+        let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
 
         // Type event-callback params from a literal event name. For:
         //   ---@generic E: FrameEvent
@@ -548,6 +548,12 @@ impl<'a> Analysis<'a> {
                 &mut generic_subs, &generic_arg_indices, &mut substitutable_generic_names,
             );
         }
+        // A variadic generic's argument with no type yet: resolved again once it
+        // has one, or after the deferred writes (`variadic_waiting_calls`).
+        if waits_on_variadic {
+            self.variadic_waiting_calls.insert(expr_id);
+            return None;
+        }
 
         // Extract receiver expression once for both overload self<R> and primary @return self.
         let receiver_expr_id = if let Expr::FieldAccess { table: receiver_expr, .. } = self.expr(*func).clone() {
@@ -632,6 +638,8 @@ impl<'a> Analysis<'a> {
     /// Build the call-site generic substitution maps (`generic_subs` plus the
     /// companion arg-index / substitutable / constraint-fallback sets) from the
     /// receiver and argument types. Runs only when the callee declares `@generic`s.
+    /// Returns whether the call must wait: a variadic generic's argument (`Mixin(f,
+    /// M)`'s `M`) has no type yet while the fixpoint runs.
     #[allow(clippy::too_many_arguments)] // threads call-resolution state from resolve_function_call; bundling adds indirection
     fn infer_call_generic_subs(
         &mut self,
@@ -651,7 +659,8 @@ impl<'a> Analysis<'a> {
         substitutable_generic_names: &mut HashSet<String>,
         constraint_fallback_names: &mut HashSet<String>,
         array_bound_generics: &mut HashSet<String>,
-    ) {
+    ) -> bool {
+        let mut waits = false;
         if !generics.is_empty() {
             let generic_names: Vec<String> = generics.iter().map(|(n, _)| n.clone()).collect();
             // Receiver binding runs FIRST so that class-generic parameters
@@ -673,7 +682,8 @@ impl<'a> Analysis<'a> {
                     let type_args = self.get_expr_type_args(func_expr_id);
                     for (pos, param_name) in class_type_params.iter().enumerate() {
                         if generic_names.contains(param_name) && !generic_subs.contains_key(param_name)
-                            && let Some(concrete) = type_args.get(pos) {
+                            && let Some(concrete) = type_args.get(pos)
+                            && !matches!(concrete, ValueType::TypeVariable(n) if n == param_name) {
                                 generic_subs.insert(param_name.clone(), concrete.clone());
                                 substitutable_generic_names.insert(param_name.clone());
                             }
@@ -808,11 +818,22 @@ impl<'a> Analysis<'a> {
             {
                 // func_args contains declared params (excluding `...` vararg),
                 // so this count gives the number of positional (non-variadic) params.
+                // An argument with no type yet keeps the call waiting through the
+                // fixpoint and the deferred field writes (a field one of those types
+                // later); one still untyped after them is `any`, as an untyped
+                // narrowed object is below: dropping it would leave `Mixin(f, mixin)`
+                // just `f`'s type, checked without the members the mixin brings.
                 let non_vararg_count = func_args.len() - self_offset;
-                let excess_types: Vec<ValueType> = args.iter()
+                let excess: Vec<Option<ValueType>> = args.iter()
                     .skip(non_vararg_count)
-                    .filter_map(|&arg_expr_id| self.resolve_expr(arg_expr_id))
+                    .map(|&arg_expr_id| self.resolve_expr(arg_expr_id))
                     .collect();
+                waits = !(self.variadic_settled || self.ir.stand_ins_settled) && excess.iter().any(Option::is_none);
+                let excess_types: Vec<ValueType> = if waits {
+                    Vec::new()
+                } else {
+                    excess.into_iter().map(|t| t.unwrap_or(ValueType::Any)).collect()
+                };
                 if !excess_types.is_empty() {
                     let bound = if excess_types.len() == 1 {
                         excess_types.into_iter().next().unwrap()
@@ -914,6 +935,7 @@ impl<'a> Analysis<'a> {
                 generic_subs.insert(name, ValueType::Any);
             }
         }
+        waits
     }
 
     /// Splice `parent_idx` onto `class_idx`'s parent chain and inherit its
@@ -1967,7 +1989,20 @@ impl<'a> Analysis<'a> {
                 self.projection_deferred = false;
                 return GenericReturn::Deferred;
             }
-            if !matches!(substituted, ValueType::TypeVariable(_)) {
+            // A generic the call left unbound keeps the call unresolved where it
+            // stands alone (`T1`, `string | T1` with the argument left out), and is
+            // dropped from an intersection; one bound to a type variable is the
+            // calling function's generic, which its callers bind.
+            let unbound: Vec<&str> = fn_generics.iter()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| !generic_subs.contains_key(*name))
+                .collect();
+            let substituted = if unbound.iter().any(|name| substituted.mentions_type_variable(name)) {
+                without_unbound_members(&substituted, &unbound)
+            } else {
+                Some(substituted)
+            };
+            if let Some(substituted) = substituted {
                 // If the raw return annotation is `Parameterized("C", [..])`,
                 // compute the substituted type_args and cache them under this
                 // call's ExprId. This lets `get_expr_type_args` return the
@@ -2089,7 +2124,7 @@ impl<'a> Analysis<'a> {
             let fixed_arity = callee.overloads.is_empty()
                 && callee.return_projections.is_empty()
                 && !self.ir.is_stub_function(func_idx);
-            func_return_annotations.get(ret_index).cloned()
+            let annotated = func_return_annotations.get(ret_index).cloned()
                 .or_else(|| {
                     if callee.has_vararg_return {
                         func_return_annotations.last().cloned()
@@ -2098,7 +2133,14 @@ impl<'a> Analysis<'a> {
                     } else {
                         None
                     }
-                })
+                });
+            // Substituted like the other branches, so the unbound-generic check
+            // below sees only the generics this call left unbound.
+            if generic_subs.is_empty() {
+                annotated
+            } else {
+                annotated.map(|t| self.substitute_generics_deep(&t, generic_subs))
+            }
         } else if synthesized_return_only {
             // Use `return_type_at` so `has_vararg_tail` cases fall
             // through to the vararg element type. (Today this branch
@@ -2238,14 +2280,24 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
-        // If this function has generics and the return type is still a
-        // TypeVariable, don't return it — keep unresolved so a later
-        // fixpoint pass can substitute the concrete type.
-        if !generics.is_empty()
-            && let Some(ref vt) = ret_type
-                && vt.contains_type_variable() {
-                    return None;
-                }
+        // If this function has generics and the return type still holds one this
+        // call left unbound, don't return it — keep unresolved so a later
+        // fixpoint pass can substitute the concrete type. A type variable bound
+        // here is the calling function's own generic (an argument typed by its
+        // parameter), which that function's callers bind. An intersection member
+        // left unbound stands for members this call didn't supply (`Button & T1`
+        // called without the mixin), so the rest is the result; nothing else
+        // known (`T1`, `T & Tp`) stays unresolved.
+        let unbound: Vec<&str> = generics.iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !generic_subs.contains_key(*name))
+            .collect();
+        let ret_type = match ret_type {
+            Some(vt) if unbound.iter().any(|name| vt.mentions_type_variable(name)) => {
+                Some(without_unbound_members(&vt, &unbound)?)
+            }
+            other => other,
+        };
         // @built-name: if this function has @built-name, set the built_table's class_name
         // on the returned table from the specified string literal argument
         if let Some(built_name_idx) = self.func(func_idx).built_name
@@ -3913,9 +3965,13 @@ impl<'a> Analysis<'a> {
         }
         let mut subs = HashMap::default();
         for (pos, type_arg_ann) in type_arg_anns.iter().enumerate() {
+            // A type argument naming the parameter itself is one the call creating
+            // the receiver left unbound (`CreateFramePool` with a template it can't
+            // name keeps `FramePool<T, Tp>`'s `Tp`), not a calling function's generic.
             if let crate::annotations::AnnotationType::Simple(name) = type_arg_ann
                 && generic_names.contains(name)
-                    && let Some(concrete) = receiver_type_args.get(pos) {
+                    && let Some(concrete) = receiver_type_args.get(pos)
+                    && !matches!(concrete, ValueType::TypeVariable(n) if n == name) {
                         subs.insert(name.clone(), concrete.clone());
                     }
         }
@@ -4114,11 +4170,18 @@ impl<'a> Analysis<'a> {
                 // Unlike unions (where dropping an unbound type variable narrows
                 // the type and causes false positives), dropping from an
                 // intersection *widens* it, which is safe — `T & U` with T
-                // unbound degrades to just `U`.
-                let subst: Vec<_> = types.iter()
+                // unbound degrades to just `U`. Only an unbound one: a member bound
+                // to a type variable of the calling function (`Mixin(f, mixin)` with
+                // `mixin: T1`) is that function's generic, which its own callers bind.
+                let mut subst: Vec<_> = types.iter()
+                    .filter(|t| !matches!(t, ValueType::TypeVariable(name) if !subs.contains_key(name)))
                     .map(|t| self.substitute_generics_within(t, subs, in_progress))
-                    .filter(|t| !matches!(t, ValueType::TypeVariable(_)))
                     .collect();
+                // A member bound to `nil` (`Mixin(f, mixin)`'s `T1` from a call
+                // passing `nil`) adds no members to the others.
+                if subst.iter().any(|t| !matches!(t, ValueType::Nil)) {
+                    subst.retain(|t| !matches!(t, ValueType::Nil));
+                }
                 // Flatten nested intersections (from variadic generic substitution)
                 let flat: Vec<_> = subst.into_iter()
                     .flat_map(|t| match t {
@@ -4555,6 +4618,176 @@ impl<'a> Analysis<'a> {
             self.resolved_expr_cache.fill(None);
         }
         overall_progress
+    }
+
+    /// Make a generic of its function each parameter of the first `declared`
+    /// functions that nothing types (no `@param`, nothing backward inference
+    /// found) and that a call whose value the function returns passes where a
+    /// generic of the callee reaching its result binds to it: `Mixin(f, mixin);
+    /// return f` returns `Frame & T1`, so a call passing `M` gets `Frame & M`.
+    /// The parameter's type becomes the generic (`mixin: T1`), as for a parameter
+    /// returned as passed (`synthesize_correlated_return_overloads`), which the
+    /// signature harvest carries to other files' calls. Returns the versions
+    /// between those calls and the returns, sources first, to resolve again
+    /// ahead of the function's calls; the ones not typed by a call are cleared.
+    pub(super) fn infer_returned_generic_params(&mut self, declared: usize) -> Vec<(SymbolIndex, usize)> {
+        use crate::collections::HashSet;
+        let mut stale: Vec<(SymbolIndex, usize)> = Vec::new();
+        for func_idx in (0..declared).map(FunctionIndex) {
+            let func = &self.ir.functions[func_idx.val()];
+            if func.rets.is_empty() || !func.return_annotations.is_empty() { continue; }
+            let candidates: HashSet<SymbolIndex> = (0..func.args.len())
+                .filter(|&i| {
+                    let sym = func.args[i];
+                    !sym.is_external()
+                        && !matches!(&self.ir.symbols[sym.val()].id, SymbolIdentifier::Name(n) if n == "self")
+                        && func.param_annotations.get(i).is_none_or(crate::annotations::annotation_type_is_empty)
+                        && self.ir.param_decl_type(func, i).is_none()
+                })
+                .map(|i| func.args[i])
+                .collect();
+            if candidates.is_empty() { continue; }
+            let (params, versions) = self.params_returned_through_generic(func_idx, &candidates);
+            if params.is_empty() { continue; }
+            for &(sym, ver) in &versions {
+                let version = &mut self.ir.symbols[sym.val()].versions[ver];
+                if !version.type_source.is_some_and(|source| matches!(self.ir.exprs[source.val()], Expr::FunctionCall { .. })) {
+                    version.resolved_type = None;
+                }
+            }
+            // Sources first (the walk found them from the returns back), so one
+            // pass settles the chain before the calls of the function read it.
+            stale.extend(versions.into_iter().rev());
+            // Its synthesized return cases refine again from scratch: the types they
+            // gathered before (`Frame & any`) are gone, not alternatives.
+            for refinement in &mut self.synth_return_overload_refinements {
+                if refinement.function_idx == func_idx {
+                    refinement.resolved.clear();
+                }
+            }
+            let mut next = 1usize;
+            for pos in 0..self.ir.functions[func_idx.val()].args.len() {
+                if !params.contains(&self.ir.functions[func_idx.val()].args[pos]) { continue; }
+                let func = &mut self.ir.functions[func_idx.val()];
+                let name = loop {
+                    let candidate = format!("T{next}");
+                    next += 1;
+                    if !func.generics.iter().any(|(n, _)| *n == candidate) { break candidate; }
+                };
+                func.generics.push((name.clone(), None));
+                func.generic_constraints_raw.push((name.clone(), None));
+                if let Some(decl) = self.ir.param_decl_version_mut(func_idx, pos) {
+                    decl.resolved_type = Some(ValueType::TypeVariable(name));
+                }
+            }
+        }
+        stale
+    }
+
+    /// The `candidates` (parameters of `func`) that a call whose value `func`
+    /// returns passes as received where a generic of the callee reaching its
+    /// result binds to them ([`Self::call_binds_returned_generic`]). The returned
+    /// values are followed back through the locals `func` assigns (a bare
+    /// `Mixin(f, mixin)` gives `f` a version typed by the call), `and`/`or`
+    /// operands, narrowings and branch merges, and into the arguments a call's result carries.
+    /// Also returns the return slots' versions and the local versions followed.
+    fn params_returned_through_generic(
+        &mut self,
+        func: FunctionIndex,
+        candidates: &crate::collections::HashSet<SymbolIndex>,
+    ) -> (Vec<SymbolIndex>, Vec<(SymbolIndex, usize)>) {
+        let (start, end) = (self.ir.functions[func.val()].def_node.start, self.ir.functions[func.val()].def_node.end);
+        let mut versions: Vec<(SymbolIndex, usize)> = self.ir.functions[func.val()].rets.iter()
+            .flat_map(|&ret| (0..self.ir.symbols[ret.val()].versions.len()).map(move |ver| (ret, ver)))
+            .filter(|&(ret, ver)| self.ir.symbols[ret.val()].versions[ver].type_source.is_some())
+            .collect();
+        let mut pending: Vec<ExprId> = versions.iter()
+            .filter_map(|&(ret, ver)| self.ir.symbols[ret.val()].versions[ver].type_source)
+            .collect();
+        let mut seen: crate::collections::HashSet<ExprId> = crate::collections::HashSet::default();
+        let mut found: Vec<SymbolIndex> = Vec::new();
+        while let Some(expr) = pending.pop() {
+            if expr.is_external() || !seen.insert(expr) { continue; }
+            match self.ir.exprs[expr.val()].clone() {
+                Expr::SymbolRef(sym, ver) => {
+                    if sym.is_external() { continue; }
+                    if let Some(v) = self.ir.symbols[sym.val()].versions.get(ver)
+                        && v.def_node.start >= start && v.def_node.end <= end
+                        && let Some(source) = v.type_source
+                    {
+                        if !versions.contains(&(sym, ver)) { versions.push((sym, ver)); }
+                        pending.push(source);
+                    }
+                }
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
+                | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _)
+                | Expr::AssignNarrow { inner, .. } | Expr::OverloadNarrow { inner, .. } => pending.push(inner),
+                Expr::BranchMerge(values) => pending.extend(values),
+                Expr::BinaryOp { op: crate::ast::Operator::And | crate::ast::Operator::Or, lhs, rhs } => pending.extend([lhs, rhs]),
+                // Only the arguments the call's result carries: a `Mixin(...)`
+                // passed to a call returning something else isn't returned.
+                Expr::FunctionCall { func: callee, args, is_method_call, .. } => {
+                    for (i, &arg) in args.iter().enumerate() {
+                        if !self.call_binds_returned_generic(callee, is_method_call, i) { continue; }
+                        if let Some((sym, ver)) = self.candidate_version_in(arg, candidates)
+                            && !found.contains(&sym)
+                            && self.version_holds_argument(sym, ver)
+                        {
+                            found.push(sym);
+                        }
+                        pending.push(arg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (found, versions)
+    }
+
+    /// Whether the call of `callee` binds a generic from its argument `arg` that
+    /// reaches the call's result: the parameter there (or the vararg past them) is
+    /// typed by a bare, unconstrained generic (`T`, `T?`, `...M`) no other parameter
+    /// names, and its return names it (`Mixin`'s `@return T & ...M`, or an inferred
+    /// return carrying it).
+    fn call_binds_returned_generic(&mut self, callee: ExprId, is_method_call: bool, arg: usize) -> bool {
+        let Some(ValueType::Function(Some(callee))) = self.resolve_expr(callee) else { return false };
+        self.ir.ensure_overlay(callee);
+        let f = self.func(callee);
+        if f.generics.is_empty() { return false; }
+        let pos = arg + usize::from(is_method_call && !f.args.is_empty());
+        let annotation = if pos < f.args.len() { f.param_annotations.get(pos) } else { f.vararg_annotation.as_ref() };
+        // A backtick generic (`` `T` ``) binds the class a string names, not the
+        // argument's type (`LibStub:NewLibrary(major)` returns the library).
+        if annotation.is_some_and(crate::annotations::annotation_contains_backtick) { return false; }
+        let param = if pos < f.args.len() {
+            self.ir.param_decl_type(f, pos).map(ValueType::strip_nil)
+        } else {
+            f.vararg_annotation.as_ref().and_then(|va| self.resolve_annotation_type_gen(va, &f.generic_constraints_raw))
+        };
+        let Some(ValueType::TypeVariable(name)) = param else { return false };
+        // A constrained generic (`T: Frame`) keeps its constraint as the stand-in
+        // for an untyped argument, which a type variable would lose.
+        if !f.generics.iter().any(|(n, constraint)| *n == name && constraint.is_none()) { return false; }
+        // Only this argument binds it: one another parameter also names
+        // (`next(t: table<K, V>, index?: K)`) is the other argument's type as much.
+        let bare = name.strip_prefix("...").unwrap_or(&name);
+        let names_it = |ann: &crate::annotations::AnnotationType| {
+            let mut names = HashSet::default();
+            crate::annotations::collect_referenced_type_names(ann, &mut names);
+            names.contains(bare)
+        };
+        if (0..f.args.len()).filter(|&i| i != pos).any(|i| f.param_annotations.get(i).is_some_and(names_it)
+            || self.ir.param_decl_type(f, i).is_some_and(|t| t.mentions_type_variable(&name)))
+            || (pos < f.args.len() && f.vararg_annotation.as_ref().is_some_and(names_it))
+        {
+            return false;
+        }
+        if f.return_annotations.is_empty() {
+            f.rets.iter().any(|&ret| self.sym(ret).versions.iter()
+                .any(|v| v.resolved_type.as_ref().is_some_and(|t| t.mentions_type_variable(&name))))
+        } else {
+            f.return_annotations.iter().any(|r| r.mentions_type_variable(&name))
+        }
     }
 
     /// The members the body reads on the argument that the inferred type doesn't
@@ -5668,6 +5901,32 @@ struct BackwardInferenceSigParam {
     /// file, or its defining file through the signature harvest): an optional one
     /// accepts nil as much as `ty`.
     inferred: bool,
+}
+
+/// `vt` without the intersection members that are generics a call left unbound
+/// (`unbound`): `Button & T1` is `Button`. `None` when one stands alone (`T1`,
+/// `T1 | string`) or nothing else is left in its intersection (`T & Tp`).
+fn without_unbound_members(vt: &ValueType, unbound: &[&str]) -> Option<ValueType> {
+    let is_unbound = |t: &ValueType| matches!(t, ValueType::TypeVariable(name) if unbound.contains(&name.as_str()));
+    match vt {
+        ValueType::Intersection(members) => {
+            let mut kept: Vec<ValueType> = members.iter().filter(|m| !is_unbound(m)).cloned().collect();
+            if kept.iter().any(|m| unbound.iter().any(|name| m.mentions_type_variable(name))) {
+                return None;
+            }
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(ValueType::Intersection(kept)),
+            }
+        }
+        ValueType::Union(members) => {
+            let members = members.iter().map(|m| without_unbound_members(m, unbound)).collect::<Option<Vec<_>>>()?;
+            Some(ValueType::make_union(members))
+        }
+        other if unbound.iter().any(|name| other.mentions_type_variable(name)) => None,
+        other => Some(other.clone()),
+    }
 }
 
 struct BackwardInferenceHints {

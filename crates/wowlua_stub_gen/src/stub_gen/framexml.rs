@@ -46,24 +46,24 @@ fn scan_stub_function_docs(dir: &Path, docs: &mut HashMap<String, StubFunctionDo
 }
 
 
-/// Extract return types and parameter names from a resolved function.
-/// Returns `None` if inference produced nothing useful (empty, all any/nil).
-/// True if a formatted inferred type references a synthesized generic type
-/// variable (`T1`, `T2`, …), emitted by the analysis engine for pass-through
-/// parameters. `generate_inferred_return_stubs` cannot emit a matching
-/// `@generic` declaration, so shipping such a reference produces an UNBINDABLE
-/// type variable that resolves to `never`/unknown at every use site (e.g. a
-/// leaked `fun(): T1?` iterator turning `for i in it()` into `i: never`). The
-/// honest choice is to emit no inferred return for that function.
-pub(in crate::stub_gen) fn references_synthetic_generic(s: &str) -> bool {
-    // Split on identifier boundaries and check each token is `T` followed by
+/// The synthesized generic type variables (`T1`, `T2`, …) a formatted inferred
+/// type names: the analysis engine makes them of parameters a function returns
+/// as passed or a returned call's generic binds (`Mixin(f, mixin); return f`).
+/// The stub declares the ones a parameter of the function holds
+/// (`InferredReturn::generics`); any other (a returned function's own,
+/// `fun(_, k: T1): T1?`) would be an UNBINDABLE type variable resolving to
+/// `never`/unknown at every use site (a leaked `fun(): T1?` iterator turning
+/// `for i in it()` into `i: never`), so no inferred return is emitted for it.
+pub(in crate::stub_gen) fn synthetic_generic_names(s: &str) -> impl Iterator<Item = &str> {
+    // Split on identifier boundaries and keep each token that is `T` followed by
     // one-or-more digits and nothing else — matching `T1` / `T1?` / `Foo<T1>`
     // while rejecting `Table`, `T`, `T3D`, and `TT1`.
     s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter_map(|tok| tok.strip_prefix('T'))
-        .any(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|tok| tok.strip_prefix('T').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())))
 }
 
+/// Extract return types and parameter names from a resolved function.
+/// Returns `None` if inference produced nothing useful (empty, all any/nil).
 pub(in crate::stub_gen) fn extract_inferred_return(
     ar: &crate::analysis::AnalysisResult,
     func: &crate::types::Function,
@@ -92,11 +92,19 @@ pub(in crate::stub_gen) fn extract_inferred_return(
         return None;
     }
 
-    // An inferred return that carries a synthesized generic (`T1`, …) cannot be
-    // expressed as a stub — the generator emits no `@generic`, so the reference
-    // would be unbindable. Skip rather than ship a `never`-producing stub.
-    if return_types.iter().any(|t| references_synthetic_generic(t)) {
-        return None;
+    // A synthesized generic (`T1`, …) the returns name is declared on the stub
+    // with the parameter holding it, so calls bind it by their argument. One no
+    // parameter of this function holds (a returned function's own) would be
+    // unbindable: skip rather than ship a `never`-producing stub.
+    let mut generics: Vec<(String, String)> = Vec::new();
+    for name in return_types.iter().flat_map(|t| synthetic_generic_names(t)) {
+        if generics.iter().any(|(g, _)| g == name) { continue; }
+        if !func.generics.iter().any(|(g, _)| g == name) { return None; }
+        let pos = (0..func.args.len()).find(|&i| {
+            matches!(ar.ir.param_decl_type(func, i), Some(crate::types::ValueType::TypeVariable(n)) if n == name)
+        })?;
+        let SymbolIdentifier::Name(param) = &ar.ir.sym(func.args[pos]).id else { return None };
+        generics.push((name.to_string(), param.clone()));
     }
 
     let mut params: Vec<String> = func.args.iter().filter_map(|&arg_idx| {
@@ -124,7 +132,7 @@ pub(in crate::stub_gen) fn extract_inferred_return(
         None => return_types,
     };
 
-    Some(InferredReturn { params, returns })
+    Some(InferredReturn { params, returns, generics })
 }
 
 /// When `func`'s body is a single tail call `return f(...)` whose callee `f` has
@@ -465,9 +473,11 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
             let Expr::FieldAccess { table, field, .. } = expr else { continue };
             let table_type = ar.resolve_expr_type(*table);
             // Include both Any and None (unresolved) — untyped function
-            // parameters resolve to None, not Any.
+            // parameters resolve to None, not Any — and a type variable: a
+            // parameter the engine made a generic of its function (`mixin: T1`)
+            // holds whatever its callers pass, as untyped as before.
             match &table_type {
-                None | Some(ValueType::Any) => {}
+                None | Some(ValueType::Any | ValueType::TypeVariable(_)) => {}
                 _ => continue,
             }
             // Check if the table expression is a simple variable reference
@@ -635,14 +645,36 @@ pub(in crate::stub_gen) fn generate_inferred_return_stubs(
         "-- FrameXML function return types (auto-inferred by analysis engine)".to_string(),
         String::new(),
     ];
+    // A stub block typing a parameter a synthesized generic is of (or declaring
+    // that generic itself) leaves the generic unbound at calls: no inferred return.
+    let declares_generic_param = |doc: &StubFunctionDoc, info: &InferredReturn| {
+        info.generics.iter().any(|(generic, param)| doc.doc_lines.iter().any(|line| {
+            let Some(content) = crate::annotations::strip_line_annotation_prefix(line) else { return false };
+            let mut words = content.split_whitespace();
+            match words.next() {
+                Some("param") => words.next().is_some_and(|name| name.trim_end_matches('?') == param),
+                Some("generic") => words.flat_map(|w| w.split([',', ':'])).any(|w| w == generic),
+                _ => false,
+            }
+        }))
+    };
     let mut names: Vec<&String> = inferred.keys()
-        .filter(|n| !docs.get(&stub_function_key(n)).is_some_and(|d| d.has_return))
+        .filter(|n| !docs.get(&stub_function_key(n)).is_some_and(|d| d.has_return || declares_generic_param(d, &inferred[*n])))
         .collect();
     names.sort();
     for name in &names {
         let info = &inferred[*name];
         if let Some(doc) = docs.get(&stub_function_key(name)) {
             lines.extend(doc.doc_lines.iter().cloned());
+        }
+        if !info.generics.is_empty() {
+            let generics: Vec<&str> = info.generics.iter().map(|(generic, _)| generic.as_str()).collect();
+            lines.push(format!("---@generic {}", generics.join(", ")));
+            // Optional, as the parameter was untyped: a call may still omit it
+            // (Blizzard's own UI calls some of these with fewer arguments).
+            for (generic, param) in &info.generics {
+                lines.push(format!("---@param {param}? {generic}"));
+            }
         }
         for ret in &info.returns {
             lines.push(format!("---@return {ret}"));

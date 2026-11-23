@@ -414,6 +414,21 @@ pub(super) fn make_add_field_edit(
     })
 }
 
+/// The `---@generic` line declaring the generics the analysis gave `func`'s
+/// unannotated parameters (`mixin: T1`, a parameter a returned call's generic
+/// binds), which the generated `@param`/`@return` lines name. An annotated
+/// generic's parameter is annotated, so its `@generic` is already written.
+fn inferred_generics_line(analysis: &AnalysisResult, func: &crate::types::Function) -> Option<String> {
+    let names: Vec<&str> = (0..func.args.len())
+        .filter(|&i| func.param_annotations.get(i).is_none_or(crate::annotations::annotation_type_is_empty))
+        .filter_map(|i| match analysis.ir.param_decl_type(func, i) {
+            Some(ValueType::TypeVariable(name)) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!names.is_empty()).then(|| format!("---@generic {}", names.join(", ")))
+}
+
 /// Quick fix for `incomplete-signature-doc`: generate missing `@param`/`@return` annotations.
 #[allow(clippy::mutable_key_type)]
 pub(super) fn make_generate_annotations_action(
@@ -433,7 +448,7 @@ pub(super) fn make_generate_annotations_action(
     let sentinel = AnnotationType::Simple(String::new());
 
     // Collect @param lines for unannotated parameters (skip self).
-    let mut annotation_lines: Vec<String> = Vec::new();
+    let mut annotation_lines: Vec<String> = inferred_generics_line(analysis, func).into_iter().collect();
     for (arg_idx, &sym_idx) in func.args.iter().enumerate() {
         let name = match &analysis.sym(sym_idx).id {
             SymbolIdentifier::Name(n) => n.clone(),
@@ -528,7 +543,7 @@ pub fn make_generate_annotation_stubs_source_action(
     // Collect @param lines for unannotated parameters (skip self).
     // Use the same sentinel-detection pattern as build_ir.rs: an unannotated
     // parameter slot holds `AnnotationType::Simple("")`.
-    let mut annotation_lines: Vec<String> = Vec::new();
+    let mut annotation_lines: Vec<String> = inferred_generics_line(analysis, func).into_iter().collect();
     for (arg_idx, &sym_idx) in func.args.iter().enumerate() {
         let name = match &analysis.sym(sym_idx).id {
             SymbolIdentifier::Name(n) => n.clone(),

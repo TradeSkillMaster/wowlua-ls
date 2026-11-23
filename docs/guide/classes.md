@@ -382,6 +382,24 @@ local obj = CreateFromMixins(DraggableMixin, TooltipMixin)
 -- obj: DraggableMixin & TooltipMixin
 ```
 
+A helper that applies a mixin it takes as a parameter and returns the result is generic in that parameter, without annotations. Each call gets the mixin it passes:
+
+```lua
+function ns.BuildPanel(owner, behavior)
+    local panel = CreateFrame("Frame", nil, owner)
+    Mixin(panel, behavior)
+    panel:Setup()
+    return panel
+end
+-- ns.BuildPanel: fun(owner, behavior: T1): Frame & T1
+
+local frame = ns.BuildPanel(UIParent, DraggableMixin)
+-- frame: Frame & DraggableMixin
+frame:StartDragging() -- works
+```
+
+This works across files too. Inside the helper, and wherever the mixin's type isn't known, the frame keeps accepting members the frame type lacks, such as `panel:Setup()` above, because the mixin may provide them.
+
 ### Annotating mixin parameters
 
 When a function expects a frame with a specific mixin applied, use `&`:

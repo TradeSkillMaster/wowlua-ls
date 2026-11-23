@@ -2978,6 +2978,13 @@ fn harvest_sigs(
                 Some(&local_idx) => {
                     let local = &ir.functions[local_idx.val()];
                     let (params, generics) = harvest_params_and_generics(ext, fidx, local, result, path, globals);
+                    // The returns may also carry the function's own `@generic`s,
+                    // which its `@param`s bind (`return Mixin(f, mixin)` with
+                    // `mixin: T` returns `Frame & T`).
+                    let type_vars: Vec<String> = ext.func(fidx).generics.iter()
+                        .map(|(name, _)| name.clone())
+                        .chain(generics.iter().cloned())
+                        .collect();
                     // Derive both arity and per-slot types from the engine's
                     // inferred returns, using the *same* summary the definition
                     // site displays (`inferred_return_types`): when the engine
@@ -2995,7 +3002,7 @@ fn harvest_sigs(
                         .into_iter()
                         .enumerate()
                         .map(|(slot, t)| {
-                            let lifted = lift_signature_type(&t, ir, ext, Some(result), Some(path), globals, &generics);
+                            let lifted = lift_signature_type(&t, ir, ext, Some(result), Some(path), globals, &type_vars);
                             // An `any` member of an intersection (`Frame & any`, a template the
                             // call couldn't type) is the defining file's type as much as the rest.
                             if matches!(&lifted, ValueType::Any) || matches!(&lifted, ValueType::Union(m) if m.contains(&ValueType::Any)) {
@@ -3011,7 +3018,7 @@ fn harvest_sigs(
                     let overloads = local
                         .overloads
                         .iter()
-                        .map(|o| lift_overload_to_ext(o, ir, ext, globals, &generics))
+                        .map(|o| lift_overload_to_ext(o, ir, ext, globals, &type_vars))
                         .collect();
                     DeferredSig { returns, overloads, params, generics }
                 }
@@ -3806,6 +3813,10 @@ impl CarriedFields {
                     kept.push(member.clone());
                 }
                 ValueType::TableShape(shape) if shape.value_type.is_none() && own.is_none() => own = Some(shape),
+                // A member only the call fills in — the function's generic
+                // (`Mixin(f, mixin)` → `Button & T1`) or a mixin it can't type —
+                // stays beside the members written onto the classes.
+                ValueType::TypeVariable(_) | ValueType::Any => kept.push(member.clone()),
                 _ => return ty,
             }
         }

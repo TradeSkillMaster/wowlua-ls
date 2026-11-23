@@ -358,7 +358,7 @@ local obj = CreateFromMixins(Draggable, Resizable)
 
 The leading `&` makes the return a single value, the intersection of the arguments; a bare `@return ...M` would be a [variadic return](/guide/multi-return#variadic-returns-return-t) instead.
 
-When no excess arguments are provided, the variadic generic stays unbound and is filtered out, leaving just the non-variadic parts of the return type.
+When no excess arguments are provided, the variadic generic stays unbound and is filtered out, leaving just the non-variadic parts of the return type. An excess argument whose type isn't known contributes `any` (`Frame & any`), so the result isn't checked for members only that argument could provide.
 
 ## How inference works
 
@@ -371,6 +371,8 @@ The LS infers generic bindings from multiple sources:
 5. **Receiver type_args**: for `@class Foo<T>`, calling a method on `---@type Foo<string>` binds T from the receiver
 
 Inference runs per-call and doesn't persist. Each call site resolves its own bindings independently.
+
+An unannotated parameter can become a generic of its function. This happens when nothing else types it and the function returns a call that binds a generic from it, such as `return Mixin(f, mixin)` or `Mixin(f, mixin); return f` (`mixin: T1`). Calls of the function then bind it from their argument, as if you had written `@generic`; a call that leaves the argument out gets the rest of the type (`Frame`). A call that binds the generic from another argument as well, such as `next(t, key)`, doesn't make the parameter generic, and neither does a constrained generic such as `math.max`'s `Number: number` or a type-name string (`` `T` ``, `LibStub:NewLibrary(major)`).
 
 A function marked `@stores-into N` does type the list it stores into: a table created as `{}`, held in a local or a field, and passed as argument `N`, a `T[]` parameter, gets, as elements, the types of the arguments passed for that signature's `T` parameters. The built-in stubs mark `table.insert`, so `table.insert(list, item)` makes `list` an `Item[]`. Mark your own insert helpers the same way:
 

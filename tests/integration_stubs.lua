@@ -1075,8 +1075,16 @@ local function styleUnknownWidget(widget)
   widget:GetParent()       -- pre-existing (Frame) method: not undefined-field
   widget:IsEnabled()       -- another base method (Baganator's HookScript/IsEnabled case)
   return widget
-  --     ^ hover: (param) widget: any & StyleHookMixin
+  --     ^ hover: (param) widget: T1 & StyleHookMixin
 end
+
+-- The function returns the widget it mixes into, so the widget is its generic:
+-- a call gets the argument's type with the mixin.
+local styledButton = styleUnknownWidget(CreateFrame("Button"))
+styledButton:ApplyStyle()
+--           ^ def: local
+styledButton:Click()
+--           ^ def: external
 
 -- Typed receiver: the original class type is preserved alongside the mixin.
 ---@param f Frame
@@ -1106,6 +1114,162 @@ local function useConstrainedMixin(widget)
   local cr = MixConstrained(widget, StyleHookMixin)
   return cr
   --     ^ hover: (local) cr: Frame & StyleHookMixin
+end
+
+-- ── A helper mixing its parameter into a frame it returns ───────────────────
+-- An unannotated parameter a returned call's generic binds (`Mixin(f, mixin)`
+-- then `return f`) is a generic of the helper: each call gets the mixin it
+-- passes. Inside, the frame stays open (`Frame & T1`), so the mixin's methods
+-- aren't flagged.
+local WidgetKit = {}
+function WidgetKit.BuildPanel(owner, behavior)
+  --                 ^ hover: (field) function BuildPanel(owner, behavior: T1)\n-> Frame & T1
+  local panel = CreateFrame("Frame", nil, owner)
+  Mixin(panel, behavior)
+  panel:Setup()
+  return panel
+end
+
+local GadgetMixin = {}
+function GadgetMixin:Setup() end
+function GadgetMixin:Activate() end
+
+local helperFrame = WidgetKit.BuildPanel(nil, GadgetMixin)
+helperFrame:Activate()
+--          ^ def: local
+helperFrame:SetShown(true)
+--          ^ def: external
+
+-- Returning the call directly, through a local, and through another such helper.
+local function createWithMixin(mixin)
+  --           ^ hover: (local) function createWithMixin(mixin: T1)\n-> Frame & T1
+  return Mixin(CreateFrame("Frame"), mixin)
+end
+local function tableWithMixin(mixin)
+  local t = Mixin({}, mixin)
+  return t
+end
+local function createThroughHelper(mixin)
+  --           ^ hover: (local) function createThroughHelper(mixin: T1)\n-> Frame & T1
+  return WidgetKit.BuildPanel(nil, mixin)
+end
+createWithMixin(GadgetMixin):Activate()
+--                           ^ hover: (method) function Activate()
+tableWithMixin(GadgetMixin):Activate()
+--                          ^ hover: (method) function Activate()
+createThroughHelper(GadgetMixin):Activate()
+--                               ^ hover: (method) function Activate()
+
+-- An annotated generic is carried the same way.
+---@generic M
+---@param mixin M
+local function createAnnotated(mixin)
+  --           ^ hover: (local) function createAnnotated(mixin: M)\n-> Frame & M
+  local f = CreateFrame("Frame")
+  Mixin(f, mixin)
+  return f
+end
+createAnnotated(GadgetMixin):Activate()
+--                           ^ hover: (method) function Activate()
+
+-- A helper that doesn't return the frame keeps its parameters untyped, and a
+-- mixin it can't type (the parameter, the varargs) leaves the frame open.
+local function attachMixin(parent, mixin)
+  --           ^ hover: (local) function attachMixin(parent, mixin)
+  local f = CreateFrame("Frame", nil, parent)
+  Mixin(f, mixin)
+  f:OnLoad()
+  parent.child = f
+end
+local function attachMixins(...)
+  local f = CreateFrame("Frame")
+  Mixin(f, ...)
+  f:OnLoad()
+end
+
+-- What doesn't make a parameter generic: a backtick generic, which binds the
+-- class a string names (`LibStub:NewLibrary(major)` is the library, not `major`),
+-- and a `Mixin` result passed to a call returning something else.
+local function newLibraryVersion(major, minor) return LibStub:NewLibrary(major, minor) end
+--             ^ hover: (local) function newLibraryVersion(major, minor)\n-> ?
+local function describeMixed(mixin) return tostring(Mixin({}, mixin)) end
+--             ^ hover: (local) function describeMixed(mixin)\n-> string
+
+-- A helper returning cases (`nil, "reason"` or the frame) keeps only the generic
+-- frame, not the `Frame & any` it had before the parameter became generic; a
+-- call passing `nil` gets the frame alone.
+local function panelOrReason(behavior)
+  --           ^ hover: (local) function panelOrReason(behavior: T1)\n-> Frame & T1?, string?\ncases (inferred):\n(nil, string)\n(Frame & T1, nil)
+  if not behavior then return nil, "no behavior" end
+  local f = CreateFrame("Frame")
+  Mixin(f, behavior)
+  return f, nil
+end
+local nilPanel = panelOrReason(nil)
+--    ^ hover: (local) nilPanel: Frame?
+
+-- Fields written on a `Mixin({}, param)` copy land on the copy, read back in
+-- the helper and through its calls.
+local function copyWithBehavior(extra)
+  local obj = Mixin({}, extra)
+  obj.count = 0
+  local n = obj.count
+  --    ^ hover: (local) n: number
+  return obj
+end
+local copied = copyWithBehavior(GadgetMixin)
+local copiedCount = copied.count
+--    ^ hover: (local) copiedCount: number
+
+-- A mixin argument typed only by a field write after the fixpoint (`holder.Base`)
+-- is waited for, not taken as `any`.
+local function newHolder() return {} end
+local holder = newHolder()
+holder.Base = { size = 1 }
+local derived = CreateFromMixins(holder.Base)
+local derivedSize = derived.size
+--    ^ hover: (local) derivedSize: number
+
+-- A field written a `Mixin` of itself with an argument nothing types, in a
+-- callback returning nothing, reads the mixed table with `any`, never `Mixin`'s
+-- own `T & ...M` (the call is resolved again once the fixpoint settles).
+local StateHost = {}
+function StateHost:Watch(subscribe)
+  self.state = {}
+  subscribe(function(_, changes)
+    self.state = Mixin(self.state, changes)
+    --   ^ hover: (field) state: table | table & any
+  end)
+end
+
+-- A generic call inside a generic function carries that function's type
+-- variable, never the callee's own (`tremove`'s `V`).
+---@generic T
+---@param item T
+local function roundTrip(item)
+  local list = {}
+  tinsert(list, item)
+  local back = tremove(list)
+  --    ^ hover: (local) back: T
+  return back
+end
+
+-- A pool created with a template the call can't name keeps `FramePool<T, Tp>`'s
+-- `Tp` unbound: what it acquires is the frame type, never `FRAME & Tp`.
+local templatedPools = CreateFramePoolCollection()
+local function acquireTemplated(templateName)
+  local pool = templatedPools:GetOrCreatePool("FRAME", UIParent, templateName)
+  local acquired = pool:Acquire()
+  return acquired
+  --     ^ hover: (local) acquired: FRAME {
+end
+
+-- A generic another parameter names too isn't bound by this argument alone:
+-- `next(t, index)`'s `K` is the table's key type as much.
+local function nextKey(t, key)
+  --           ^ hover: (local) function nextKey(t: table, key)\n-> ?
+  local k = next(t, key)
+  return k
 end
 
 -- ── Declared intersection types are checked by undefined-field ──────────────

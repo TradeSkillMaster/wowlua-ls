@@ -418,7 +418,14 @@ impl<'a> Analysis<'a> {
                         self.elements_settled = true;
                         continue;
                     }
-                    break;
+                    // Then the parameters nothing typed that a returned call's
+                    // generic binds become generics of their function — only once
+                    // backward inference has had every chance to type them.
+                    let stale = self.infer_returned_generic_params(declared_functions);
+                    if stale.is_empty() {
+                        break;
+                    }
+                    pending.splice(0..0, stale);
                 }
                 // Clear expression cache so dependent expressions (e.g. field access
                 // on re-resolved params) get re-evaluated in the next fixpoint iteration.
@@ -492,6 +499,17 @@ impl<'a> Analysis<'a> {
         // assignment) resolved to nothing during the loop and would otherwise
         // keep a stale unknown type. Re-resolve those leftovers now.
         if had_deferred {
+            self.reresolve_unresolved_after_deferred();
+        }
+        // Calls that waited on a variadic generic's argument the fixpoint and the
+        // deferred writes never typed take it as `any` (`Mixin(f, mixin)` →
+        // `Frame & any`) — a call written to a field too, which no version holds —
+        // and what reads them follows.
+        if !self.variadic_waiting_calls.is_empty() {
+            self.variadic_settled = true;
+            let mut calls: Vec<ExprId> = std::mem::take(&mut self.variadic_waiting_calls).into_iter().collect();
+            calls.sort_by_key(|call| call.val());
+            self.reresolve_calls(&calls);
             self.reresolve_unresolved_after_deferred();
         }
         self.warm_unresolved_field_reads();
@@ -3523,6 +3541,16 @@ impl<'a> Analysis<'a> {
                         ValueType::Table(Some(idx)) => Some(*idx),
                         _ => None,
                     }),
+                    // One table beside members only a call fills in — a mixin the
+                    // call can't type (`any`) or the function's own generic
+                    // (`Mixin({}, mixin)` → `{} & T1`) — is that table.
+                    Some(ValueType::Intersection(members)) => {
+                        let mut known = members.iter().filter(|m| !matches!(m, ValueType::Any | ValueType::TypeVariable(_)));
+                        match (known.next(), known.next()) {
+                            (Some(ValueType::Table(Some(idx))), None) => Some(*idx),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             })

@@ -258,8 +258,9 @@ fn test_infer_rhs_type() {
 
 #[test]
 fn test_references_synthetic_generic() {
-    // Synthesized pass-through generics (`T1`, `T2`, …) must be detected so the
-    // inferred-return generator skips the (unbindable) stub.
+    // Synthesized generics (`T1`, `T2`, …) must be detected so the inferred-return
+    // generator declares them or skips the (unbindable) stub.
+    let references_synthetic_generic = |s: &str| synthetic_generic_names(s).next().is_some();
     assert!(references_synthetic_generic("T1"));
     assert!(references_synthetic_generic("T1?"));
     assert!(references_synthetic_generic("number | T1"));
@@ -3648,6 +3649,7 @@ function Untyped(a) end
     let inferred_return = |params: &[&str], ret: &str| InferredReturn {
         params: params.iter().map(|p| p.to_string()).collect(),
         returns: vec![ret.to_string()],
+        generics: Vec::new(),
     };
     let inferred: HashMap<String, InferredReturn> = HashMap::from_iter([
         ("PopupUtil.Open".to_string(), inferred_return(&["owner", "generator"], "table")),
@@ -3662,6 +3664,82 @@ function Untyped(a) end
     assert!(out.contains("---Adds another vector.\n---@param other Vec2\n---@return Vec2\nfunction Vec2:Add("), "{out}");
     assert!(out.contains("---@param tbl table\n---@return number\nfunction RemoveValue("), "{out}");
     assert!(out.contains("\n\n---@return string\nfunction Untyped(a) end"), "{out}");
+}
+
+#[test]
+fn inferred_returns_declare_parameter_generics() {
+    // A FrameXML function the engine makes generic in a parameter — returned as
+    // passed, or bound by a returned call's generic (`Mixin(obj, mixin)` then
+    // `return obj`) — keeps its inferred return, declaring the generic on the
+    // stub so calls bind it by their argument. A function whose stub block types
+    // that parameter can't, so it gets no inferred return.
+    let root = std::env::temp_dir().join("wowlua-ls-test-inferred-returns-generics");
+    let _ = std::fs::remove_dir_all(&root);
+    let stub_dir = root.join("stubs");
+    let iface = root.join("ui/Interface/AddOns/Blizzard_Test");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(
+        stub_dir.join("Mixin.lua"),
+        r#"---@meta _
+---@generic T, ...M
+---@narrows-arg 1
+---@param object T
+---@param ... ...M
+---@return T & ...M
+function Mixin(object, ...) end
+"#,
+    ).unwrap();
+    std::fs::write(
+        stub_dir.join("Util.lua"),
+        r#"---@meta _
+
+function CreateMixedObject(mixin) end
+
+---@param mixin table
+function CreateTypedObject(mixin) end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("Util.lua"),
+        r#"function CreateMixedObject(mixin)
+    local obj = { count = 0 }
+    Mixin(obj, mixin)
+    return obj
+end
+
+function CreateTypedObject(mixin)
+    local obj = { count = 0 }
+    Mixin(obj, mixin)
+    return obj
+end
+"#,
+    ).unwrap();
+
+    let scan = crate::lsp::scan_paths_with_overrides(
+        &[stub_dir.join("Mixin.lua")],
+        &HashSet::default(),
+        None,
+        &[],
+        &[],
+        &crate::annotations::CreatesGlobalMap::default(),
+    );
+    let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
+    let inferred = infer_fxml_return_types(
+        &root.join("ui"),
+        std::sync::Arc::new(pg),
+        &HashSet::from_iter(["CreateMixedObject", "CreateTypedObject"].map(String::from)),
+        &HashSet::default(),
+    );
+    let mixed = &inferred["CreateMixedObject"];
+    assert_eq!(mixed.generics, [("T1".to_string(), "mixin".to_string())]);
+    assert!(mixed.returns[0].contains("T1"), "{:?}", mixed.returns);
+
+    let out = generate_inferred_return_stubs(&inferred, &[&stub_dir]);
+    let _ = std::fs::remove_dir_all(&root);
+    let expected = format!("---@generic T1\n---@param mixin? T1\n---@return {}\nfunction CreateMixedObject(mixin) end", mixed.returns[0]);
+    assert!(out.contains(&expected), "{out}");
+    assert!(!out.contains("function CreateTypedObject"), "{out}");
 }
 
 /// What the test server does with a connection once it has read the request.

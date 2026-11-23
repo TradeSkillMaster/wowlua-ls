@@ -4620,6 +4620,14 @@ pub struct Analysis<'a> {
     /// element types that never resolved then take what they can
     /// (`Ir::unknown_element_tables`, a table's named fields).
     elements_settled: bool,
+    /// The calls that waited on a variadic generic's argument with no type yet
+    /// (`Mixin(f, M)` before `M` resolves): the fixpoint and the deferred field
+    /// writes go first, then they resolve again with `variadic_settled`, giving
+    /// what never resolved `any`.
+    variadic_waiting_calls: HashSet<ExprId>,
+    /// Set after the deferred field writes: a variadic generic's argument still
+    /// untyped is `any` (`Mixin(f, mixin)` → `Frame & any`) rather than waiting.
+    variadic_settled: bool,
     /// Deferred class-equality narrowings from `x == EXPR` / `x ~= EXPR` where EXPR
     /// can't be classified at build time. Each entry: (sym_idx, expr_id, scope_idx).
     /// Processed in resolve: if EXPR's type is a class table, narrow sym_idx to that class
@@ -4994,6 +5002,8 @@ impl<'a> Analysis<'a> {
             table_arg_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
             elements_settled: false,
+            variadic_waiting_calls: HashSet::default(),
+            variadic_settled: false,
             deferred_class_eq_narrowings: Vec::new(),
             deferred_event_narrowings: Vec::new(),
             correlated_locals: Vec::new(),

@@ -1605,3 +1605,17 @@ local fpHolder = {}
 local fpHeldVal = fpHolder.swapped.val
 --    ^ hover: (local) fpHeldVal: number
 --                         ^ hover: (field) swapped: FieldPair<string, number>
+
+-- A return naming a generic the call leaves unbound, beside one it binds, isn't
+-- that generic (`string | U` with the argument left out): the call stays
+-- unresolved there. Passed, it binds as usual.
+---@generic T, U
+---@param count T
+---@param fallback? U
+---@return T, string | U
+local function countAndLabel(count, fallback) return count, fallback or "" end
+local labelCount, omittedLabel = countAndLabel(3)
+--    ^ hover: (local) labelCount: number
+--                ^ hover: (local) omittedLabel: ?
+local givenCount, givenLabel = countAndLabel(3, true)
+--                ^ hover: (local) givenLabel: string | true

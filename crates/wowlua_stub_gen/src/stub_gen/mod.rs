@@ -428,6 +428,10 @@ pub(in crate::stub_gen) struct InferredReturn {
     params: Vec<String>,
     /// Formatted return type strings (one per return position).
     returns: Vec<String>,
+    /// The synthesized generics the returns name (`T1`, …), each with the
+    /// parameter holding it (`("T1", "mixin")`): emitted as `@generic T1` +
+    /// `@param mixin T1`, so calls bind it by their argument.
+    generics: Vec<(String, String)>,
 }
 
 /// A discovered method/function on a FrameXML utility table or mixin.
