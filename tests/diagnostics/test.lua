@@ -1362,6 +1362,164 @@ tobj2.content = tostring(tobj2.count)
 
 _consume(tobj, tobj2, transform)
 
+-- A write to another table between the two can read the first value, which
+-- keeps it alive
+---@class DupReadBetween
+---@field x number
+---@field y number
+
+---@param r DupReadBetween
+---@return number
+local function drbSum(r) return r.x + r.y end
+
+local drbOut = {}
+local drbKey = "x"
+
+---@type DupReadBetween
+local drb1 = {}
+drb1.x = 1
+drbOut.a = drb1.x
+drb1.x = 2
+
+---@type DupReadBetween
+local drb2 = {}
+drb2.x = 1
+drbOut.b = drb2["x"]
+drb2.x = 2
+
+---@type DupReadBetween
+local drb3 = {}
+drb3.x = 1
+drbOut.c = { tostring(drb3.x) }
+drb3.x = 2
+
+-- ...as can handing over the table that holds it, or indexing it by a key
+-- known only at run time
+---@type DupReadBetween
+local drb4 = {}
+drb4.x = 1
+drbOut.d = drbSum(drb4)
+drb4.x = 2
+
+---@type DupReadBetween
+local drb5 = {}
+drb5.x = 1
+drbOut.e = drb5[drbKey]
+drb5.x = 2
+
+-- ...but not reading a different field, or defining a function that reads it
+-- only when called
+---@type DupReadBetween
+local drb6 = {}
+drb6.x = 1
+drbOut.f = drb6.y
+drb6.x = 2
+-- ^ diag: duplicate-set-field
+
+---@type DupReadBetween
+local drb7 = {}
+drb7.x = 1
+drbOut.g = function() return drb7.x end
+drb7.x = 2
+-- ^ diag: duplicate-set-field
+
+-- The second write's own statement is evaluated before it stores: its other
+-- values, a table constructor, a method call on the same table
+---@type DupReadBetween
+local drb8 = {}
+drb8.x = 1
+drb8.x, drbOut.h = 2, drb8.x
+
+---@class DupReadList
+---@field items any
+---@field count number
+local DupReadList = {}
+
+---@return number
+function DupReadList:Size() return self.count end
+
+function DupReadList:Reset()
+    self.items = {}
+    self.items = { self.items }
+    self.count = 0
+    self.count = self:Size()
+end
+
+-- Saving a method before redefining it keeps the first definition alive
+local dupHookOrig = {}
+---@class DupHooked
+local DupHooked = {}
+function DupHooked:Draw() end
+dupHookOrig.Draw = DupHooked.Draw
+function DupHooked:Draw() dupHookOrig.Draw(self) end
+
+---@class DupRedefined
+local DupRedefined = {}
+function DupRedefined:Draw() end
+function DupRedefined:Draw() end
+--       ^ diag: duplicate-set-field
+
+-- A function statement whose name indexes into the first value reads it
+---@class DupNested
+local DupNested = {}
+DupNested.util = {}
+function DupNested.util.helper() end
+DupNested.util = {}
+
+-- Calling a function kept on the table can read the field (a guard flag the
+-- function checks), as can a function literal the statement calls or hands
+-- to a call
+---@class DupGuarded
+---@field loading boolean
+---@field result any
+local DupGuarded = {}
+function DupGuarded.Load() return DupGuarded.loading end
+function DupGuarded:Work() return self.loading end
+
+function DupGuarded.Run()
+    DupGuarded.loading = true
+    drbOut.r = DupGuarded.Load()
+    DupGuarded.loading = false
+end
+
+DupGuarded.loading = true
+drbOut.s = (function() return DupGuarded.loading end)()
+DupGuarded.loading = false
+
+function DupGuarded:Safe()
+    self.loading = true
+    drbOut.ok = pcall(function() self:Work() end)
+    self.loading = false
+end
+
+-- ...but not a function literal stored for later, or a different field's
+-- value that isn't called
+function DupGuarded:Later()
+    self.loading = true
+    drbOut.cb = { run = function() return self.loading end }
+    drbOut.t = self.result
+    self.loading = false
+--  ^ diag: duplicate-set-field
+end
+
+-- A multiple assignment between the writes is one statement: a call after it
+-- still sits between them
+---@type DupReadBetween
+local drb9 = {}
+drb9.x = 1
+drbOut.i, drbOut.j = 1, 2
+_consume()
+drb9.x = 2
+
+---@type DupReadBetween
+local drb10 = {}
+drb10.x = 1
+drbOut.k, drbOut.l = 1, 2
+drb10.x = 2
+-- ^ diag: duplicate-set-field
+
+_consume(drbOut, drb1, drb2, drb3, drb4, drb5, drb6, drb7, drb8, drb9, drb10, DupReadList, DupHooked, DupRedefined, DupNested, DupGuarded)
+
 -- ── Unused function ─────────────────────────────────────────────────────
 ---@diagnostic enable: unused-function
 

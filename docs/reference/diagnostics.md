@@ -71,7 +71,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `unknown-callback-event` | Event name passed to a callback registry that was never declared via `GenerateCallbackEvents` **(off by default)** |
 | `class-shadows-builtin` | A workspace `@class` with its own `@field`s reuses a built-in WoW API class name |
 | `redefined-local` | Same-scope local variable redefinition |
-| `duplicate-set-field` | Setting an already-set field on `@class` tables |
+| `duplicate-set-field` | Overwriting a field on a `@class` table before anything reads its previous value |
 
 ## Hint severity
 
