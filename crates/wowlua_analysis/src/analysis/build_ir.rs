@@ -4450,9 +4450,9 @@ impl<'a> Analysis<'a> {
                 if let Some(rest) = crate::annotations::strip_line_annotation_prefix(text)
                     .and_then(|b| b.strip_prefix("correlated"))
                     .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
-                    let names: Vec<&str> = rest.split(',')
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
+                    // `a, b`, then the line's description (as on a class).
+                    let names: Vec<&str> = crate::annotations::name_type_list(rest).into_iter()
+                        .map(|(name, _)| name)
                         .collect();
                     if names.len() >= 2 {
                         let group: Vec<SymbolIndex> = names.iter()

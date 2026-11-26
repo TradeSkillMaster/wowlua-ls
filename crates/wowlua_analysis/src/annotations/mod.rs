@@ -3,7 +3,7 @@ use crate::ast::AstNode;
 use crate::syntax::SyntaxKind;
 use crate::syntax::{SyntaxNode, NodeOrToken};
 use crate::types::{ResolvedOverload, ValueType};
-use annotation_types::{find_hash_comment, trailing_description};
+use annotation_types::{find_hash_comment, text_after, trailing_description};
 use crate::syntax::stack::ensure_sufficient_stack;
 
 // The annotation type *data model* (`AnnotationType`, `TuplePosition`,
@@ -1889,36 +1889,24 @@ fn parse_event_batch_line(s: &str) -> Option<(String, Vec<crate::pre_globals::Ev
     if event_name.is_empty() { return None; }
 
     let after_quote = s[1 + close + 1..].trim();
-    let params = if let Some(rest) = after_quote.strip_prefix("->") {
-        let rest = rest.trim();
-        if rest.is_empty() {
-            Vec::new()
-        } else {
-            annotation_types::split_at_top_level(rest, ',')
-                .iter()
-                .filter_map(|part| {
-                    let part = part.trim();
-                    // First `:` is always the name/type separator — param names
-                    // are Lua identifiers (no colons). Colons inside types
-                    // (e.g. `fun(x: number): string`) fall into type_str.
-                    let (name_raw, type_str) = part.split_once(':')?;
-                    let name_raw = name_raw.trim();
-                    let is_optional = name_raw.ends_with('?');
-                    let name = name_raw.trim_end_matches('?').trim();
-                    let type_str = type_str.trim();
-                    if name.is_empty() || type_str.is_empty() { return None; }
-                    Some(crate::pre_globals::EventPayloadParam {
-                        name: name.to_string(),
-                        type_name: type_str.to_string(),
-                        nilable: is_optional,
-                        description: None,
-                    })
+    // `-> count: number, name?: string`, then the entry's description.
+    let params = after_quote.strip_prefix("->").map_or_else(Vec::new, |rest| {
+        name_type_list(rest)
+            .into_iter()
+            .filter_map(|(name_raw, type_str)| {
+                let type_str = type_str?;
+                let is_optional = name_raw.ends_with('?');
+                let name = name_raw.trim_end_matches('?');
+                if name.is_empty() || type_str.is_empty() { return None; }
+                Some(crate::pre_globals::EventPayloadParam {
+                    name: name.to_string(),
+                    type_name: type_str.to_string(),
+                    nilable: is_optional,
+                    description: None,
                 })
-                .collect()
-        }
-    } else {
-        Vec::new()
-    };
+            })
+            .collect()
+    });
 
     Some((event_name.to_string(), params))
 }
@@ -1980,14 +1968,25 @@ fn class_parent_names(parents_str: &str) -> Vec<String> {
                 parents.push(parent.to_string());
             }
         }
-        // `ty` is a slice of `rem`, so what follows it starts at its end.
-        let after = &rem[ty.as_ptr() as usize - rem.as_ptr() as usize + ty.len()..];
-        match after.trim_start().strip_prefix(',') {
+        match text_after(rem, ty).trim_start().strip_prefix(',') {
             Some(next) => rem = next.trim_start(),
             None => break,
         }
     }
     parents
+}
+
+/// The flavor names a `@flavor-narrows` body lists, and the word after them
+/// when that word is a flavor name too: a missing `,` (`retail classic`), not
+/// the start of a description. The guard is strict, so such a list narrows
+/// nothing and is reported, rather than narrowing to the names before the gap.
+pub fn flavor_narrows_list(rest: &str) -> (Vec<&str>, Option<&str>) {
+    let names: Vec<&str> = name_type_list(rest).into_iter().map(|(name, _)| name).collect();
+    let stray = names.last()
+        .and_then(|last| argument_words(text_after(rest, last)).next())
+        .map(|word| word.trim_end_matches(','))
+        .filter(|word| crate::flavor::parse_flavor_name(word).is_some());
+    (names, stray)
 }
 
 // ── Line parsing ─────────────────────────────────────────────────────────────
@@ -2272,25 +2271,24 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
                 }
             }
         } else if let Some(rest) = content.strip_prefix("@type-narrows") {
-            let rest = rest.trim();
-            if let Some((a, b)) = rest.split_once(char::is_whitespace) {
-                if let (Ok(target), Ok(classname)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                    block.type_narrows = Some((target, classname));
-                }
-            } else if !rest.is_empty() && rest.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            let mut words = argument_words(rest);
+            let first = words.next();
+            if let Some(class) = first.filter(|w| w.starts_with(|c: char| c.is_alphabetic() || c == '_')) {
                 // @type-narrows ClassName — method-style type guard (self → ClassName)
-                block.type_narrows_class = Some(rest.to_string());
+                block.type_narrows_class = Some(class.to_string());
+            } else if let (Some(Ok(target)), Some(Ok(classname))) =
+                (first.map(str::parse::<usize>), words.next().map(str::parse::<usize>))
+            {
+                block.type_narrows = Some((target, classname));
             }
         } else if let Some(rest) = content.strip_prefix("@narrows-arg") {
-            let rest = rest.trim();
-            if let Ok(idx) = rest.parse::<usize>()
+            if let Some(Ok(idx)) = argument_words(rest).next().map(str::parse::<usize>)
                 && idx >= 1
             {
                 block.narrows_arg = Some(idx);
             }
         } else if let Some(rest) = content.strip_prefix("@stores-into") {
-            let rest = rest.trim();
-            if let Ok(idx) = rest.parse::<usize>()
+            if let Some(Ok(idx)) = argument_words(rest).next().map(str::parse::<usize>)
                 && idx >= 1
             {
                 block.stores_into = Some(idx);
@@ -2310,7 +2308,7 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             // index of the events array (a table constructor); FieldName (default
             // `Event`) is the enum table synthesized on the receiver class. Models
             // `CallbackRegistryMixin:GenerateCallbackEvents`.
-            let mut parts = rest.split_whitespace();
+            let mut parts = argument_words(rest);
             if let Some(Ok(events_param)) = parts.next().map(|s| s.parse::<usize>())
                 && events_param >= 1
             {
@@ -2352,13 +2350,16 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
                             // Inline params — single entry through batch path
                             block.event_batch_entries.push((name, params, line_idx));
                         }
-                    } else {
+                    } else if let Some(event_name) = argument_words(event_name_raw).next() {
                         // Bare (unquoted) event name fallback
-                        let event_name = event_name_raw.trim_matches(|c| c == '"' || c == '\'');
+                        let event_name = event_name.trim_matches(|c| c == '"' || c == '\'');
                         if !event_name.is_empty() {
                             block.event_type = Some(type_name.to_string());
                             block.event_name = Some(event_name.to_string());
                         }
+                    } else {
+                        // Batch header with a description (`@event TypeName -- note`)
+                        block.event_type = Some(type_name.to_string());
                     }
                 }
             } else if !rest.is_empty() {
@@ -2381,44 +2382,41 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
         } else if content.starts_with("@meta") {
             block.meta = true;
         } else if let Some(rest) = content.strip_prefix("@overload") {
-            let rest = rest.trim();
-            if !rest.is_empty() { block.overloads.push(rest.to_string()); }
+            // The text after the signature is a description.
+            let sig = leading_type(rest);
+            if !sig.is_empty() { block.overloads.push(sig.to_string()); }
         } else if let Some(rest) = content.strip_prefix("@defclass") {
-            let rest = rest.trim();
-            if !rest.is_empty() {
-                // Parse "T : P", "T: P", "T :P", "T:P" flexibly
-                if let Some(colon_pos) = rest.find(':') {
-                    let name = rest[..colon_pos].trim();
-                    let parent = rest[colon_pos+1..].trim();
-                    if !name.is_empty() {
-                        block.defclass = Some(name.split_whitespace().next().unwrap().to_string());
-                    }
-                    if !parent.is_empty() {
-                        block.defclass_parent = Some(parent.split_whitespace().next().unwrap().to_string());
-                    }
-                } else {
-                    let name = rest.split_whitespace().next().unwrap();
-                    block.defclass = Some(name.to_string());
+            // "T : P", "T: P", "T :P", "T:P"; a `:` in the description after
+            // the name (`@defclass T -- see: docs`) names no parent.
+            let rest = rest.trim_start();
+            let name_end = rest.find(|c: char| c.is_whitespace() || c == ':').unwrap_or(rest.len());
+            if let Some(name) = argument_words(&rest[..name_end]).next() {
+                block.defclass = Some(name.to_string());
+                if let Some(parent) = rest[name_end..].trim_start().strip_prefix(':')
+                    .and_then(|after| argument_words(after).next())
+                {
+                    block.defclass_parent = Some(parent.to_string());
                 }
             }
         } else if let Some(rest) = content.strip_prefix("@builds-field") {
             let rest = rest.trim();
             if let Some((idx_str, type_str)) = rest.split_once(char::is_whitespace)
-                && let Ok(idx) = idx_str.trim().parse::<usize>() {
-                    block.builds_field = Some((idx, parse_type(type_str.trim())));
-                }
+                && let Ok(idx) = idx_str.trim().parse::<usize>()
+                && let ty = leading_type(type_str)
+                && !ty.is_empty()
+            {
+                block.builds_field = Some((idx, parse_type(ty)));
+            }
         } else if let Some(rest) = content.strip_prefix("@built-name") {
-            let rest = rest.trim();
-            if let Ok(idx) = rest.parse::<usize>()
+            if let Some(Ok(idx)) = argument_words(rest).next().map(str::parse::<usize>)
                 && idx >= 1 {
                     block.built_name = Some(idx);
                 }
         } else if content.starts_with("@built-extends") {
             block.built_extends = true;
         } else if let Some(rest) = content.strip_prefix("@correlated") {
-            let names: Vec<String> = rest.trim().split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let names: Vec<String> = name_type_list(rest).into_iter()
+                .map(|(name, _)| name.to_string())
                 .collect();
             if names.len() >= 2 {
                 block.correlated_groups.push(names);
@@ -2474,7 +2472,8 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
                 block.see.push(target.to_string());
             }
         } else if let Some(rest) = content.strip_prefix("@flavor-narrows") {
-            let mask = crate::flavor::parse_flavor_annotation(rest.trim());
+            let (names, missing_comma) = flavor_narrows_list(rest);
+            let mask = if missing_comma.is_some() { 0 } else { crate::flavor::parse_flavor_annotation(&names) };
             if mask != 0 {
                 block.flavor_guard |= mask;
             }
@@ -2489,39 +2488,20 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
         } else if content.starts_with("@noreturn") {
             block.noreturn = true;
         } else if let Some(rest) = content.strip_prefix("@constructor") {
-            let rest = rest.trim();
-            if rest.is_empty() {
-                block.constructor = true;
-            } else {
-                block.constructor_methods.push(rest.split_whitespace().next().unwrap().to_string());
+            match argument_words(rest).next() {
+                Some(method) => block.constructor_methods.push(method.to_string()),
+                None => block.constructor = true,
             }
         } else if let Some(rest) = content.strip_prefix("@generic") {
-            let rest = rest.trim();
-            for part in rest.split(',') {
-                let part = part.trim();
-                if part.is_empty() { continue; }
-                if let Some((name, constraint)) = part.split_once(':') {
-                    let name = name.trim();
-                    let constraint = constraint.trim();
-                    if !name.is_empty() {
-                        block.generics.push((name.to_string(), Some(constraint.to_string())));
-                    }
-                } else {
-                    block.generics.push((part.to_string(), None));
-                }
+            // `T, K: keyof T, ...M` — the text after the list is a description.
+            for (name, constraint) in name_type_list(rest) {
+                block.generics.push((name.to_string(), constraint.map(str::to_string)));
             }
         } else if let Some(rest) = content.strip_prefix("@requires") {
             // `@requires T: Constraint` — receiver class type-param constraint.
-            let rest = rest.trim();
-            for part in rest.split(',') {
-                let part = part.trim();
-                if part.is_empty() { continue; }
-                if let Some((name, constraint)) = part.split_once(':') {
-                    let name = name.trim();
-                    let constraint = constraint.trim();
-                    if !name.is_empty() && !constraint.is_empty() {
-                        block.requires.push((name.to_string(), constraint.to_string()));
-                    }
+            for (name, constraint) in name_type_list(rest) {
+                if let Some(constraint) = constraint.filter(|c| !c.is_empty()) {
+                    block.requires.push((name.to_string(), constraint.to_string()));
                 }
             }
         } else if content.starts_with("@private") {
@@ -2529,17 +2509,15 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
         } else if content.starts_with("@protected") {
             block.visibility = Visibility::Protected;
         } else if let Some(rest) = content.strip_prefix("@accessor") {
-            let rest = rest.trim();
-            if let Some((name, vis_str)) = rest.split_once(char::is_whitespace) {
-                let vis = match vis_str.trim() {
-                    "private" => Visibility::Private,
-                    "protected" => Visibility::Protected,
-                    "public" => Visibility::Public,
-                    _ => continue,
+            let mut words = argument_words(rest);
+            if let Some(name) = words.next() {
+                let vis = match words.next() {
+                    Some("private") => Visibility::Private,
+                    Some("protected") => Visibility::Protected,
+                    Some("public") | None => Visibility::Public,
+                    Some(_) => continue,
                 };
                 block.accessors.push((name.to_string(), vis));
-            } else if !rest.is_empty() {
-                block.accessors.push((rest.to_string(), Visibility::Public));
             }
         }
     }
@@ -2576,7 +2554,7 @@ pub use annotation_types::{
     format_annotation_type, substitute_alias_type_params, Instantiations, match_projection, is_generic_projection,
     union_drops_projections,
     detect_event_params, detect_event_params_from_generic, parse_type, parse_return_line,
-    strip_return_description, extract_type_prefix, leading_type,
+    strip_return_description, extract_type_prefix, leading_type, name_type_list, argument_words,
     type_exceeds_depth_limit, MAX_TYPE_DEPTH,
 };
 pub use annotation_types::OverloadSig;
@@ -2855,5 +2833,212 @@ mod tests {
             assert_eq!(block.class.as_deref(), Some("C"), "{line:?}");
             assert_eq!(block.class_parents, parents, "{line:?}");
         }
+    }
+
+    #[test]
+    fn generic_list_ends_at_the_description() {
+        let g = |n: &str, c: Option<&str>| (n.to_string(), c.map(str::to_string));
+        for (line, generics) in [
+            ("---@generic T", vec![g("T", None)]),
+            ("---@generic T -- the element type", vec![g("T", None)]),
+            ("---@generic T the element type", vec![g("T", None)]),
+            ("---@generic T # the element type", vec![g("T", None)]),
+            ("---@generic T the type: anything", vec![g("T", None)]),
+            ("---@generic K, V -- key and value, in order", vec![g("K", None), g("V", None)]),
+            ("---@generic K: string, V the value", vec![g("K", Some("string")), g("V", None)]),
+            ("---@generic T: Frame -- the frame", vec![g("T", Some("Frame"))]),
+            ("---@generic T : Frame the frame", vec![g("T", Some("Frame"))]),
+            ("---@generic T:Frame", vec![g("T", Some("Frame"))]),
+            ("---@generic T: table<string, number> by name", vec![g("T", Some("table<string, number>"))]),
+            ("---@generic T: string | number the key", vec![g("T", Some("string | number"))]),
+            ("---@generic T, K: keyof T -- a key of T", vec![g("T", None), g("K", Some("keyof T"))]),
+            ("---@generic K: keyof self the method", vec![g("K", Some("keyof self"))]),
+            ("---@generic T, ...M -- the mixins", vec![g("T", None), g("...M", None)]),
+            ("---@generic F: fun(): boolean, R the fallback", vec![g("F", Some("fun(): boolean")), g("R", None)]),
+            ("---@generic F: fun(a: number, b: number): boolean, K: string", vec![g("F", Some("fun(a: number, b: number): boolean")), g("K", Some("string"))]),
+            ("---@generic T: \"a,b\" | \"c\", K", vec![g("T", Some("\"a,b\" | \"c\"")), g("K", None)]),
+            ("---@generic T日本 -- 名前", vec![g("T日本", None)]),
+            ("---@generic T:", vec![g("T", Some(""))]),
+            ("---@generic -- nothing declared", vec![]),
+        ] {
+            assert_eq!(parse(&[line]).generics, generics, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn requires_list_ends_at_the_description() {
+        let r = |n: &str, c: &str| (n.to_string(), c.to_string());
+        for (line, requires) in [
+            ("---@requires T: boolean -- only booleans flip", vec![r("T", "boolean")]),
+            ("---@requires T: boolean, U: string the pair", vec![r("T", "boolean"), r("U", "string")]),
+            ("---@requires T: table<string, number> maps only", vec![r("T", "table<string, number>")]),
+            ("---@requires T -- no constraint", vec![]),
+        ] {
+            assert_eq!(parse(&[line]).requires, requires, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn overload_signature_ends_at_the_description() {
+        for (line, sig) in [
+            ("---@overload fun(x: number): string -- the number form", "fun(x: number): string"),
+            ("---@overload fun(x: number): string the number form", "fun(x: number): string"),
+            ("---@overload fun(x: number) # no returns", "fun(x: number)"),
+            ("---@overload fun(x: number): string, number both", "fun(x: number): string, number"),
+            ("---@overload fun(self, event: FrameEvent & keyof self)  -- 1-arg: an event", "fun(self, event: FrameEvent & keyof self)"),
+            ("---@overload fun(index: \"#\", ...: any): integer", "fun(index: \"#\", ...: any): integer"),
+        ] {
+            assert_eq!(parse(&[line]).overloads, [sig], "{line:?}");
+        }
+        assert!(parse(&["---@overload -- no signature"]).overloads.is_empty());
+    }
+
+    #[test]
+    fn builds_field_type_ends_at_the_description() {
+        for (line, built) in [
+            ("---@builds-field 1 string -- a text field", Some((1, AnnotationType::Simple("string".into())))),
+            ("---@builds-field 2 number? the count", Some((2, parse_type("number?")))),
+            ("---@builds-field 1 table<string, number> by name", Some((1, parse_type("table<string, number>")))),
+            ("---@builds-field 1 -- no type", None),
+        ] {
+            assert_eq!(parse(&[line]).builds_field, built, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn type_narrows_ends_at_the_description() {
+        for (line, index_form, class) in [
+            ("---@type-narrows 1 2 -- the element is that class", Some((1, 2)), None),
+            ("---@type-narrows 1 2 the element is that class", Some((1, 2)), None),
+            ("---@type-narrows Parrot -- self is a Parrot", None, Some("Parrot")),
+            ("---@type-narrows Parrot when it talks", None, Some("Parrot")),
+            ("---@type-narrows 1 -- no class argument", None, None),
+        ] {
+            let block = parse(&[line]);
+            assert_eq!(block.type_narrows, index_form, "{line:?}");
+            assert_eq!(block.type_narrows_class.as_deref(), class, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn index_arguments_end_at_the_description() {
+        for line in ["---@narrows-arg 2 -- the frame", "---@narrows-arg 2 the frame", "---@narrows-arg 2 # the frame"] {
+            assert_eq!(parse(&[line]).narrows_arg, Some(2), "{line:?}");
+        }
+        for line in ["---@stores-into 1 -- the list", "---@stores-into 1 the list"] {
+            assert_eq!(parse(&[line]).stores_into, Some(1), "{line:?}");
+        }
+        for line in ["---@built-name 1 -- the type name", "---@built-name 1 the type name"] {
+            assert_eq!(parse(&[line]).built_name, Some(1), "{line:?}");
+        }
+        assert_eq!(parse(&["---@narrows-arg -- no index"]).narrows_arg, None);
+        assert_eq!(parse(&["---@narrows-arg 0 -- 1-based"]).narrows_arg, None);
+    }
+
+    #[test]
+    fn generates_events_field_ends_at_the_description() {
+        for (line, field) in [
+            ("---@generates-events 1 -- the event array", "Event"),
+            ("---@generates-events 1 # the event array", "Event"),
+            ("---@generates-events 1 Signal -- the event array", "Signal"),
+            ("---@generates-events 1 Event   -- arg 1 is the event array; build `self.Event`", "Event"),
+        ] {
+            let spec = parse(&[line]).generates_events.unwrap_or_else(|| panic!("{line:?}"));
+            assert_eq!((spec.events_param, spec.field_name.as_str()), (1, field), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn constructor_ends_at_the_description() {
+        for line in ["---@constructor", "---@constructor -- sets up the state", "---@constructor # sets up the state"] {
+            let block = parse(&[line]);
+            assert!(block.constructor && block.constructor_methods.is_empty(), "{line:?}");
+        }
+        for line in ["---@constructor Init", "---@constructor Init -- the setup method"] {
+            let block = parse(&[line]);
+            assert!(!block.constructor, "{line:?}");
+            assert_eq!(block.constructor_methods, ["Init"], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn accessor_ends_at_the_description() {
+        for (line, accessor) in [
+            ("---@accessor __private private -- internal methods", Some(Visibility::Private)),
+            ("---@accessor __private private the internal methods", Some(Visibility::Private)),
+            ("---@accessor __private protected # for subclasses", Some(Visibility::Protected)),
+            ("---@accessor __private -- public by default", Some(Visibility::Public)),
+            ("---@accessor __private", Some(Visibility::Public)),
+            // An unknown visibility isn't taken for a description: the
+            // accessor is dropped, as it always was.
+            ("---@accessor __private privat", None),
+        ] {
+            let expected: Vec<_> = accessor.into_iter().map(|v| ("__private".to_string(), v)).collect();
+            assert_eq!(parse(&[line]).accessors, expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn defclass_ends_at_the_description() {
+        for (line, name, parent) in [
+            ("---@defclass T : AceAddon -- the addon", Some("T"), Some("AceAddon")),
+            ("---@defclass T:AceAddon the addon", Some("T"), Some("AceAddon")),
+            ("---@defclass T -- the class: see the guide", Some("T"), None),
+            ("---@defclass T the class: see the guide", Some("T"), None),
+            ("---@defclass -- no name", None, None),
+        ] {
+            let block = parse(&[line]);
+            assert_eq!(block.defclass.as_deref(), name, "{line:?}");
+            assert_eq!(block.defclass_parent.as_deref(), parent, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn name_lists_end_at_the_description() {
+        for line in [
+            "---@correlated low, high -- set together",
+            "---@correlated low, high the bounds, both or neither",
+            "---@correlated low,high # set together",
+        ] {
+            assert_eq!(parse(&[line]).correlated_groups, [["low", "high"]], "{line:?}");
+        }
+        assert!(parse(&["---@correlated low -- only one"]).correlated_groups.is_empty());
+        for (line, mask) in [
+            ("---@flavor-narrows retail -- retail only", crate::flavor::FLAVOR_RETAIL),
+            ("---@flavor-narrows retail, classic the modern clients", crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_CLASSIC),
+            ("---@flavor-narrows retail, bogus -- strict", 0),
+            // A flavor name after the list is a missing comma, not a description.
+            ("---@flavor-narrows retail classic", 0),
+            ("---@flavor-narrows retail, classic classic_era, forever", 0),
+        ] {
+            assert_eq!(parse(&[line]).flavor_guard, mask, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn event_ends_at_the_description() {
+        // A `fun` payload's return ends at the next entry's comma.
+        let block = parse(&["---@event Noted \"NOTED\" -> onDone: fun(): boolean, id: number"]);
+        let [(_, params, _)] = &block.event_batch_entries[..] else { panic!("{:?}", block.event_batch_entries) };
+        let params: Vec<_> = params.iter().map(|p| (p.name.as_str(), p.type_name.as_str())).collect();
+        assert_eq!(params, [("onDone", "fun(): boolean"), ("id", "number")]);
+
+        let block = parse(&["---@event Noted \"NOTED\" -> count: number, label?: string -- the payload"]);
+        assert_eq!(block.event_type.as_deref(), Some("Noted"));
+        let [(name, params, _)] = &block.event_batch_entries[..] else { panic!("{:?}", block.event_batch_entries) };
+        assert_eq!(name, "NOTED");
+        let params: Vec<_> = params.iter().map(|p| (p.name.as_str(), p.type_name.as_str(), p.nilable)).collect();
+        assert_eq!(params, [("count", "number", false), ("label", "string", true)]);
+
+        // A batch header with a description, its `---|` entries after it.
+        let block = parse(&["---@event Batch -- declared below", "---| \"ONE\" -> id: number -- the id"]);
+        assert_eq!((block.event_type.as_deref(), block.event_name.as_deref()), (Some("Batch"), None));
+        let [(name, params, _)] = &block.event_batch_entries[..] else { panic!("{:?}", block.event_batch_entries) };
+        assert_eq!(name, "ONE");
+        assert_eq!(params.iter().map(|p| p.type_name.as_str()).collect::<Vec<_>>(), ["number"]);
+
+        // A bare (unquoted) event name keeps only its first word.
+        let block = parse(&["---@event Noted NOTED_BARE the event"]);
+        assert_eq!(block.event_name.as_deref(), Some("NOTED_BARE"));
     }
 }

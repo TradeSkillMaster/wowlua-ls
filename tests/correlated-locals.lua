@@ -465,6 +465,39 @@ for part in gmatch(str, "(%d*):") do
 end
 _consume(mCount2, mOffset2)
 
+-- A description after the names, marked or not, isn't one of them
+---@type number?
+local mCount3 = nil
+---@type number?
+local mOffset3 = nil
+---@correlated mCount3, mOffset3 -- always set together
+for _i = 1, 10 do
+    if not mCount3 then
+        mCount3 = _i
+        mOffset3 = 0
+    elseif mOffset3 < mCount3 then
+--         ^ hover: (local) mOffset3: number
+        mOffset3 = mOffset3 + 1
+    end
+end
+_consume(mCount3, mOffset3)
+
+---@type number?
+local mCount4 = nil
+---@type number?
+local mOffset4 = nil
+---@correlated mCount4, mOffset4 the count and the position in it
+for _i = 1, 10 do
+    if not mCount4 then
+        mCount4 = _i
+        mOffset4 = 0
+    elseif mOffset4 < mCount4 then
+--         ^ hover: (local) mOffset4: number
+        mOffset4 = mOffset4 + 1
+    end
+end
+_consume(mCount4, mOffset4)
+
 -- @correlated with unknown variable name warns
 local knownVar = nil ---@type number?
 ---@correlated knownVar, unknownVar

@@ -238,29 +238,25 @@ impl DiagnosticPass for MalformedAnnotation {
                 "overload" if !rest.starts_with("fun(") =>
                     Some("@overload requires a 'fun(...)' signature".to_string()),
                 "builds-field" => {
+                    // A description after the index (`@builds-field 1 -- note`) is no type.
+                    let (idx_str, type_str) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                     if rest.is_empty() {
                         Some("@builds-field requires a parameter index and type (e.g. @builds-field 1 string)".to_string())
-                    } else if !rest.contains(char::is_whitespace) {
-                        if rest.parse::<usize>().is_err() {
-                            Some("@builds-field requires a numeric parameter index (e.g. @builds-field 1 string)".to_string())
-                        } else {
-                            Some("@builds-field requires a type after the parameter index (e.g. @builds-field 1 string)".to_string())
-                        }
+                    } else if idx_str.parse::<usize>().is_err() {
+                        Some("@builds-field requires a numeric parameter index (e.g. @builds-field 1 string)".to_string())
+                    } else if crate::annotations::leading_type(type_str).is_empty() {
+                        Some("@builds-field requires a type after the parameter index (e.g. @builds-field 1 string)".to_string())
+                    } else if idx_str == "0" {
+                        Some("@builds-field parameter index must be >= 1 (1-based)".to_string())
                     } else {
-                        let idx_str = rest.split_whitespace().next().unwrap_or("");
-                        if idx_str.parse::<usize>().is_err() {
-                            Some("@builds-field requires a numeric parameter index (e.g. @builds-field 1 string)".to_string())
-                        } else if idx_str == "0" {
-                            Some("@builds-field parameter index must be >= 1 (1-based)".to_string())
-                        } else {
-                            None
-                        }
+                        None
                     }
                 }
                 "built-name" => {
-                    if rest.is_empty() {
+                    let idx = crate::annotations::argument_words(rest).next();
+                    if idx.is_none() {
                         Some("@built-name requires a parameter index (e.g. @built-name 1)".to_string())
-                    } else if let Ok(idx) = rest.trim().parse::<usize>() {
+                    } else if let Some(Ok(idx)) = idx.map(str::parse::<usize>) {
                         if idx == 0 {
                             Some("@built-name parameter index must be >= 1 (1-based)".to_string())
                         } else {
@@ -271,9 +267,10 @@ impl DiagnosticPass for MalformedAnnotation {
                     }
                 }
                 "narrows-arg" => {
-                    if rest.is_empty() {
+                    let idx = crate::annotations::argument_words(rest).next();
+                    if idx.is_none() {
                         Some("@narrows-arg requires a parameter index (e.g. @narrows-arg 1)".to_string())
-                    } else if let Ok(idx) = rest.trim().parse::<usize>() {
+                    } else if let Some(Ok(idx)) = idx.map(str::parse::<usize>) {
                         if idx == 0 {
                             Some("@narrows-arg parameter index must be >= 1 (1-based)".to_string())
                         } else {
@@ -329,44 +326,28 @@ impl DiagnosticPass for MalformedAnnotation {
                         },
                     }
                 }
-                "correlated" => {
-                    if rest.is_empty() {
-                        Some("@correlated requires at least two field names (e.g. @correlated field1, field2)".to_string())
-                    } else {
-                        let names: Vec<&str> = rest.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                        if names.len() < 2 {
-                            Some("@correlated requires at least two field names (e.g. @correlated field1, field2)".to_string())
-                        } else {
-                            None
-                        }
-                    }
-                }
+                "correlated" if crate::annotations::name_type_list(rest).len() < 2 =>
+                    Some("@correlated requires at least two field names (e.g. @correlated field1, field2)".to_string()),
                 "flavor-narrows" => {
-                    if rest.is_empty() {
+                    let (names, missing_comma) = crate::annotations::flavor_narrows_list(rest);
+                    let unknown: Vec<&str> = names.iter().copied()
+                        .filter(|name| crate::flavor::parse_flavor_name(name).is_none())
+                        .collect();
+                    if names.is_empty() {
                         Some("@flavor-narrows requires one or more flavor names (e.g. @flavor-narrows retail, classic)".to_string())
+                    } else if !unknown.is_empty() {
+                        Some(format!("@flavor-narrows has unknown flavor name(s): {}", unknown.join(", ")))
                     } else {
-                        let unknown: Vec<&str> = rest.split(',')
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty() && crate::flavor::parse_flavor_name(s).is_none())
-                            .collect();
-                        if !unknown.is_empty() {
-                            Some(format!("@flavor-narrows has unknown flavor name(s): {}", unknown.join(", ")))
-                        } else {
-                            None
-                        }
+                        missing_comma.map(|name| format!("@flavor-narrows is missing a ',' before '{name}'"))
                     }
                 }
                 "requires" => {
                     if rest.is_empty() {
                         Some("@requires requires a type parameter and constraint (e.g. @requires T: boolean)".to_string())
                     } else {
-                        let bad = rest.split(',')
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .any(|part| match part.split_once(':') {
-                                Some((n, c)) => n.trim().is_empty() || c.trim().is_empty(),
-                                None => true,
-                            });
+                        let entries = crate::annotations::name_type_list(rest);
+                        let bad = entries.is_empty()
+                            || entries.iter().any(|(_, c)| c.is_none_or(str::is_empty));
                         if bad {
                             Some("@requires entries must have the form 'T: Constraint' (e.g. @requires T: boolean)".to_string())
                         } else {
@@ -422,13 +403,9 @@ impl DiagnosticPass for MalformedAnnotation {
                 && let Some(&table_idx) = analysis.ir.classes.get(class_name)
             {
                 let rest_offset = tok_start + 4 + tag.len() + (after_at[tag.len()..].len() - rest.len());
-                for segment in rest.split(',') {
-                    let field_name = segment.trim();
-                    if field_name.is_empty() { continue; }
+                for (field_name, _) in crate::annotations::name_type_list(rest) {
                     if !analysis.class_has_field(table_idx, field_name) {
-                        let seg_start_in_rest = segment.as_ptr() as usize - rest.as_ptr() as usize;
-                        let trim_offset = segment.len() - segment.trim_start().len();
-                        let field_start = rest_offset + seg_start_in_rest + trim_offset;
+                        let field_start = rest_offset + (field_name.as_ptr() as usize - rest.as_ptr() as usize);
                         let field_end = field_start + field_name.len();
                         check(
                             diags,
@@ -441,14 +418,10 @@ impl DiagnosticPass for MalformedAnnotation {
                 // Validate local variable names for standalone @correlated
                 if let Some(scope_idx) = analysis.scope_at_offset(tok_start as u32) {
                     let rest_offset = tok_start + 4 + tag.len() + (after_at[tag.len()..].len() - rest.len());
-                    for segment in rest.split(',') {
-                        let var_name = segment.trim();
-                        if var_name.is_empty() { continue; }
+                    for (var_name, _) in crate::annotations::name_type_list(rest) {
                         let id = SymbolIdentifier::Name(var_name.to_string());
                         if analysis.get_symbol(&id, scope_idx).is_none() {
-                            let seg_start_in_rest = segment.as_ptr() as usize - rest.as_ptr() as usize;
-                            let trim_offset = segment.len() - segment.trim_start().len();
-                            let field_start = rest_offset + seg_start_in_rest + trim_offset;
+                            let field_start = rest_offset + (var_name.as_ptr() as usize - rest.as_ptr() as usize);
                             let field_end = field_start + var_name.len();
                             check(
                                 diags,

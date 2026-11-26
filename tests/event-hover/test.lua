@@ -197,6 +197,28 @@ handleBatchHover("BATCH_RESULT")
 handleBatchHover("BATCH_OPTIONAL")
 --                ^ hover: (event) BATCH_OPTIONAL → name: string, count?: number  def: external
 
+-- A description after an event's name or payload isn't part of it
+---@param event NotedEvent
+local function handleNoted(event) end
+
+handleNoted("NOTED_COUNT")
+--           ^ hover: (event) NOTED_COUNT → count: number  def: external
+
+handleNoted("NOTED_PAIR")
+--           ^ hover: (event) NOTED_PAIR → name: string, ok: boolean  def: external
+
+handleNoted("NOTED_BARE")
+--           ^ hover: (event) NOTED_BARE  def: external
+
+---@param event NotedBatch
+local function handleNotedBatch(event) end
+
+handleNotedBatch("NOTED_BATCH_ID")
+--                ^ hover: (event) NOTED_BATCH_ID → id: number  def: external
+
+handleNotedBatch("NOTED_BATCH_MAP")
+--                ^ hover: (event) NOTED_BATCH_MAP → byName: table<string, number>  def: external
+
 -- Completions for batch events
 handleBatchHover("")
 --                ^ comp: BATCH_COMPLETED, BATCH_FUN_ALIAS, BATCH_FUN_INLINE, BATCH_GENERIC_PARAM, BATCH_MAP, BATCH_OPTIONAL, BATCH_RESULT, BATCH_START

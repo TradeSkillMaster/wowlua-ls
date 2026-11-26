@@ -280,3 +280,264 @@ local castNothing = nil
 
 ---@alias NoType -- forgot the type
 -- ^ diag: malformed-annotation
+
+---@class Builder
+local Builder = {}
+
+---@param fieldKey string
+---@builds-field 1 -- forgot the type
+-- ^ diag: malformed-annotation
+---@return self
+function Builder:Add(fieldKey) return self end
+
+---@param frame table
+---@narrows-arg -- forgot the index
+-- ^ diag: malformed-annotation
+local function narrowNothing(frame) end
+
+---@class Lock<T>
+local Lock = {}
+
+---@requires T -- forgot the constraint
+-- ^ diag: malformed-annotation
+function Lock:Open() end
+
+---@return boolean
+---@flavor-narrows -- forgot the flavors
+-- ^ diag: malformed-annotation
+local function guardNothing() return true end
+
+-- A flavor name after the list is a missing comma, not a description
+---@return boolean
+---@flavor-narrows retail classic
+-- ^ diag: malformed-annotation ~missing a ','
+local function guardMissingComma() return true end
+
+---@class Pair
+---@field first number?
+---@field second number?
+---@correlated first -- forgot the other field
+-- ^ diag: malformed-annotation
+
+-- ── @generic ───────────────────────────────────────────────────────────────
+
+---@generic T -- the element type
+---@param value T
+---@return T
+local function identity(value) return value end
+local idNum = identity(5)
+--    ^ hover: (local) idNum: number
+
+---@generic T the element type
+---@param value T
+---@return T
+local function identityBare(value) return value end
+local idStr = identityBare("a")
+--    ^ hover: (local) idStr: string
+
+---@generic T # the element type
+---@param value T
+---@return T
+local function identityHash(value) return value end
+local idBool = identityHash(true)
+--    ^ hover: (local) idBool: true
+
+-- A description after the last of several, one of them constrained
+---@generic K: string, V -- the key and the value
+---@param itemKey K
+---@param value V
+---@return V
+local function pick(itemKey, value) return value end
+local picked = pick("a", 5)
+--    ^ hover: (local) picked: number
+
+-- A colon in the description names no constraint
+---@generic T the value: anything at all
+---@param value T
+---@return T
+local function passThrough(value) return value end
+local passed = passThrough(1)
+--    ^ hover: (local) passed: number
+
+-- A constraint's own commas don't end it
+---@generic T: table<string, number> the scores by name
+---@param scoreMap T
+---@return T
+local function keepScores(scoreMap) return scoreMap end
+local badScores = keepScores("x")
+--                           ^ diag: generic-constraint-mismatch
+
+-- A `fun` constraint's return ends at the comma that starts the next entry
+---@generic F: fun(): boolean, R -- the check and the fallback's type
+---@param check F
+---@param fallback R
+---@return R
+local function orElse(check, fallback) return fallback end
+local orElseResult = orElse(function() return true end, 1)
+--    ^ hover: (local) orElseResult: number
+
+-- A method's `@generic` naming the class's own parameter is still redundant
+---@class Stack<T>
+local Stack = {}
+
+---@param value T
+---@generic T -- the pushed value
+function Stack:Push(value) end
+-- ^ diag: redundant-class-generic
+
+-- ── @overload ──────────────────────────────────────────────────────────────
+
+---@overload fun(x: number): number -- the number form
+---@param x string
+---@return string
+local function describe(x) return x end
+local described = describe(5)
+--    ^ hover: (local) described: number
+
+---@overload fun(x: boolean): boolean the flag form
+---@param x string
+---@return string
+local function describeFlag(x) return x end
+local flagged = describeFlag(true)
+--    ^ hover: (local) flagged: boolean
+
+-- ── @requires ──────────────────────────────────────────────────────────────
+
+---@class Toggle<T>
+local Toggle = {}
+
+---@requires T: boolean -- only a boolean toggle flips
+---@return self<boolean>
+function Toggle:Flip() return self end
+
+---@type Toggle<boolean>
+local boolToggle = {}
+local flipped = boolToggle:Flip()
+--    ^ hover: (local) flipped: Toggle<boolean>
+
+---@type Toggle<string>
+local strToggle = {}
+local flippedStr = strToggle:Flip()
+--                           ^ diag: param-constraint-mismatch
+
+-- ── Builders: @builds-field / @built-name ─────────────────────────────────
+
+---@class FormSchema
+local FormSchema = {}
+
+---@built-name 1 -- the form's type name
+---@return self
+function FormSchema.Create(name) return FormSchema end
+
+---@param fieldKey string
+---@builds-field 1 string -- a text field
+---@return self
+function FormSchema:AddText(fieldKey) return self end
+
+---@param fieldKey string
+---@builds-field 1 number the field's count
+---@return self
+function FormSchema:AddCount(fieldKey) return self end
+
+---@return built
+function FormSchema:Build() return {} end
+
+local form = FormSchema.Create("SignupForm"):AddText("title"):AddCount("seats"):Build()
+--    ^ hover: (local) form: SignupForm {
+local formTitle = form.title
+--    ^ hover: (local) formTitle: string
+local formSeats = form.seats
+--    ^ hover: (local) formSeats: number
+
+-- ── @type-narrows ──────────────────────────────────────────────────────────
+
+---@class Pet
+---@field name string
+local Pet = {}
+
+---@class Parrot : Pet
+---@field words string
+
+---@class Hamster : Pet
+---@field wheel boolean
+
+---@type-narrows Parrot -- self is a Parrot when true
+---@return boolean
+function Pet:IsParrot() return false end
+
+---@param pet Pet
+---@param className string
+---@type-narrows 1 2 the pet is that class when true
+---@return boolean
+local function petIs(pet, className) return true end
+
+---@param pet Pet
+local function describePet(pet)
+    if pet:IsParrot() then
+        local parrot = pet
+        --    ^ hover: (local) parrot: Parrot  def: local
+    end
+    if petIs(pet, "Hamster") then
+        local hamster = pet
+        --    ^ hover: (local) hamster: Hamster  def: local
+    end
+end
+
+-- ── @stores-into / @narrows-arg ────────────────────────────────────────────
+
+---@generic T
+---@param into T[]
+---@param value T
+---@stores-into 1 -- appends the value
+local function append(into, value) end
+
+local function collectNames()
+    local names = {}
+    append(names, "a")
+    return names
+    --     ^ hover: (local) names: string[]
+end
+
+---@generic T, ...M
+---@narrows-arg 1 -- the object takes on the mixins
+---@param object T
+---@param ... any
+---@return T & ...M
+local function mixInto(object, ...) return object end
+
+-- ── @constructor ───────────────────────────────────────────────────────────
+
+-- The fields a constructor assigns aren't injected
+---@class Tally
+---@field total number
+local Tally = {}
+
+---@constructor -- sets up the tally
+function Tally:Prepare()
+    self._entries = {}
+end
+
+---@class Ledger
+---@constructor Open -- the method that sets it up
+---@field total number
+local Ledger = {}
+
+function Ledger:Open()
+    self._lines = {}
+end
+
+-- ── Lists of names: @correlated / @flavor-narrows ─────────────────────────
+
+---@class Span
+---@field low number?
+---@field high number?
+---@correlated low, high -- set together
+
+---@class Window
+---@field opens number?
+---@field closes number?
+---@correlated opens, closes the hours, both or neither
+
+---@return boolean
+---@flavor-narrows retail -- only the retail client
+local function isRetailClient() return true end

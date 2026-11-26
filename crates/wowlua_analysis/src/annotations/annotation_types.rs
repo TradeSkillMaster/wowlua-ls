@@ -961,6 +961,73 @@ pub fn leading_type(body: &str) -> &str {
     extract_type_prefix(body).trim()
 }
 
+/// What follows `part` in `s`, where `part` is a slice of `s` (as
+/// [`leading_type`] returns); all of `s` when `part` is empty.
+pub(super) fn text_after<'a>(s: &'a str, part: &str) -> &'a str {
+    if part.is_empty() { return s; }
+    &s[part.as_ptr() as usize - s.as_ptr() as usize + part.len()..]
+}
+
+/// The `name[: type]` entries a comma-separated annotation body starts with:
+/// the type parameters of `@generic T, K: keyof T` and `@requires T: C`, an
+/// `@event` payload's `count: number, name?: string`, the names of
+/// `@correlated a, b`. As with `@class` parents, the list ends at the first
+/// entry not followed by a comma and the rest of the line is a description:
+/// `T -- the element type` and `K: string, V the value` end at `T` and `V`.
+/// An entry's type is its [`leading_type`] up to the first top-level comma,
+/// which starts the next entry even after a `fun` return
+/// (`F: fun(): boolean, R` declares `R`); empty after a bare `:`, `None`
+/// without a `:`.
+pub fn name_type_list(body: &str) -> Vec<(&str, Option<&str>)> {
+    let mut entries = Vec::new();
+    let mut rem = body.trim_start();
+    while !rem.starts_with("--") {
+        let name_end = rem.find(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '#')).unwrap_or(rem.len());
+        let name = &rem[..name_end];
+        if name.is_empty() { break; }
+        let mut after = rem[name_end..].trim_start();
+        let ty = after.strip_prefix(':').map(|t| {
+            let ty = leading_type(t);
+            let ty = first_top_level_comma(ty).map_or(ty, |i| ty[..i].trim_end());
+            after = text_after(t, ty);
+            ty
+        });
+        entries.push((name, ty));
+        match after.trim_start().strip_prefix(',') {
+            Some(next) => rem = next.trim_start(),
+            None => break,
+        }
+    }
+    entries
+}
+
+/// The first comma in `s` outside brackets and quotes.
+fn first_top_level_comma(s: &str) -> Option<usize> {
+    let (mut depth, mut quote) = (0usize, None);
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '<' | '(' | '{' | '[') => depth += 1,
+            (None, '>' | ')' | '}' | ']') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The whitespace-separated words of an annotation body that come before its
+/// description (a `#`, `@` or `--` marker): `1 Event -- the events` →
+/// `1`, `Event`. A tag reads the arguments it takes from the front, so an
+/// unmarked description after them (`@narrows-arg 1 the frame`) is never read.
+pub fn argument_words(body: &str) -> impl Iterator<Item = &str> {
+    find_inline_description(body).map_or(body, |i| &body[..i])
+        .split_whitespace()
+        .take_while(|w| !w.starts_with("--"))
+}
+
 /// Parse a `@type` annotation body: its [`leading_type`], without the
 /// description after it.
 pub fn parse_type_annotation(body: &str) -> AnnotationType {

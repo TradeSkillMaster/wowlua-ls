@@ -44,6 +44,15 @@
 ---| "BATCH_FUN_INLINE" -> onDone: fun(ok: boolean): number
 ---| "BATCH_MAP" -> results: table<string, ScanEntry>, ids: number[]
 
+-- A description after an event's name or payload
+---@event NotedEvent "NOTED_COUNT" -> count: number -- how many are ready
+---@event NotedEvent "NOTED_PAIR" -> name: string, ok: boolean the outcome, in brief
+---@event NotedEvent "NOTED_BARE" the event with no payload
+
+---@event NotedBatch -- declared below
+---| "NOTED_BATCH_ID" -> id: number -- the id
+---| "NOTED_BATCH_MAP" -> byName: table<string, number> the totals, by name
+
 -- Function-typed payload via an @alias: the payload param keeps the alias's
 -- fun(...) signature on hover instead of decaying to the bare word "function".
 ---@alias PrepareFunc fun(self: table, button: table)

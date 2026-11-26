@@ -385,19 +385,14 @@ pub const GAME_EXPANSIONS: &[(&str, u8)] = &[
     ("Mists", FLAVOR_CLASSIC),
 ];
 
-/// Parse a comma-separated `@flavor-narrows` list into a mask. Strict: returns
-/// 0 (no guard applied) if any entry is unknown, so the author is forced to
-/// fix the `malformed-annotation` diagnostic rather than getting a silent
-/// partial narrowing.
-pub fn parse_flavor_annotation(rest: &str) -> u8 {
-    let names: Vec<&str> = rest
-        .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+/// Parse the flavor names of a `@flavor-narrows` list into a mask. Strict:
+/// returns 0 (no guard applied) if any entry is unknown, so the author is
+/// forced to fix the `malformed-annotation` diagnostic rather than getting a
+/// silent partial narrowing.
+pub fn parse_flavor_annotation(names: &[&str]) -> u8 {
     if names.is_empty() { return 0; }
     let mut mask = 0u8;
-    for n in &names {
+    for n in names {
         match parse_flavor_name(n) {
             Some(bit) => mask |= bit,
             None => return 0,
@@ -486,15 +481,15 @@ mod tests {
     #[test]
     fn annotation_parsing_is_strict() {
         // All-valid input narrows normally
-        assert_eq!(parse_flavor_annotation("retail"), FLAVOR_RETAIL);
+        assert_eq!(parse_flavor_annotation(&["retail"]), FLAVOR_RETAIL);
         assert_eq!(
-            parse_flavor_annotation("retail, classic"),
+            parse_flavor_annotation(&["retail", "classic"]),
             FLAVOR_RETAIL | FLAVOR_CLASSIC,
         );
         // Any unknown entry → no guard applied (strict).
-        assert_eq!(parse_flavor_annotation("retail, bogus"), 0);
-        assert_eq!(parse_flavor_annotation("wrath"), 0); // stale alias
-        assert_eq!(parse_flavor_annotation(""), 0);
+        assert_eq!(parse_flavor_annotation(&["retail", "bogus"]), 0);
+        assert_eq!(parse_flavor_annotation(&["wrath"]), 0); // stale alias
+        assert_eq!(parse_flavor_annotation(&[]), 0);
     }
 
     #[test]
