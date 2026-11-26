@@ -237,6 +237,7 @@ impl<'a> Analysis<'a> {
                     }
                     let waits = self.placeholder_waits;
                     if let Some(resolved) = self.resolve_expr(expr_id) {
+                        let resolved = self.written_version_type(si, vi, resolved);
                         let prev = self.ir.symbols[si.val()].versions[vi].resolved_type.replace(resolved.clone());
                         // Propagate event type display alias through SymbolRef assignments
                         // so `local e = event` also shows the event type name.
@@ -720,7 +721,7 @@ impl<'a> Analysis<'a> {
                     if let Some(slot) = self.resolved_expr_cache.get_mut(ts.val()) {
                         *slot = None;
                     }
-                    let fresh = self.resolve_expr(ts);
+                    let fresh = self.resolve_expr(ts).map(|t| self.written_version_type(SymbolIndex(si), vi, t));
                     if self.resolve_work_count >= Self::MAX_RESOLVE_WORK {
                         self.any_branches_settled = false;
                         return;
@@ -736,6 +737,22 @@ impl<'a> Analysis<'a> {
             if !changed { break; }
         }
         self.any_branches_settled = false;
+    }
+
+    /// The type version `vi` of `si` holds, its source having resolved to
+    /// `resolved`: a write of `nil` to a global a built-in stub declares
+    /// (`Ir::stub_global_write`) leaves it the stub's type, which every other file
+    /// reads it as — a file restoring a saved original that only reads `nil` here
+    /// doesn't make the global `nil` for the rest of it. Decided each time the
+    /// source resolves, which keeps its value: one that reads `nil` only until the
+    /// fixpoint settles (a merge waiting on an `any` branch) types it in the end.
+    fn written_version_type(&self, si: SymbolIndex, vi: usize, resolved: ValueType) -> ValueType {
+        if !matches!(resolved, ValueType::Nil) {
+            return resolved;
+        }
+        self.ir.stub_global_write(si, vi)
+            .and_then(|stub| self.sym(stub).versions.last()?.resolved_type.clone())
+            .unwrap_or(resolved)
     }
 
     /// True when `expr_id` is a narrowing whose operand resolved but which left
@@ -812,6 +829,7 @@ impl<'a> Analysis<'a> {
                     *slot = None;
                 }
                 if let Some(resolved) = self.resolve_expr(expr_id) {
+                    let resolved = self.written_version_type(si, vi, resolved);
                     self.ir.symbols[si.val()].versions[vi].resolved_type = Some(resolved);
                     progressed = true;
                 }

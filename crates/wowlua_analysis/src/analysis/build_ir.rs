@@ -2978,7 +2978,35 @@ impl<'a> Analysis<'a> {
                 // Its own class is what the write gives the global to other files.
                 self.record_target_value(ident, expr_id, false);
             }
+
+            // A global a built-in stub declares, written `nil`, keeps the stub's
+            // type, unless an author annotation or one of the class anchors above
+            // typed the write.
+            if !Self::write_is_annotated(&ctx, &target)
+                && self.ir.symbols[symbol_idx.val()].versions.last().and_then(|v| v.type_source) == type_source
+            {
+                self.keep_stub_global_type(symbol_idx, root_name);
+            }
         }
+    }
+
+    /// A value this file writes to a global a built-in stub declares, which
+    /// resolves to `nil` (a saved original that reads `nil` restored, a plain `X =
+    /// nil`), leaves the global the stub's type, as every other file reads it; any
+    /// other value types the global as written (`Analysis::written_version_type`).
+    /// A function definition is never `nil`, so it isn't recorded.
+    fn keep_stub_global_type(&mut self, symbol_idx: SymbolIndex, name: &str) {
+        // A `local` of the name declared in the global's scope versions its symbol
+        // (`Ir::local_redeclarations`): the writes after it are the local's.
+        if self.ir.local_decl_symbols.contains(&symbol_idx)
+            || self.ir.symbol_type_annotations.contains_key(&symbol_idx)
+            || self.ir.local_redeclarations.iter().any(|&(sym, _)| sym == symbol_idx)
+        {
+            return;
+        }
+        let Some(stub) = self.ir.stub_global(&SymbolIdentifier::Name(name.to_string())) else { return };
+        let version = self.ir.symbols[symbol_idx.val()].versions.len() - 1;
+        self.ir.mark_stub_global_write(symbol_idx, version, stub);
     }
 
     /// Lay the function entries of the table `rhs` this file writes over

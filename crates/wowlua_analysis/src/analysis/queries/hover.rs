@@ -29,9 +29,15 @@ impl AnalysisResult {
         // a same-named global doesn't shadow the field result.
         if let Some((table_idx, field_name, expr_id, access_kind, receiver_tables)) = self.resolve_field_chain_at(tree, offset) {
             let is_g_env = self.ir.is_global_env(table_idx);
+            // A global `_G.X` reads (`_G` has no field of its own by that name) has
+            // the type its reads do, not always its last value's: a `nil` written to
+            // a global a stub declares leaves it the stub's.
+            let g_global = (is_g_env && self.get_field(table_idx, &field_name).is_none())
+                .then(|| self.resolve_global_symbol_type(&field_name))
+                .flatten();
             // Try to resolve the field's type for function detection: a slot's
             // harvested function is the function its files write there.
-            let resolved_type = self.resolve_expr_type(expr_id).filter(|ty| !matches!(ty, ValueType::Any)).or_else(|| {
+            let resolved_type = g_global.or_else(|| self.resolve_expr_type(expr_id)).filter(|ty| !matches!(ty, ValueType::Any)).or_else(|| {
                 self.get_field(table_idx, &field_name)
                     .and_then(|fi| fi.annotation.clone())
                     .filter(|ty| matches!(ty, ValueType::Function(Some(_))))

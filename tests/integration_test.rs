@@ -1036,6 +1036,15 @@ fn or_polyfill() {
 }
 
 #[test]
+fn stub_global_write() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/stub-global-write.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn overlay_param_reassign() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/overlay-param-reassign.lua",

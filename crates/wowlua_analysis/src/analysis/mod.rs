@@ -720,6 +720,9 @@ pub struct Ir {
     /// [`Self::is_narrowing_only_version`] can't classify them; without this a guard
     /// narrowing made inside a branch looks like a reassignment and escapes it.
     narrowing_only_versions: HashSet<(SymbolIndex, usize)>,
+    /// Versions writing a global a built-in stub declares, with the stub's
+    /// symbol. See [`Self::stub_global_write`].
+    stub_global_writes: HashMap<(SymbolIndex, usize), SymbolIndex>,
     /// Creation-order window `[from, to)` of versions that `version_for_scope`
     /// hides unless they were created in the queried scope. Set while an if-chain's
     /// early-exit narrowing is applied after its branch bodies were lowered, so the
@@ -1553,6 +1556,16 @@ impl Ir {
             Some(ValueType::Table(Some(idx))) => Some(*idx),
             _ => None,
         }
+    }
+
+    /// The symbol a built-in stub declares the global `id` with (the WoW API, or a
+    /// FrameXML global when those are visible), as `get_symbol` finds it at scope 0
+    /// — never one only the workspace defines.
+    pub(super) fn stub_global(&self, id: &SymbolIdentifier) -> Option<SymbolIndex> {
+        self.ext.scope0_symbols.get(id)
+            .or_else(|| self.ext.framexml_scope0_symbols.get(id).filter(|_| self.framexml_enabled))
+            .copied()
+            .filter(|sym| sym.ext_offset() < self.ext.stub_symbols_end)
     }
 
     /// Two-tier scope lookup. Routes EXT_BASE indices to `ext.scopes` exactly like
@@ -3637,6 +3650,19 @@ impl Ir {
         self.narrowing_only_versions.insert((sym_idx, ver_idx));
     }
 
+    /// Record that version `ver_idx` of `sym_idx` writes the global the built-in
+    /// stub symbol `stub` declares. See [`Self::stub_global_write`].
+    pub(super) fn mark_stub_global_write(&mut self, sym_idx: SymbolIndex, ver_idx: usize, stub: SymbolIndex) {
+        self.stub_global_writes.insert((sym_idx, ver_idx), stub);
+    }
+
+    /// The stub symbol declaring the global version `ver_idx` of `sym_idx` writes,
+    /// whose type the version holds where its value resolves to `nil`
+    /// (`Analysis::written_version_type`).
+    pub(super) fn stub_global_write(&self, sym_idx: SymbolIndex, ver_idx: usize) -> Option<SymbolIndex> {
+        self.stub_global_writes.get(&(sym_idx, ver_idx)).copied()
+    }
+
     /// Whether version `ver_idx` of `sym_idx` was recorded narrowing-only
     /// ([`Self::mark_narrowing_only_version`]): a guard's, or an entry version.
     pub fn is_marked_narrowing_only(&self, sym_idx: SymbolIndex, ver_idx: usize) -> bool {
@@ -4952,6 +4978,7 @@ impl<'a> Analysis<'a> {
                 exprs: Vec::new(),
                 block_scopes: Vec::new(),
                 narrowing_only_versions: HashSet::default(),
+                stub_global_writes: HashMap::default(),
                 hidden_versions: None,
                 classes,
                 aliases,
