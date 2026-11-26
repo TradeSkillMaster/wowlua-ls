@@ -280,7 +280,7 @@ reg:Fire("event", 42, 5) -- type-mismatch: position 1 expects string
 ```
 
 - `params<F>` is only valid in the vararg slot (`@param ... params<F>`)
-- `returns<F>` resolves to F's return type
+- `returns<F>` resolves to F's return values: all of them when it is the last `@return` (`local ok, err = reg:Fire(...)` types both when F returns two values), only F's first when another `@return` follows it, as Lua truncates `return f(), x`
 
 ### Projections in inline `fun()` return types
 

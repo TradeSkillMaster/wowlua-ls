@@ -328,33 +328,6 @@ function getName()
 end
 ```
 
-### `multi-return-projection` <Badge type="warning" text="Warning" />
-
-A call whose return type is `returns<F>` isn't assigned to one variable per return value, while the function given as `F` has more than one. Only `F`'s first return value carries through the projection, so when the call's values are passed on, as in a `return`, the others lose their types:
-
-```lua
----@generic F
----@param fn F
----@return returns<F>
-local function run(fn)
-    return fn()
-end
-
----@return boolean, string
-local function tryLoad()
-    return false, "not ready"
-end
-
-local function load()
-    return run(tryLoad) -- multi-return-projection
-end
-
-local ok, err = load() -- err: unknown type
-print(ok, err)
-```
-
-Assigning the call to one variable per return value types each of them, so `local ok, err = run(tryLoad)` followed by `return ok, err` fixes it, as does annotating the wrapper (`---@return boolean, string` on `load`).
-
 ### `implicit-nil-return` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
 
 Bare `return` in a function with all-optional `@return` types:

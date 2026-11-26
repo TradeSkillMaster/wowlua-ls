@@ -304,7 +304,6 @@
         "missing-return-annotation",
         "missing-return-value",
         "mixed-enum-values",
-        "multi-return-projection",
         "need-check-nil",
         "nil-index",
         "nil-table-key",
