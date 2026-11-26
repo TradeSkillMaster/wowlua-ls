@@ -2228,6 +2228,24 @@ fn ace3_db_new_threads_typed_defaults() {
 }
 
 #[test]
+fn acegui_widget_registration() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/acegui/widget.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn acegui_builtin_widgets() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/acegui/builtin.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn ace3_db_self_field_completion_gathers_all_members() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/ace3/self_db.lua",

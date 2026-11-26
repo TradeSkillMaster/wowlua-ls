@@ -21,4 +21,4 @@
 -- The declaring file sees the stub's members along with its own.
 local AceGUI = LibStub("AceGUI-3.0")
 local w = AceGUI:Create("ClickedFrame")
---                       ^ comp: BlizOptionsGroup, Button, CheckBox, ClickedFrame, ColorPicker, Dropdown, DropdownGroup, EditBox, Frame, Heading, Icon, InlineGroup, InteractiveLabel, Keybinding, Label, MultiLineEditBox, OtherFrame, ScrollFrame, SimpleGroup, Slider, TabGroup, TreeGroup, Window
+--                       ^ comp: BlizOptionsGroup, Button, CheckBox, ClickedFrame, ColorPicker, Dropdown, Dropdown-Item-Execute, Dropdown-Item-Header, Dropdown-Item-Menu, Dropdown-Item-Separator, Dropdown-Item-Toggle, Dropdown-Pullout, DropdownGroup, EditBox, Frame, Heading, Icon, InlineGroup, InteractiveLabel, Keybinding, Label, MultiLineEditBox, OtherFrame, ScrollFrame, SimpleGroup, Slider, TabGroup, TreeGroup, Window

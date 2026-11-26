@@ -117,9 +117,9 @@ Because the name doesn't matter, a widget constructor can use its class's privat
 local function Constructor()
     ---@class MyWidget : AceGUIFrame
     local widget = AceGUI:Create("Frame")
-    widget.frame:SetScript("OnShow", OnShow)   -- ok: protected in AceGUIFrame
     --- @private
-    widget.BaseOnWidthSet = widget.OnWidthSet  -- ok: MyWidget's own private field
+    widget.BaseOnWidthSet = widget.OnWidthSet  -- ok: OnWidthSet is protected in AceGUIFrame,
+                                               -- BaseOnWidthSet is MyWidget's own private field
     return AceGUI:RegisterAsContainer(widget)
 end
 ```
