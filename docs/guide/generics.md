@@ -66,15 +66,15 @@ Because the string literal names a type, typing inside the quotes offers **class
 
 ```lua
 ---@class Element
----@class Button : Element
----@class Slider : Element
+---@class ToggleElement : Element
+---@class SliderElement : Element
 
 ---@generic T: Element
 ---@param elementType `T`
 ---@return T
 function New(elementType) end
 
-New("")  -- suggests Button, Element, Slider - but never an unrelated class
+New("")  -- suggests Element, SliderElement, ToggleElement - but never an unrelated class
 ```
 
 An unconstrained `` `T` `` (a bare `@generic T`) offers every known class, so adding a constraint (`@generic T: Base`) is the way to keep the suggestions focused on the relevant subtree.
@@ -129,11 +129,10 @@ local nums = {}
 wantBool(nums)   -- type-mismatch: expected Container<boolean>, got Container<number>
 ```
 
-A union type argument is tolerated when **any** of its members is compatible, so
-truthiness idioms whose inferred value type is a union containing the expected type
-(e.g. `Container<boolean | number>` against `Container<boolean>`) don't warn.
-Positions whose expected or actual type argument is unconstrained (`any` or an
-unresolved generic) are skipped.
+Every non-nil member of a union type argument must be compatible:
+`Container<boolean?>` passes as a `Container<boolean>`, but
+`Container<boolean | number>` warns. Positions whose expected or actual type
+argument is unconstrained (`any` or an unresolved generic) are skipped.
 
 ### Parameterized inheritance
 
@@ -332,8 +331,11 @@ The first argument binds `T`. All remaining arguments bind `...M` as an intersec
 
 ```lua
 ---@class Draggable
+local Draggable = {}
 ---@class Resizable
+local Resizable = {}
 ---@class Scrollable
+local Scrollable = {}
 
 ---@type Frame
 local f = {}

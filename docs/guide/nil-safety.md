@@ -23,6 +23,8 @@ This diagnostic is **off by default** because it can be noisy on unannotated cod
 }
 ```
 
+`need-check-nil` covers indexing a possibly-nil value, calling a method on it, and passing it to a parameter that doesn't accept `nil`. Arithmetic, concatenation and `<`/`>` comparisons on one (`count + 1`, `"Level " .. level`) are reported by [`invalid-op`](/guide/diagnostics#invalid-op), which is also off by default. Several examples below are about avoiding those warnings, so add `"invalid-op"` to `enable` to see them.
+
 ::: tip Enable it early
 `need-check-nil` is the single most valuable diagnostic for catching real bugs. Enable it as soon as your core types are annotated. The false positives it produces are usually signals that your annotations are incomplete. Fixing them improves your type coverage everywhere.
 :::
@@ -386,7 +388,7 @@ local modifierOffset = nil
 ---@correlated numModifiers, modifierOffset
 for part in gmatch(str, pattern) do
     if not numModifiers then
-        numModifiers = part
+        numModifiers = tonumber(part)
         modifierOffset = 0
     elseif modifierOffset < numModifiers * 2 then
         -- modifierOffset is narrowed to number (not number?)

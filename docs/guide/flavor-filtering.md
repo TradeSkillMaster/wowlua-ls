@@ -27,7 +27,9 @@ Accepted values:
 
 ### Option 2: TOC-based detection (per-file)
 
-If your addon uses [flavor-specific TOC files](https://warcraft.wiki.gg/wiki/TOC_format), the LS reads the file listings from each TOC and automatically determines which flavors each `.lua` file is loaded for. No `.wowluarc.json` configuration is needed.
+If your addon uses [flavor-specific TOC files](https://warcraft.wiki.gg/wiki/TOC_format), the LS reads the file listings from each TOC and automatically determines which flavors each `.lua` file is loaded for. A file that only some flavors load is checked against those flavors with no `.wowluarc.json` configuration.
+
+A file that every flavor loads (one listed in all of your TOCs, or every file of an addon with a single unsuffixed TOC) counts as unrestricted, so it gets no `wrong-flavor-api` warnings (unless the addon's `## Interface:` lines declare [Forever](#world-of-warcraft-forever): see [Flavor-aware deprecation](#flavor-aware-deprecation)). The LS can't tell such a file in a multi-flavor addon from the files of an addon that only ships one TOC, so to have your shared files checked, declare your targets with `flavors` ([Option 1](#option-1-wowluarc-json-project-wide)).
 
 **Filename suffixes:**
 

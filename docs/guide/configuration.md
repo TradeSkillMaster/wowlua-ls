@@ -42,7 +42,6 @@ An example using the most common settings. For every key with its type and defau
   "addonRoot": false,
   "ignore": ["Libs/", "External/"],
   "library": ["Vendor/", "../shared-libs"],
-  "framexml": false,
   "flavors": ["retail", "classic"],
   "globals": {
     "read": ["LibStub", "AceDB"],
@@ -64,8 +63,8 @@ An example using the most common settings. For every key with its type and defau
   },
   "plugins": [".wowlua-ls/my-check.lua"],
   "diagnostics": {
-    "disable": ["unused-local", "inject-field"],
-    "enable": ["need-check-nil"],
+    "disable": ["inject-field"],
+    "enable": ["need-check-nil", "unused-function"],
     "severity": {
       "unused-local": "warning",
       "unused-function": "warning"
@@ -228,8 +227,8 @@ Fine-grained control over which diagnostics fire and at what severity:
 ```json
 {
   "diagnostics": {
-    "disable": ["unused-local", "inject-field"],
-    "enable": ["need-check-nil", "implicit-nil-return"],
+    "disable": ["inject-field"],
+    "enable": ["need-check-nil", "implicit-nil-return", "unused-function"],
     "severity": {
       "unused-local": "warning",
       "unused-function": "warning"
@@ -335,4 +334,6 @@ OTHER_GLOBAL = false
 
 ## Auto-reload
 
-Config files are automatically reloaded when saved. No need to restart the language server, except after adding a new `plugins` entry: plugins load when the server starts.
+The server reloads a `.wowluarc.json` when it changes on disk, with no restart, in editors that let it watch files: it asks the editor to report changes to config files (`workspace/didChangeWatchedFiles`), which the VS Code extension and the JetBrains plugin do. In an editor that doesn't support that, restart the language server after editing a config.
+
+Plugins are the exception everywhere: they load when the server starts, so adding a `plugins` entry or editing a plugin file needs a restart.

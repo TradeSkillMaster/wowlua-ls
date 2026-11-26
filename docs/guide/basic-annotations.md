@@ -299,15 +299,18 @@ Backward inference treats each usage as an upper bound and intersects them. If a
 The inference also bails when a function is called with incompatible types at different sites:
 
 ```lua
-local function register(frame)
-    frame:Show()
+---@param name string
+local function greet(name) print("Hello " .. name) end
+
+local function welcome(player)
+    greet(player)
 end
 
-register(GameTooltip)
-register(ItemRefTooltip)
--- Two different frame types → inference bails, parameter stays untyped
+welcome("Arthas")
+welcome(80)
+-- A string caller and a number caller → inference bails, player stays untyped
 ```
 
-This is intentional. The LS won't pick one caller's type and reject the other. Add `@param frame Frame` (or whatever the common base type is) to resolve it.
+This is intentional. The LS won't pick one caller's type and reject the other. Add `@param player string` to say which type you mean; the `welcome(80)` call is then reported.
 
-A parameter given a default (`name = name or "x"`, or `if not name then name = "x" end`) is inferred optional (`string?`). Inferred parameter types apply wherever the function is called: other files show them in hover and signature help and check their arguments against them. Only calls in the defining file count toward the incompatible-callers rule above, so annotate a function that other files call with different types.
+A parameter given a default (`name = name or "x"`, or `if not name then name = "x" end`) is inferred optional: its other uses still decide its type, and the default adds `nil` (`string?` when it's then passed where a `string` is expected). The default value alone doesn't type it. Inferred parameter types apply wherever the function is called: other files show them in hover and signature help and check their arguments against them. Only calls in the defining file count toward the incompatible-callers rule above, so annotate a function that other files call with different types.

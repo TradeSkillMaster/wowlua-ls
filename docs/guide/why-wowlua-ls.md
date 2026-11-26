@@ -277,18 +277,20 @@ Write custom diagnostics as Lua scripts to enforce your project's conventions:
 -- .wowluarc.json: { "plugins": ["checks/no-direct-db-access.lua"] }
 
 -- checks/no-direct-db-access.lua
-for _, access in ipairs(ctx:find_field_reads("db")) do
-    if access.receiver == "MyAddonDB" then
-        ctx:emit({
-            message = "Use GetSetting() instead of direct DB access",
-            severity = "warning",
-            range = access.range
-        })
-    end
-end
+return { ---@type wowlua.plugin.Plugin
+    code = "no-direct-db-access",
+    run = function(ctx)
+        -- every `db.field` read of the file's `db` variable
+        for _, db in ipairs(ctx:find_locals({ name = "db" })) do
+            for _, read in ipairs(db:field_reads()) do
+                ctx:warn(read.range, "Use GetSetting() instead of reading db." .. read.field_name .. " directly")
+            end
+        end
+    end,
+}
 ```
 
-Plugins run in a sandboxed environment with access to local variables, field reads/writes, method calls, and event declarations, and no access to files, processes, or other plugins. They're CPU- and memory-limited and fault-tolerant: a crashing plugin is automatically disabled after repeated failures.
+Plugins run in a sandboxed environment with access to file-level variables, field reads/writes, method calls, and event declarations, and no access to files, processes, or other plugins. They're CPU- and memory-limited and fault-tolerant: a crashing plugin is automatically disabled after repeated failures. See the [Diagnostic Plugins guide](/guide/plugins) for the API.
 
 ## CI-ready CLI
 
@@ -299,7 +301,7 @@ wowlua_ls check path/to/addon
 wowlua_ls check path/to/addon --severity hint
 ```
 
-Exit code is `1` if any diagnostics are found. Drop it straight into your CI pipeline.
+Exit code is `1` if it reports any diagnostics (hints count only with `--severity hint`). Drop it straight into your CI pipeline.
 
 ## It's fast
 

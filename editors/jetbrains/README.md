@@ -23,32 +23,50 @@ The plugin adds:
 - Lua and TOC syntax highlighting via the shared TextMate grammar (same grammar as the VS Code extension)
 - LSP client wiring via [LSP4IJ](#lsp-backend)
 
-## Requirements
+## Installation
 
-- A JetBrains IDE 2025.2 or newer, with the [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij) plugin. LSP4IJ is a required dependency, so installing from the Marketplace pulls it in automatically.
-- JDK 21+ (for building)
-- `wowlua_ls` binary for a plugin built from source ([releases](https://github.com/TradeSkillMaster/wowlua-ls/releases) or `cargo build --release` from the repo root, which needs [Git LFS](https://git-lfs.com)). The Marketplace plugin bundles it for Windows, macOS and Linux on x64 and Arm.
+Install **WoW Lua Language Server** from the [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/31581-wow-lua-language-server), or from **Settings → Plugins → Marketplace** (search for "WoW Lua"). It works in any JetBrains IDE 2025.2 or newer.
+
+The Marketplace pulls in [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij), a required dependency, and the plugin bundles the `wowlua_ls` server for:
+
+- Windows on x64 (Windows 11 on Arm runs it through its built-in emulation)
+- macOS on Intel and Apple silicon
+- Linux on x64 and arm64, for glibc-based distributions
+
+On those platforms there's nothing else to install: open a `.lua` or `.toc` file of your addon and the server starts.
+
+### Using your own server binary
+
+On any other platform (another CPU architecture, FreeBSD, or a musl-based Linux such as Alpine), [build the server](#building-from-source) on that machine, then set **Settings → Languages & Frameworks → WoW Lua LS → Server path** to the binary's absolute path, or put its directory on your PATH. Applying the setting restarts the server. The same setting runs a server you built yourself in place of the bundled one.
+
+The plugin runs, in order: the server path from that setting, the binary bundled for this platform, then `wowlua_ls` on PATH. The setting is IDE-wide and machine-local (it doesn't sync through Backup and Sync), so no project can choose the program it runs. When none of them can run, the "Cannot start server" notification says why.
 
 ## LSP backend
 
 The plugin drives the language server through Red Hat's [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij) client on every IDE. LSP4IJ works across all JetBrains IDEs (including Community-based ones), serves files outside the project content (e.g. go-to-definition targets inside WoW API stubs), and scopes servers strictly per project. You can turn the server off without uninstalling the plugin from LSP4IJ's **Languages & Frameworks → Language Servers** settings.
 
-## Setup
+## Notes
 
-### 1. Install the `wowlua_ls` binary
+- The plugin does not register a `.lua` file type or language of its own — syntax coloring comes from TextMate bundles, and all analysis comes from the LSP server. It coexists with other Lua plugins at the file-type level, though running two language servers on the same files is not recommended.
+- Code folding and structure view come from the LSP server, not from an IDE-side parser.
 
-Either download a release binary or build from source. Building needs [Git LFS](https://git-lfs.com), which stores the WoW API stubs; install it before you clone:
+## Building from source
+
+Building the plugin needs JDK 21+. A plugin you build yourself bundles no server, so it runs the one set in **Server path** or found on PATH (see [Using your own server binary](#using-your-own-server-binary)).
+
+### 1. Build the `wowlua_ls` binary
+
+Building needs [Git LFS](https://git-lfs.com), which stores the WoW API stubs; install it before you clone:
 
 ```bash
-cd /path/to/wowlua-ls
+git clone https://github.com/TradeSkillMaster/wowlua-ls.git
+cd wowlua-ls
 cargo build --release
 ```
 
 If you cloned without Git LFS, the build stops and says so: run `git lfs install` and `git lfs pull` in the checkout, then build again.
 
-Then add the binary to your PATH, or set its path in **Settings → Languages & Frameworks → WoW Lua LS → Server path**.
-
-The plugin runs, in order: the server path from that setting, the binary bundled for this platform (`server/<platform>/` in a release build; none in a `./gradlew buildPlugin` build), then `wowlua_ls` on PATH. The setting is IDE-wide and machine-local (it doesn't sync through Backup and Sync), so no project can choose the program it runs. When none of them can run, the "Cannot start server" notification says why.
+Then set **Settings → Languages & Frameworks → WoW Lua LS → Server path** to the absolute path of `target/release/wowlua_ls`, or put `target/release` on your PATH.
 
 ### 2. Build the plugin
 
@@ -64,11 +82,6 @@ The plugin ZIP will be at `build/distributions/wowlua-ls-0.0.1.zip`.
 1. Open your JetBrains IDE
 2. Go to **Settings → Plugins → ⚙️ → Install Plugin from Disk...**
 3. Select the ZIP file from step 2
-
-## Notes
-
-- The plugin does not register a `.lua` file type or language of its own — syntax coloring comes from TextMate bundles, and all analysis comes from the LSP server. It coexists with other Lua plugins at the file-type level, though running two language servers on the same files is not recommended.
-- Code folding and structure view come from the LSP server, not from an IDE-side parser.
 
 ## Development
 
@@ -86,15 +99,21 @@ This launches a fresh IntelliJ instance with the plugin loaded. Open any directo
 src/main/
 ├── kotlin/com/tradeskillmaster/wowluals/
 │   ├── lsp4ij/
-│   │   ├── WowLuaLanguageServerFactory.kt  # LSP4IJ client wiring (server + enablement)
-│   │   └── WowLuaGotoDeclarationHandler.kt # Keeps the caret in place when a symbol has no definition
-│   ├── WowLuaServerPath.kt                 # wowlua_ls binary resolution (setting, bundled, PATH)
-│   ├── WowLuaServerPathSettings.kt         # The user's own server path (application-level, not synced)
-│   ├── WowLuaSettingsConfigurable.kt       # Settings → Languages & Frameworks → WoW Lua LS
-│   ├── WowLuaStubDir.kt                    # On-disk stub directory for go-to-definition into WoW API stubs
-│   ├── WowLuaTextMateBundleProvider.kt     # Registers the bundled TextMate grammars
-│   └── WowLuaSettings.kt                   # Persistent settings (LSP4IJ server enable/disable)
+│   │   ├── WowLuaLanguageServerFactory.kt      # LSP4IJ client wiring (server + enablement)
+│   │   ├── WowLuaLanguageServerApi.kt          # The server's requests beyond LSP (wowlua/typeHover)
+│   │   ├── WowLuaGotoDeclarationHandler.kt     # Keeps the caret in place when a symbol has no definition
+│   │   ├── WowLuaMultiDefinitionGotoHandler.kt # Picker on every go-to-definition with several targets
+│   │   ├── WowLuaHoverFeature.kt               # Makes the types in a hover's signature clickable
+│   │   ├── HoverTypeLinks.kt                   # Finds those type names (mirrors the server's scanner)
+│   │   ├── WowLuaTypeLinkHandler.kt            # Resolves a click on a hover type link
+│   │   └── WowLuaTypeDocumentationTarget.kt    # The clicked type's own hover
+│   ├── WowLuaServerPath.kt                     # wowlua_ls binary resolution (setting, bundled, PATH)
+│   ├── WowLuaServerPathSettings.kt             # The user's own server path (application-level, not synced)
+│   ├── WowLuaSettingsConfigurable.kt           # Settings → Languages & Frameworks → WoW Lua LS
+│   ├── WowLuaStubDir.kt                        # On-disk stub directory for go-to-definition into WoW API stubs
+│   ├── WowLuaTextMateBundleProvider.kt         # Registers the bundled TextMate grammars
+│   └── WowLuaSettings.kt                       # Persistent settings (LSP4IJ server enable/disable)
 └── resources/META-INF/
-    ├── plugin.xml                         # Plugin descriptor (LSP4IJ server registration)
-    └── textmate.xml                       # TextMate bundle registration
+    ├── plugin.xml                              # Plugin descriptor (LSP4IJ server registration)
+    └── textmate.xml                            # TextMate bundle registration
 ```

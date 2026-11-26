@@ -72,7 +72,7 @@ The LS picks up `itemId`, `buyout`, and `seller` as fields. But explicit `@field
 - Enable diagnostics like `undefined-field` and `missing-fields`
 
 ::: tip Start with `@field`, fill in as you go
-You don't need to annotate everything at once. Add `@field` for your core data, and let the LS discover the rest from assignments. Over time, promote discovered fields to explicit `@field` declarations as your type coverage improves.
+You don't need to annotate everything at once. Add `@field` for your core data, and let the LS discover the rest from assignments. Once a class declares any `@field`, each field it discovers this way gets an `inject-field` hint, a reminder of what's left to declare. Over time, promote discovered fields to explicit `@field` declarations as your type coverage improves.
 :::
 
 ## Field visibility
@@ -263,7 +263,7 @@ A class can inherit from `table<K,V>` to combine a named class type with diction
 ---@field default string
 
 ---@type ColorMap
-local colors = { Red = "#FF0000", Blue = "#0000FF" }
+local colors = { default = "#FFFFFF", Red = "#FF0000", Blue = "#0000FF" }
 
 for name, hex in pairs(colors) do
     -- name: string, hex: string
@@ -641,16 +641,19 @@ argument past the class-name position is added as a parent (mixin) of the create
 class.
 
 ```lua
+local AceAddon = LibStub("AceAddon-3.0")
 ---@generic T: AceAddon
 ---@defclass T : AceAddon
 ---@param name `T`
 ---@param ... `T` @ library names to embed
 ---@return T
-function AceAddon:NewAddon(name, ...) end
+function AceAddon:NewAddon(name, ...) return {} end
 
 local Addon = AceAddon:NewAddon("MyAddon", "AceEvent-3.0", "AceConsole-3.0")
 Addon:RegisterEvent("PLAYER_LOGIN", "OnLogin") -- from AceEvent-3.0
 Addon:Print("hello")                           -- from AceConsole-3.0
+
+function Addon:OnLogin() end
 ```
 
 `MyAddon` is created inheriting `AceAddon` **and** `AceEvent-3.0` and

@@ -80,13 +80,13 @@ All 1,000+ WoW API events are pre-loaded from [Ketho's vscode-wow-api](https://g
 
 ```lua
 frame:RegisterEvent("ENCOUNTER_END")
---                   ^ (event) ENCOUNTER_END(
+--                   ^ (event) ENCOUNTER_END →
 --                       encounterID: number,
 --                       encounterName: string,
 --                       difficultyID: number,
 --                       groupSize: number,
---                       success: number
---                     )
+--                       success: number,
+--                       encounterUnitStatus: EncounterUnitStatus[]
 ```
 
 This works automatically with the built-in stubs - no configuration needed.

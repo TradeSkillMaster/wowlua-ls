@@ -434,7 +434,7 @@ Undefined type name in any annotation:
 function foo(x) end
 ```
 
-A missing type marked optional (`NonexistentType?`) types its value `any`, so arguments and uses aren't checked against a `nil`.
+A missing type marked optional (`NonexistentType?`) types its value `any` (`any?` for a `@param`), so the values passed or assigned to it aren't type-checked.
 
 ### `unknown-cast-variable` <Badge type="warning" text="Warning" />
 
