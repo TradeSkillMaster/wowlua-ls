@@ -48,15 +48,3 @@ function M:Lookup(id)
   if id then return true, "found", 5 end
   return false
 end
-
--- `returns<F>` passed on through `return`: the wrapper returns every value of
--- the F its call binds, not only the first.
----@generic F
----@param fn F
----@return returns<F>
-function XfRun(fn) return fn() end
-
----@return boolean, string
-function XfTryLoad() return false, "not ready" end
-
-function XfLoad() return XfRun(XfTryLoad) end

@@ -41,15 +41,3 @@ local _ = p
 local ok, name, lvl = ns.Module:Lookup(1)
 local _ = ok
 --        ^ hover: (local) ok: boolean
-
--- A cross-file wrapper of a `returns<F>` call keeps F's later values.
-local loadOk, loadErr = XfLoad()
-local _ = loadOk
---        ^ hover: (local) loadOk: boolean
-local _ = loadErr
---        ^ hover: (local) loadErr: string
-
--- Called directly from another file, likewise.
-local runOk, runErr = XfRun(XfTryLoad)
-local _ = runErr
---        ^ hover: (local) runErr: string

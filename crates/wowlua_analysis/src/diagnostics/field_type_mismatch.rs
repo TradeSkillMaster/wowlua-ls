@@ -64,9 +64,11 @@ impl DiagnosticPass for FieldTypeMismatch {
             // assignment site — the following `Mixin` call completes the type.
             // Don't flag that base assignment against the fuller intersection
             // when the assigned value matches one of the intersection members.
-            // (Gated on `from_scan` so an explicit `@field T & U` stays strict.)
-            if field_info.from_scan
-                && let ValueType::Intersection(members) = expected
+            // (Gated on `from_scan`, or the field being one such a call typed in
+            // this file — `Ir::narrowed_fields`, a class field another file's
+            // harvest types too — so an explicit `@field T & U` stays strict.)
+            if let ValueType::Intersection(members) = expected
+                && (field_info.from_scan || analysis.ir.narrowed_fields.contains(&(fa.table_idx, fa.field_name.clone())))
                 && members.iter().any(|m| actual.is_assignable_to(m) || analysis.is_table_subtype(&actual, m))
             {
                 continue;

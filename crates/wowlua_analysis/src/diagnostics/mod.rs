@@ -25,6 +25,7 @@ mod missing_fields;
 mod missing_return;
 mod mixed_enum_values;
 mod missing_return_value;
+mod multi_return_projection;
 mod need_check_nil;
 mod nil_index;
 mod nil_table_key;
@@ -162,6 +163,7 @@ pub const UNKNOWN_LOCAL_TYPE: DiagnosticDef      = DiagnosticDef { code: "unknow
 pub const UNKNOWN_FIELD_TYPE: DiagnosticDef      = DiagnosticDef { code: "unknown-field-type",       severity: DiagnosticSeverity::HINT };
 pub const UNKNOWN_CALLBACK_EVENT: DiagnosticDef  = DiagnosticDef { code: "unknown-callback-event",   severity: DiagnosticSeverity::WARNING };
 pub const REDUNDANT_CLASS_GENERIC: DiagnosticDef = DiagnosticDef { code: "redundant-class-generic",  severity: DiagnosticSeverity::WARNING };
+pub const MULTI_RETURN_PROJECTION: DiagnosticDef = DiagnosticDef { code: "multi-return-projection",  severity: DiagnosticSeverity::WARNING };
 pub const CANNOT_CALL: DiagnosticDef              = DiagnosticDef { code: "cannot-call",              severity: DiagnosticSeverity::WARNING };
 pub const SHADOWED_LOCAL: DiagnosticDef           = DiagnosticDef { code: "shadowed-local",           severity: DiagnosticSeverity::HINT };
 pub const MIXED_ENUM_VALUES: DiagnosticDef       = DiagnosticDef { code: "mixed-enum-values",        severity: DiagnosticSeverity::WARNING };
@@ -194,7 +196,7 @@ const CATALOG: &[&DiagnosticDef] = &[
     &MISSING_PARAM_ANNOTATION, &MISSING_RETURN_ANNOTATION, &EMPTY_BLOCK,
     &TRAILING_SPACE, &REDUNDANT_RETURN, &NOT_PRECEDENCE, &WRONG_FLAVOR_API,
     &UNKNOWN_PARAM_TYPE, &UNKNOWN_RETURN_TYPE, &UNKNOWN_LOCAL_TYPE, &UNKNOWN_FIELD_TYPE,
-    &REDUNDANT_CLASS_GENERIC, &CANNOT_CALL, &SHADOWED_LOCAL,
+    &REDUNDANT_CLASS_GENERIC, &MULTI_RETURN_PROJECTION, &CANNOT_CALL, &SHADOWED_LOCAL,
     &MIXED_ENUM_VALUES, &INVALID_CLASS_PARENT, &INVALID_OP, &NIL_TABLE_KEY, &SAFETY_LIMIT,
     &REDUNDANT_OR, &REDUNDANT_AND, &REDUNDANT_CONDITION, &UNKNOWN_CALLBACK_EVENT,
     &CLASS_SHADOWS_BUILTIN, &SECRET_COMPARISON, &SECRET_ARITHMETIC, &SECRET_CONDITION,
@@ -320,6 +322,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         &invalid_op::InvalidOp,
         &redundant_logical::RedundantLogical,
         &redundant_condition::RedundantCondition,
+        &multi_return_projection::MultiReturnProjection,
         &discard_returns::DiscardReturns,
         &wrong_flavor_api::WrongFlavorApi,
         &callback_events::CallbackEvents,

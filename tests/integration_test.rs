@@ -2165,6 +2165,24 @@ fn ace3_newaddon_embeds_library_varargs() {
 }
 
 #[test]
+fn library_embed_narrows_target() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/library-embed/core.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/library-embed"),
+    });
+}
+
+#[test]
+fn library_embed_crosses_files() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/library-embed/reader.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/library-embed"),
+    });
+}
+
+#[test]
 fn ace3_register_event_handler_typing() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/ace3/events.lua",
@@ -3586,6 +3604,24 @@ fn saved_variables_subdirectory() {
         lua_file: "tests/saved-variables/SubModule/nested.lua",
         with_stubs: true,
         scan_dir: Some("tests/saved-variables"),
+    });
+}
+
+#[test]
+fn saved_variables_sibling_addons() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/saved-variables-siblings/Main_Options/Options.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/saved-variables-siblings"),
+    });
+}
+
+#[test]
+fn saved_variables_sibling_load_on_demand_addon() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/saved-variables-siblings/Main/Core.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/saved-variables-siblings"),
     });
 }
 
@@ -5068,6 +5104,31 @@ fn deferred_harvest_missed_edge_cycle_once() {
     assert_eq!(last_local_hover(&pg, dir, "reader.lua"), "(local) got: number");
     let analyses = pg.deferred_harvests.analyses();
     assert!(analyses <= 3 * 12, "{analyses} harvest analyses for a 12-file workspace");
+}
+
+#[test]
+fn crossfile_split_frame_fields() {
+    // A field another file's class declares as `Frame`, assigned a frame whose
+    // own field another frame of the file writes too, reads that frame — its own
+    // view of the field, and the `any` its unknown template adds — not the bare
+    // declared class (`refined_class_view` taking a call's object as its class).
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/crossfile/split_frame_user.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/crossfile"),
+    });
+}
+
+#[test]
+fn crossfile_split_frame_globals() {
+    // Two frames of one class written the same field in one file, created under
+    // global names: each global keeps its own frame's fields in other files
+    // (the created-global harvest reading a per-frame table as its class).
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/crossfile/split_frame_global_user.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/crossfile"),
+    });
 }
 
 #[test]

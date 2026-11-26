@@ -11,6 +11,23 @@
 ---@type Frame
 ObjectiveTrackerBlocksFrame = nil
 
+-- Cast bars `TargetFrameMixin:CreateSpellbar` creates, named after their unit frame
+-- (`self:GetName().."SpellBar"`), on the target, focus and boss frames of every client.
+---@type TargetSpellBarTemplate
+TargetFrameSpellBar = nil
+---@type TargetSpellBarTemplate
+FocusFrameSpellBar = nil
+---@type BossSpellBarTemplate
+Boss1TargetFrameSpellBar = nil
+---@type BossSpellBarTemplate
+Boss2TargetFrameSpellBar = nil
+---@type BossSpellBarTemplate
+Boss3TargetFrameSpellBar = nil
+---@type BossSpellBarTemplate
+Boss4TargetFrameSpellBar = nil
+---@type BossSpellBarTemplate
+Boss5TargetFrameSpellBar = nil
+
 -- Frames that exist (or existed) at runtime but are absent from EVERY published
 -- wow-ui-source branch, so XML named-frame discovery cannot see them. Addons
 -- branch onto them on guarded / per-client code paths (same situation as the

@@ -180,6 +180,22 @@ frame:StartDragging() -- no warning
 
 The index is 1-based and refers to call-site argument position (not counting `self`). Only bare function call statements trigger the narrowing - assignments like `local x = Mixin(f, M)` use the return type instead.
 
+The callee can be any expression that resolves to such a function: a method of a library object, a local alias (`local Mixin = Mixin`), a namespace field. The built-in stubs declare the Ace3 libraries' `Embed` this way, so embedding a library into a table gives it the library's methods:
+
+```lua
+MyTimers = {}
+LibStub("AceTimer-3.0"):Embed(MyTimers)
+
+-- MyTimers is now table & AceTimer-3.0
+MyTimers:ScheduleTimer(callback, 1) -- no warning
+
+function MyTimers:Restart() -- a method defined after the call sees them through self
+  self:CancelAllTimers()
+end
+```
+
+A value written from there on (`ns.timers = MyTimers`) carries the library's methods into the files reading it.
+
 The narrowed argument can be a **field** as well as a local. A common pattern is creating a frame, storing it on a field, and mixing it in:
 
 ```lua

@@ -1,0 +1,5 @@
+## Interface: 110002
+## Title: Main
+## SavedVariables: MainDB
+## SavedVariablesPerCharacter: MainCharDB
+Core.lua

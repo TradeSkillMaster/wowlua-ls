@@ -139,7 +139,11 @@ fn is_required_collected_field(
 /// For single-class expectations, delegates to `check_missing_fields`.
 ///
 /// A member is satisfied only when the literal provides all of the member's required
-/// fields **and** shares at least one of its (inherited) field names. The share guard
+/// fields, gives none of its fields the wrong type (a tagged union's discriminant: a
+/// `type = "launcher"` literal doesn't satisfy the `type: "data source"` member however
+/// few of its fields it lacks), **and** shares at least one of its (inherited) field
+/// names. The member reported is the one the literal matches best: fewest wrong-typed
+/// and missing required fields together, then fewest wrong-typed (`mismatch_rank`). The share guard
 /// is load-bearing for the `Data | Object` mixin-parameter unions the stub-gen remap
 /// produces: the object member (`colorRGB : ColorRGBData, ColorMixin`) declares no
 /// fields of its own and the data member can be all-optional (`ItemLocationData`), so
@@ -165,7 +169,9 @@ fn check_missing_fields_union(
     if rhs_table.fields.is_empty() { return; }
 
     let mut any_shared = false;
-    let mut best: Option<(usize, TableIndex)> = None; // (missing_required_count, class_idx)
+    // ((fields off, wrong-typed fields), class_idx), ranked as `mismatch_rank` ranks
+    // the type-mismatch description, so both describe the same member.
+    let mut best: Option<((usize, usize), TableIndex)> = None;
     for &class_idx in class_indices {
         let Some(class_name) = analysis.table(class_idx).class_name.clone() else { continue };
         let fields = analysis.collect_class_fields(class_idx);
@@ -175,12 +181,17 @@ fn check_missing_fields_union(
             is_required_collected_field(analysis, &class_name, n, ty, *lateinit)
                 && !rhs_table.fields.contains_key(n.as_str())
         }).count();
-        if shares && missing_required == 0 {
-            // The literal overlaps this member and supplies all its required fields.
+        let wrong_typed = analysis
+            .structural_mismatch_details(&ValueType::Table(Some(ctor_idx)), &ValueType::Table(Some(class_idx)))
+            .map_or(0, |d| crate::analysis::mismatch_rank(&d).1);
+        if shares && missing_required == 0 && wrong_typed == 0 {
+            // The literal overlaps this member and supplies all its required fields,
+            // none of the wrong type (a tagged union's other member doesn't count).
             return;
         }
-        if best.is_none_or(|(count, _)| missing_required < count) {
-            best = Some((missing_required, class_idx));
+        let rank = (wrong_typed + missing_required, wrong_typed);
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, class_idx));
         }
     }
 

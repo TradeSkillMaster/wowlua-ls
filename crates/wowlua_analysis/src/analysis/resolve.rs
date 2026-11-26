@@ -68,6 +68,21 @@ fn is_forin_non_nil_return(func: &Function, ret_idx: usize) -> bool {
         .is_some_and(|raw| matches!(raw, crate::annotations::AnnotationType::NonNil(_)))
 }
 
+/// `ty`, a value of the class `class`, as the table `object` standing for it: the
+/// class itself, a member of an intersection (`Button & Template`), or either of
+/// those beside `nil`.
+fn with_object(ty: ValueType, class: TableIndex, object: TableIndex) -> ValueType {
+    let swap = |m: ValueType| if m == ValueType::Table(Some(class)) { ValueType::Table(Some(object)) } else { m };
+    match ty {
+        ValueType::Intersection(members) => ValueType::Intersection(members.into_iter().map(swap).collect()),
+        ValueType::Union(members) => ValueType::Union(members.into_iter().map(|m| match m {
+            ValueType::Intersection(inner) => ValueType::Intersection(inner.into_iter().map(swap).collect()),
+            m => swap(m),
+        }).collect()),
+        ty => swap(ty),
+    }
+}
+
 impl<'a> Analysis<'a> {
     /// Table field write expressions the fixpoint must resolve explicitly: they
     /// aren't backed by any symbol's `type_source`, so nothing else pulls on them
@@ -230,7 +245,10 @@ impl<'a> Analysis<'a> {
                     // the narrowing versions wrapping one (`if x then`), which
                     // would otherwise keep a type derived from an early `any`.
                     let is_alias_ref = self.reads_version(expr_id);
-                    let is_volatile = is_branch_merge || is_volatile_binop || is_alias_ref;
+                    // A narrowing call whose callee hasn't resolved reads as its
+                    // argument until it does (`resolve_function_call`).
+                    let is_narrowing = self.ir.narrowing_candidates.contains(&expr_id);
+                    let is_volatile = is_branch_merge || is_volatile_binop || is_alias_ref || is_narrowing;
                     if is_volatile
                         && let Some(slot) = self.resolved_expr_cache.get_mut(expr_id.val()) {
                         *slot = None;
@@ -490,6 +508,9 @@ impl<'a> Analysis<'a> {
             || !self.deferred_field_mixins.is_empty();
         self.resolve_deferred_field_assignments();
         self.resolve_deep_field_injections();
+        // Once every write is on the file's view of its class: each object reads
+        // its own writes of a field other objects of the class write too.
+        self.split_shared_instance_fields();
         // Augment field types with `@narrows-arg` mixins (`Mixin(self.Child, M)`).
         // Runs after the field-assignment pass so the base field type exists.
         self.resolve_deferred_field_mixins();
@@ -1549,8 +1570,19 @@ impl<'a> Analysis<'a> {
                 // Only a callee with already-established arity > 1 (from annotations
                 // or multi-expression returns) triggers expansion.
                 let callee_func_idx = self.ir.own_definition(callee_func_idx).unwrap_or(callee_func_idx);
-                let callee_arity = self.projected_call_arity(type_source, callee_func_idx)
-                    .unwrap_or_else(|| self.declared_return_arity(callee_func_idx));
+                let callee_func = self.func(callee_func_idx);
+                let callee_arity = if !callee_func.return_annotations.is_empty() {
+                    callee_func.return_annotations.len()
+                } else {
+                    // Infer from callee's rets
+                    callee_func.rets.iter()
+                        .filter_map(|&s| match &self.sym(s).id {
+                            SymbolIdentifier::FunctionRet(_, idx) => Some(*idx + 1),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                };
 
                 if callee_arity <= 1 { continue; }
 
@@ -1581,7 +1613,11 @@ impl<'a> Analysis<'a> {
 
                 // Propagate callee's return-only overloads to the wrapper so
                 // callers of the wrapper benefit from sibling narrowing.
-                let callee_overloads = self.call_site_return_overloads(type_source, callee_func_idx);
+                let callee_overloads: Vec<ResolvedOverload> = self.func(callee_func_idx)
+                    .overloads.iter()
+                    .filter(|o| o.is_return_only)
+                    .cloned()
+                    .collect();
                 if !callee_overloads.is_empty() {
                     let func_def = self.ir.functions.get_mut(func_id.val()).unwrap();
                     for ovl in callee_overloads {
@@ -1592,95 +1628,6 @@ impl<'a> Analysis<'a> {
             }
         }
         new_pending
-    }
-
-    /// How many values a function returns: its `@return` count, else one past the
-    /// highest slot its `return` statements fill.
-    fn declared_return_arity(&self, func_idx: FunctionIndex) -> usize {
-        let func = self.func(func_idx);
-        if !func.return_annotations.is_empty() {
-            return func.return_annotations.len();
-        }
-        func.rets.iter()
-            .filter_map(|&s| match &self.sym(s).id {
-                SymbolIdentifier::FunctionRet(_, idx) => Some(*idx + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The trailing `returns<F>` projection of `callee` and the function the
-    /// resolved call `call` bound to its `F`, as `(projection slot, F)`. `None`
-    /// when the projection isn't `callee`'s last `@return` (`returns<F>` then
-    /// `@return string` is `return f(), "s"`, which keeps F's first value only),
-    /// is offset (`returns<F, index>`, positioned by a literal argument), or the
-    /// call bound no function to `F`.
-    fn call_projected_function(&self, call: ExprId, callee: FunctionIndex) -> Option<(usize, FunctionIndex)> {
-        let callee_func = self.func(callee);
-        let (&slot, proj) = callee_func.return_projections.iter().max_by_key(|(slot, _)| **slot)?;
-        if slot + 1 < callee_func.return_annotations.len() { return None; }
-        let ProjectionKind::Return(name, None) = proj else { return None };
-        let f_idx = self.ir.call_resolutions.get(&call)?.generic_subs.iter()
-            .find_map(|(generic, bound, _)| match bound {
-                ValueType::Function(Some(f)) if generic == name => Some(*f),
-                _ => None,
-            })?;
-        Some((slot, f_idx))
-    }
-
-    /// How many values the resolved call `call` returns when its callee ends in a
-    /// `returns<F>` projection: the slots before the projection plus every value of
-    /// the `F` this call bound. The callee's `@return` list counts the projection as
-    /// one slot, so a function that only tail-calls it (`return run(f)`) would
-    /// otherwise keep just F's first value. `None` without such a projection
-    /// (`call_projected_function`).
-    fn projected_call_arity(&self, call: ExprId, callee: FunctionIndex) -> Option<usize> {
-        let (slot, f_idx) = self.call_projected_function(call, callee)?;
-        Some(slot + self.declared_return_arity(f_idx))
-    }
-
-    /// `callee`'s return-only overloads as the call `call` returns them, for a
-    /// function that only tail-calls it and takes them on. The generics the call
-    /// bound are substituted, and a case ending in the trailing `returns<F>` — its
-    /// placeholder slot reads `any` — ends instead in every value of the function
-    /// bound to `F`: `pcall(f)`'s `(true, returns<F>) | (false, string)` gives
-    /// `(true, <f's returns>) | (false, string)`.
-    fn call_site_return_overloads(&mut self, call: ExprId, callee: FunctionIndex) -> Vec<ResolvedOverload> {
-        let mut overloads: Vec<ResolvedOverload> = self.func(callee).overloads.iter()
-            .filter(|o| o.is_return_only)
-            .cloned()
-            .collect();
-        if overloads.is_empty() { return overloads; }
-        let subs: HashMap<String, ValueType> = self.ir.call_resolutions.get(&call)
-            .map(|cr| cr.generic_subs.iter().map(|(generic, bound, _)| (generic.clone(), bound.clone())).collect())
-            .unwrap_or_default();
-        let projected = self.call_projected_function(call, callee).and_then(|(slot, f_idx)| {
-            let f = self.func(f_idx);
-            let f_returns = if f.return_annotations.is_empty() {
-                (0..self.declared_return_arity(f_idx))
-                    .map(|k| super::queries::return_type_at_slot(&self.ir, &f.rets, k))
-                    .collect::<Option<Vec<_>>>()?
-            } else {
-                f.return_annotations.clone()
-            };
-            Some((slot, f_returns, f.has_vararg_return))
-        });
-        for ovl in &mut overloads {
-            if let Some((slot, f_returns, f_vararg)) = &projected
-                && ovl.returns.len() == slot + 1
-                && matches!(ovl.returns[*slot], ValueType::Any)
-            {
-                ovl.returns.truncate(*slot);
-                ovl.returns.extend(f_returns.iter().cloned());
-                ovl.has_vararg_tail |= *f_vararg;
-                ovl.returns_raw.clear();
-            }
-            if !subs.is_empty() {
-                ovl.returns = ovl.returns.iter().map(|t| self.substitute_generics_deep(t, &subs)).collect();
-            }
-        }
-        overloads
     }
 
     /// Detect functions whose single return statement re-returns values from a
@@ -3075,9 +3022,18 @@ impl<'a> Analysis<'a> {
                 }
             }
 
+            // The field written through holds one object (`self.title =
+            // CreateFrame("Frame")`): a member its classes have only from this
+            // file's writes through their other values is no member of it yet —
+            // `split_shared_instance_fields` tells the objects' writes apart.
+            let object_field = last_field.as_ref()
+                .filter(|(holder, field, _)| self.field_object_call(*holder, field).is_some())
+                .map(|(holder, field, _)| (*holder, field.clone()));
             // A member the value already has gets no second one: the write only
             // types one the workspace scan gave `any`, as a direct write does.
-            if let Some(&holder) = targets.iter().find(|&&t| self.ir.has_field(t, &inj.field_name)) {
+            if let Some(&holder) = targets.iter().find(|&&t| self.ir.has_field(t, &inj.field_name)
+                && !(object_field.is_some() && self.member_only_written_in_file(t, &inj.field_name)))
+            {
                 self.ir.add_scan_any_field_write(holder, &inj.field_name, inj.expr_id);
                 continue;
             }
@@ -3121,7 +3077,23 @@ impl<'a> Analysis<'a> {
             if !target.is_external() {
                 self.ir.tables[target.val()].fields.insert(inj.field_name, fi);
             } else {
-                self.ir.insert_overlay_field(target, inj.field_name, fi);
+                if let Some((holder, field)) = object_field
+                    && self.table(target).class_name.is_some()
+                {
+                    self.overlay_object_writes.push(super::OverlayObjectWrite {
+                        expr: inj.expr_id,
+                        receiver: super::WriteReceiver::Field(holder, field),
+                        class: target,
+                        field: inj.field_name.clone(),
+                        ident: None,
+                    });
+                }
+                // Beside the other objects' writes of a member they share.
+                if let Some(shared) = self.ir.get_overlay_field_mut(target, &inj.field_name) {
+                    shared.extra_exprs.push(inj.expr_id);
+                } else {
+                    self.ir.insert_overlay_field(target, inj.field_name, fi);
+                }
             }
         }
         if !homed_fields.is_empty() {
@@ -3299,6 +3271,10 @@ impl<'a> Analysis<'a> {
         // instance keeps the shared overlay untouched so the cross-file
         // return-shape lift and permissive indirect access are unaffected.
         let colliding = self.detect_colliding_instance_methods(&assignments);
+        // The writes that land on the file's view of a class through a local, for
+        // `split_shared_instance_fields` to tell apart by object: found before any
+        // receiver is retyped below.
+        self.record_object_writes(&assignments);
         // Per-receiver instance tables created for the colliding method defs,
         // keyed by (symbol, version) so every method on the same receiver reuses one.
         let mut instance_tables: HashMap<(SymbolIndex, usize), TableIndex> = HashMap::default();
@@ -3669,6 +3645,23 @@ impl<'a> Analysis<'a> {
     /// write would then change on every frame of the file, and it isn't `nil`, which
     /// clears what the frame's factory set (`f.SetValue = nil`).
     fn deferred_write_table(&self, sym_idx: SymbolIndex, ver_idx: usize, field: &str, value: ExprId) -> Option<TableIndex> {
+        // A narrowing call (`Mixin(t, M)`, `Lib:Embed(t)`) changes its argument in
+        // place: a write through the version it made lands where one through the
+        // argument would, not on a mixin the intersection holds — unless the
+        // argument has no table of its own to take it (an untyped parameter).
+        if let Some(arg_ver) = self.ir.sym(sym_idx).versions[ver_idx].type_source
+            .and_then(|ts| match self.ir.expr(ts) {
+                Expr::FunctionCall { args, .. } => args.get(*self.ir.narrowing_calls.get(&ts)?).copied(),
+                _ => None,
+            })
+            .and_then(|arg| match self.ir.expr(arg) {
+                Expr::SymbolRef(s, v) if *s == sym_idx && *v < ver_idx => Some(*v),
+                _ => None,
+            })
+            && let Some(table_idx) = self.deferred_write_table(sym_idx, arg_ver, field, value)
+        {
+            return Some(table_idx);
+        }
         self.deferred_receiver_table_idx(sym_idx, ver_idx).or_else(|| {
             let Some(isect @ ValueType::Intersection(members)) = &self.ir.sym(sym_idx).versions[ver_idx].resolved_type else {
                 return None;
@@ -3748,22 +3741,16 @@ impl<'a> Analysis<'a> {
     /// while methods defined on this specific receiver can also land on the
     /// instance for precise direct-access resolution. Called once per receiver;
     /// the caller memoizes the result so later methods reuse the same table.
+    /// A receiver holding a call's object (`Self::receiver_call`) shares the
+    /// table standing for that object (`Ir::call_objects`), so the fields it
+    /// shares with other objects (`Self::split_shared_instance_fields`) land
+    /// beside its methods.
     fn instance_table_for_symbol(&mut self, sym_idx: SymbolIndex, ver_idx: usize, class_idx: TableIndex) -> TableIndex {
-        let class = self.table(class_idx);
-        let class_name = class.class_name.clone();
-        // Flatten the class into the instance's parents so completion (which walks
-        // one level of `parent_classes`, not the metatable chain) still surfaces
-        // the class's own + directly-inherited members.
-        let mut parent_classes = Vec::with_capacity(class.parent_classes.len() + 1);
-        parent_classes.push(class_idx);
-        parent_classes.extend(class.parent_classes.iter().copied());
-        let instance_idx = TableIndex(self.ir.tables.len());
-        self.ir.tables.push(TableInfo {
-            class_name,
-            parent_classes,
-            metatable_index: Some(class_idx),
-            ..Default::default()
-        });
+        let call = self.receiver_call(sym_idx, ver_idx);
+        let instance_idx = match call.and_then(|call| self.call_object_for(call, class_idx)) {
+            Some(object) => object,
+            None => self.new_instance_table(class_idx),
+        };
         // A concrete frame (`Frame & Template`) keeps its other classes.
         let ver = &mut self.ir.symbols[sym_idx.val()].versions[ver_idx];
         let instance = ValueType::Table(Some(instance_idx));
@@ -3774,6 +3761,340 @@ impl<'a> Analysis<'a> {
             _ => instance,
         });
         instance_idx
+    }
+
+    /// A new table of this file standing for one value of the class `class_idx`:
+    /// it inherits the class (via `parent_classes` for enumeration and
+    /// `metatable_index` for deep field lookup), so all class members still
+    /// resolve. The class is flattened into its parents so completion (which
+    /// walks one level of `parent_classes`, not the metatable chain) still
+    /// surfaces the class's own + directly-inherited members.
+    fn new_instance_table(&mut self, class_idx: TableIndex) -> TableIndex {
+        let class = self.table(class_idx);
+        let class_name = class.class_name.clone();
+        let mut parent_classes = Vec::with_capacity(class.parent_classes.len() + 1);
+        parent_classes.push(class_idx);
+        parent_classes.extend(class.parent_classes.iter().copied());
+        let instance_idx = TableIndex(self.ir.tables.len());
+        self.ir.tables.push(TableInfo {
+            class_name,
+            parent_classes,
+            metatable_index: Some(class_idx),
+            ..Default::default()
+        });
+        instance_idx
+    }
+
+    /// The call whose object the local `sym_idx` holds at its version `ver_idx`
+    /// (`Self::value_object_call` of its value). A `---@type` on the local types
+    /// the call's object (`original_type_source`).
+    fn receiver_call(&self, sym_idx: SymbolIndex, ver_idx: usize) -> Option<ExprId> {
+        if sym_idx.is_external() {
+            return None;
+        }
+        let ver = self.ir.sym(sym_idx).versions.get(ver_idx)?;
+        self.value_object_call(ver.original_type_source.or(ver.type_source)?)
+    }
+
+    /// The call whose object the value `expr` is: the call itself, when it's a
+    /// factory's (`CreateFrame("Frame")`), through parentheses, the narrowings of a
+    /// local holding it (`if f then`), the narrowing calls changing it in place
+    /// (`Mixin(f, M)`) and the locals it was copied to (`local g = f`), which hold
+    /// that object too. `None` for a value that may be any object of its class: a
+    /// parameter, a global, a field or element read, an `or`, the merge of several
+    /// branches' values, or another call's result (`self:GetParent()`).
+    pub(super) fn value_object_call(&self, mut expr: ExprId) -> Option<ExprId> {
+        // Each step reads an earlier expression; the bound only stops a cycle.
+        for _ in 0..32 {
+            match self.ir.expr(expr) {
+                Expr::FunctionCall { func, args, is_method_call, .. } => {
+                    let callee = match self.ir.call_resolutions.get(&expr) {
+                        Some(resolution) => resolution.func_idx,
+                        None => match self.resolved_expr_cache.get(func.val()).cloned().flatten()?.into_strip_opaque() {
+                            ValueType::Function(Some(idx)) => idx,
+                            _ => return None,
+                        },
+                    };
+                    // A narrowing call (`Mixin(f, M)`, `Lib:Embed(f)`) returns the
+                    // object it narrows, not one of its own.
+                    if let Some(&arg) = self.ir.narrowing_calls.get(&expr)
+                        && self.narrowed_argument(callee, *is_method_call) == Some(arg)
+                    {
+                        expr = *args.get(arg)?;
+                        continue;
+                    }
+                    // Only a factory's call is an object of its own: one returning
+                    // the class an argument names (`CreateFrame("Button", …)`), or
+                    // `@defclass`. Any other call may return an object that exists
+                    // already — `self:GetParent()` in two handlers is one frame.
+                    let f = self.func(self.ir.own_definition(callee).unwrap_or(callee));
+                    let generics: Vec<&str> = f.generics.iter().map(|(n, _)| n.as_str()).collect();
+                    let factory = f.defclass.is_some()
+                        || crate::annotations::scan_globals::signature_names_class(&generics, &f.param_annotations, &f.return_annotations_raw);
+                    return factory.then_some(expr);
+                }
+                Expr::Grouped(inner)
+                | Expr::StripNil(inner)
+                | Expr::StripFalsy(inner)
+                | Expr::StripTruthy(inner)
+                | Expr::CastAdd(inner, _)
+                | Expr::CastRemove(inner, _)
+                | Expr::TypeFilter(inner, _) => expr = *inner,
+                Expr::SymbolRef(sym, ver) if !sym.is_external() => {
+                    let ver = self.ir.sym(*sym).versions.get(*ver)?;
+                    expr = ver.original_type_source.or(ver.type_source)?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The call whose object the field `field` of `holder` holds: the one call
+    /// (`Self::value_object_call`) every write this file makes of it gives (`M.title
+    /// = CreateFrame("Frame")`, or a local that call initializes), `nil` aside.
+    pub(super) fn field_object_call(&self, holder: TableIndex, field: &str) -> Option<ExprId> {
+        let fi = self.ir.get_field(holder, field)?;
+        let mut call = None;
+        for write in std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied()) {
+            if write.is_external() || matches!(self.ir.expr(write), Expr::Literal(ValueType::Nil)) {
+                continue;
+            }
+            let this = self.value_object_call(write)?;
+            if call.is_some_and(|c| c != this) {
+                return None;
+            }
+            call = Some(this);
+        }
+        call
+    }
+
+    /// Whether `class`, an external class, has the member `field` only through
+    /// this file's writes to its view of it or of a parent (`overlay_fields`):
+    /// writes through its values, which `split_shared_instance_fields` tells
+    /// apart by object.
+    pub(super) fn member_only_written_in_file(&self, class: TableIndex, field: &str) -> bool {
+        class.is_external()
+            && self.table(class).class_name.is_some()
+            && !self.class_has_field(class, field)
+            && self.ir.get_field(class, field).is_some_and(FieldInfo::written_in_file)
+    }
+
+    /// The table standing for the object `call` returns (`Ir::call_object_table`)
+    /// as a value of `class`, the call retyped as it (`Ir::call_object_type`).
+    /// `None` when the call isn't resolved, or the object would stand for one of
+    /// its other classes (`Frame & Template`'s template): `class`, whose file view
+    /// the writes landed on, is what the object replaces in the call's type.
+    fn call_object_for(&mut self, call: ExprId, class: TableIndex) -> Option<TableIndex> {
+        let ty = self.resolved_expr_cache.get(call.val()).cloned().flatten()?;
+        if let Some(&object) = self.ir.call_objects.get(&call) {
+            if self.table(object).metatable_index.is_some_and(|m| m != class) {
+                return None;
+            }
+        } else {
+            let first_class = match ty.strip_nil() {
+                ValueType::Intersection(members) => members.iter().find_map(|m| match m {
+                    ValueType::Table(Some(idx)) if self.table(*idx).class_name.is_some() => Some(*idx),
+                    _ => None,
+                }),
+                ValueType::Table(Some(idx)) if self.table(idx).class_name.is_some() => Some(idx),
+                _ => None,
+            };
+            if first_class != Some(class) {
+                return None;
+            }
+        }
+        let object = self.ir.call_object_table(call)?;
+        let retyped = self.ir.call_object_type(object, &ty);
+        self.resolved_expr_cache[call.val()] = Some(retyped);
+        Some(object)
+    }
+
+    /// Record the deferred writes that land on the file's view of an external
+    /// class through a local (`Analysis::overlay_object_writes`), with the class
+    /// each lands on.
+    fn record_object_writes(&mut self, assignments: &[DeferredFieldAssignment]) {
+        for assign in assignments {
+            if assign.is_method_def {
+                continue;
+            }
+            let Some(sym_idx) = self.ir.get_symbol(&SymbolIdentifier::Name(assign.root_name.clone()), assign.scope_idx) else {
+                continue;
+            };
+            if sym_idx.is_external() {
+                continue;
+            }
+            let ver_idx = assign
+                .receiver_version
+                .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
+            let Some(class) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
+                continue;
+            };
+            if !class.is_external()
+                || self.ir.stand_in_target(class, &assign.field_name).is_some()
+                || (assign.bracket_key && self.ir.is_element_write(class, &assign.field_name))
+            {
+                continue;
+            }
+            self.overlay_object_writes.push(super::OverlayObjectWrite {
+                expr: assign.expr_id,
+                receiver: super::WriteReceiver::Local(sym_idx, ver_idx),
+                class,
+                field: assign.field_name.clone(),
+                ident: Some((assign.ident_start, assign.ident_end)),
+            });
+        }
+    }
+
+    /// Give each object of an external class its own view of a field another
+    /// object of the class writes too (`local a = CreateFrame("Button"); a.text =
+    /// a:CreateFontString()` beside `local b = CreateFrame("Button"); b.text =
+    /// "hi"`). Every write through a value of the class lands on the file's view
+    /// of it (its overlay), which every value of the class reads, so each object
+    /// would read the others' writes as its own. An object is the call a local
+    /// (`Self::receiver_call`) or a field (`Self::field_object_call`) written
+    /// through holds the result of; a write through any other value (a
+    /// parameter, `self`, an element) may be for any of them.
+    ///
+    /// The table standing for an object (`Self::call_object_for`, the one a deep
+    /// write through a field holding it homes members on, and its methods
+    /// colliding with another object's land on) holds, for each such field, the
+    /// writes of the class's view but those through the other objects. The view
+    /// keeps them all, for reads through a value that may be any of them (a
+    /// `SetScript` handler's `self`). The locals holding an object are retyped
+    /// as it, and what the fixpoint derived from those fields' reads, and from
+    /// reads of the fields holding it, is invalidated.
+    fn split_shared_instance_fields(&mut self) {
+        let writes = std::mem::take(&mut self.overlay_object_writes);
+        // (class, field) -> (object's call, write, written name) of each write
+        // through an object, and the field holding it when it is one.
+        type ObjectWrites<'w> = Vec<(ExprId, ExprId, Option<(u32, u32)>, Option<(TableIndex, &'w str)>)>;
+        let mut by_field: HashMap<(TableIndex, &str), ObjectWrites<'_>> = HashMap::default();
+        for write in &writes {
+            let (call, holder) = match &write.receiver {
+                super::WriteReceiver::Local(sym, ver) => (self.receiver_call(*sym, *ver), None),
+                super::WriteReceiver::Field(holder, field) => {
+                    (self.field_object_call(*holder, field), Some((*holder, field.as_str())))
+                }
+            };
+            let Some(call) = call else { continue };
+            by_field.entry((write.class, write.field.as_str())).or_default().push((call, write.expr, write.ident, holder));
+        }
+        // Each write through an object, by the object's call, and the name it wrote.
+        let mut owners: HashMap<ExprId, (ExprId, Option<(u32, u32)>)> = HashMap::default();
+        let mut splits: Vec<(ExprId, TableIndex, String)> = Vec::new();
+        // The fields holding an object given a view: their reads read it.
+        let mut holders: HashSet<(TableIndex, String)> = HashSet::default();
+        for ((class, field), writes) in by_field {
+            let first = writes[0].0;
+            if writes.iter().all(|&(call, ..)| call == first) {
+                continue;
+            }
+            for (call, write, ident, holder) in writes {
+                owners.insert(write, (call, ident));
+                splits.push((call, class, field.to_string()));
+                holders.extend(holder.map(|(h, f)| (h, f.to_string())));
+            }
+        }
+        if splits.is_empty() {
+            return;
+        }
+        splits.sort_unstable();
+        splits.dedup();
+        // The call -> (class, object) of each object given a table.
+        let mut objects: HashMap<ExprId, (TableIndex, TableIndex)> = HashMap::default();
+        // What reads go stale: of a split field through an object or its class,
+        // and of a field holding an object.
+        let mut stale: HashSet<(TableIndex, String)> = holders;
+        for (call, class, field) in splits {
+            let object = match objects.get(&call) {
+                Some(&(c, object)) if c == class => object,
+                Some(_) => continue,
+                None => {
+                    let Some(object) = self.call_object_for(call, class) else { continue };
+                    objects.insert(call, (class, object));
+                    object
+                }
+            };
+            let Some(view) = self.ir.overlay_fields.get(&class).and_then(|fields| fields.get(&field)) else { continue };
+            let mut writes: Vec<ExprId> = std::iter::once(view.expr)
+                .chain(view.extra_exprs.iter().copied())
+                .filter(|w| owners.get(w).is_none_or(|&(owner, _)| owner == call))
+                .collect();
+            let mut fi = view.clone();
+            // Defined where the object first writes it.
+            fi.def_range = writes.iter().find_map(|w| owners.get(w)?.1);
+            // A member already on the object: a write through a receiver its
+            // colliding methods retyped, or one a deep write homed there.
+            if let Some(own) = self.ir.tables[object.val()].fields.get(&field) {
+                for w in std::iter::once(own.expr).chain(own.extra_exprs.iter().copied()) {
+                    if !writes.contains(&w) {
+                        writes.push(w);
+                    }
+                }
+            }
+            let Some((&first, rest)) = writes.split_first() else { continue };
+            fi.expr = first;
+            fi.extra_exprs = rest.to_vec();
+            self.ir.tables[object.val()].fields.insert(field.clone(), fi);
+            stale.insert((class, field.clone()));
+            stale.insert((object, field));
+        }
+        if objects.is_empty() {
+            return;
+        }
+        // The fields this file writes an object to (`h.btn = b`), whose reads the
+        // fixpoint typed as its class.
+        let holds_object = |fi: &FieldInfo| std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied())
+            .any(|w| !w.is_external() && self.value_object_call(w).is_some_and(|call| objects.contains_key(&call)));
+        let local_holders = self.ir.tables.iter().enumerate()
+            .flat_map(|(t, info)| info.fields.iter().map(move |(name, fi)| (TableIndex(t), name, fi)));
+        let overlay_holders = self.ir.overlay_fields.iter()
+            .flat_map(|(&t, fields)| fields.iter().map(move |(name, fi)| (t, name, fi)));
+        let held: Vec<(TableIndex, String)> = local_holders.chain(overlay_holders)
+            .filter(|(_, _, fi)| holds_object(fi))
+            .map(|(t, name, _)| (t, name.clone()))
+            .collect();
+        stale.extend(held);
+        // The locals holding each object, as it.
+        for si in 0..self.ir.symbols.len() {
+            let sym_idx = SymbolIndex(si);
+            if !matches!(self.ir.sym(sym_idx).id, SymbolIdentifier::Name(_)) {
+                continue;
+            }
+            for vi in 0..self.ir.sym(sym_idx).versions.len() {
+                let Some(&(class, object)) = self.receiver_call(sym_idx, vi).and_then(|call| objects.get(&call)) else {
+                    continue;
+                };
+                let ver = &mut self.ir.symbols[si].versions[vi];
+                if let Some(ty) = ver.resolved_type.take() {
+                    ver.resolved_type = Some(with_object(ty, class, object));
+                }
+            }
+        }
+        let typed: Vec<(usize, usize)> = self.ir.symbols.iter().enumerate()
+            .flat_map(|(si, sym)| sym.versions.iter().enumerate()
+                .filter(|(_, ver)| ver.resolved_type.is_some())
+                .map(move |(vi, _)| (si, vi)))
+            .collect();
+        self.invalidate_field_reads(&stale, &HashSet::default());
+        // The locals the invalidation cleared (`local t = b.text`) take their new
+        // type now, before the passes after this one read them.
+        for (si, vi) in typed {
+            let ver = &self.ir.symbols[si].versions[vi];
+            if ver.resolved_type.is_none()
+                && let Some(source) = ver.type_source
+            {
+                let ty = self.resolve_expr(source);
+                self.ir.symbols[si].versions[vi].resolved_type = ty;
+            }
+        }
+        // `keyof` arguments flattened against a class before the objects had keys
+        // of their own.
+        let tables: HashSet<TableIndex> = objects.values().map(|&(_, object)| object).collect();
+        let mut calls = self.keyof_calls_on(&tables);
+        calls.sort_unstable();
+        self.reresolve_calls(&calls);
     }
 
     /// After the fixpoint, augment field types with `@narrows-arg` mixins recorded
@@ -3793,6 +4114,9 @@ impl<'a> Analysis<'a> {
         // invalidation can be keyed on the table — not just the field name.
         let mut augmented: crate::collections::HashSet<(TableIndex, String)> = crate::collections::HashSet::default();
         for m in mixins {
+            if self.narrowing_call_applies(m.call) != Some(true) {
+                continue;
+            }
             // Resolve the root variable to its table (mirrors the field-assignment pass).
             let Some(sym_idx) = self.ir.get_symbol(&SymbolIdentifier::Name(m.root_name.clone()), m.scope_idx) else { continue };
             let ver_idx = self.ir.version_for_scope(sym_idx, m.scope_idx);
@@ -3847,6 +4171,21 @@ impl<'a> Analysis<'a> {
                 other => vec![other],
             };
             let start_len = members.len();
+            if m.mixin_exprs.is_empty() {
+                // The call passes only the target (`Lib:Embed(self.x)`): what its
+                // return adds to it are the mixins, the tables it holds beside the
+                // target's (an unbound `T` is `any`, which is no mixin).
+                let returned = match self.resolve_expr(m.call) {
+                    Some(ValueType::Intersection(ms)) => ms,
+                    Some(other) => vec![other],
+                    None => Vec::new(),
+                };
+                for x in returned {
+                    if matches!(x, ValueType::Table(Some(_))) && !members.contains(&x) {
+                        members.push(x);
+                    }
+                }
+            }
             for me in &m.mixin_exprs {
                 match self.resolve_expr(*me) {
                     Some(ValueType::Intersection(ms)) => {
@@ -3879,6 +4218,7 @@ impl<'a> Analysis<'a> {
 
         if !augmented.is_empty() {
             self.invalidate_field_reads(&augmented, &HashSet::default());
+            self.ir.narrowed_fields.extend(augmented);
         }
     }
 
@@ -5045,7 +5385,10 @@ impl<'a> Analysis<'a> {
         // Unwrap opaque aliases — field access works on the inner type
         let table_type = table_type.into_strip_opaque();
         let receiver_is_intersection = matches!(table_type, ValueType::Intersection(_));
-        let mut table_indices = self.field_receiver_tables(&table_type);
+        let mut table_indices = match self.ir.own_instance_member(&table_type, field) {
+            Some(object) => vec![object],
+            None => self.field_receiver_tables(&table_type),
+        };
         let instances: Vec<TableIndex> = table_indices.iter().copied().filter(|&idx| self.ir.ext.is_call_global_instance(idx)).collect();
         if !instances.is_empty() {
             // What files write on a created global is read typed before it yields.

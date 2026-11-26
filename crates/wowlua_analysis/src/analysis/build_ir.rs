@@ -2265,11 +2265,36 @@ impl<'a> Analysis<'a> {
             // Fall back to deferred resolution if any
             // intermediate can't be resolved yet.
             if let Some(cur_table) = self.walk_field_chain(table_idx, &names[1..names.len()-1]) {
+                // The field written through, when it holds one object of the
+                // external class the write lands on (`M.title = CreateFrame(...)`
+                // then `M.title.text = v`): `split_shared_instance_fields` tells its
+                // writes from other objects'.
+                let object_field = (cur_table.is_external() && self.table(cur_table).class_name.is_some())
+                    .then(|| self.walk_field_chain(table_idx, &names[1..names.len()-2]))
+                    .flatten()
+                    .map(|holder| (holder, names[names.len()-2].clone()))
+                    .filter(|(holder, field)| self.field_object_call(*holder, field).is_some());
+                let ident_r = ident.syntax().text_range();
+                let object_write = object_field.clone().map(|(holder, field)| super::OverlayObjectWrite {
+                    expr: expr_id,
+                    receiver: super::WriteReceiver::Field(holder, field),
+                    class: cur_table,
+                    field: field_name.clone(),
+                    ident: Some((u32::from(ident_r.start()), u32::from(ident_r.end()))),
+                });
                 // Insert field directly (matching the deferred
                 // resolve_deep_field_injections path). A field of the copy
                 // other files read of a table this file exports is no field of
                 // the table this write lands on.
-                if !self.ir.has_field_unexported(cur_table, field_name) {
+                if object_field.is_some()
+                    && self.member_only_written_in_file(cur_table, field_name)
+                    && let Some(shared) = self.ir.get_overlay_field_mut(cur_table, field_name)
+                {
+                    // Beside the other objects' writes of a member they share.
+                    shared.extra_exprs.push(expr_id);
+                    self.overlay_object_writes.extend(object_write);
+                } else if !self.ir.has_field_unexported(cur_table, field_name) {
+                    self.overlay_object_writes.extend(object_write);
                     let assign_range = ident.syntax().text_range();
                     let fi = FieldInfo {
                         expr: expr_id,
@@ -2422,6 +2447,18 @@ impl<'a> Analysis<'a> {
                     self.overlay_ctor_functions(scan_table, expr_id, false);
                 }
             } else {
+                if let Some(symbol) = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.clone()), scope_idx)
+                    .filter(|s| !s.is_external())
+                {
+                    let ident_r = ident.syntax().text_range();
+                    self.overlay_object_writes.push(super::OverlayObjectWrite {
+                        expr: expr_id,
+                        receiver: super::WriteReceiver::Local(symbol, self.ir.version_for_scope(symbol, scope_idx)),
+                        class: table_idx,
+                        field: field_name.clone(),
+                        ident: Some((u32::from(ident_r.start()), u32::from(ident_r.end()))),
+                    });
+                }
                 // External table: store in per-file overlay.
                 // Pre-fetch external field annotations so overlays
                 // created before deferred constructors aren't bare.
@@ -4504,36 +4541,67 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Check if the callee has `@narrows-arg` and, if so, create a new symbol
-    /// version for the targeted argument whose `type_source` points to the call
-    /// expression. During Phase 2 resolution the call resolves to the return type
-    /// (with generics substituted), which becomes the argument's new type.
-    ///
-    /// **Limitation**: only handles single-name external globals (e.g. `Mixin`).
-    /// Namespace-qualified calls (`ns.Mixin`) and local functions are not supported.
-    fn try_narrows_arg(&mut self, call: &crate::ast::FunctionCall<'_>, call_expr_id: ExprId, scope_idx: ScopeIndex) {
-        let ident = call.identifier();
-        let ident = match ident {
-            Some(ref i) => i,
-            None => return,
-        };
+    /// The argument (1-based, not counting a method call's receiver) that a
+    /// statement call's `@narrows-arg` callee narrows. A single name is read here
+    /// when it holds such a function (an external global, a local function
+    /// definition); any other callee — a method of an expression receiver
+    /// (`LibStub("AceTimer-3.0"):Embed(t)`), a local alias (`local Mixin = Mixin`),
+    /// a namespace field — only resolution can tell, so a call to a name that the
+    /// `@narrows-arg` functions of the workspace and stubs, and the file's own
+    /// classes, all narrow the same argument with is a candidate, which
+    /// resolution keeps only where it reaches one (`narrowing_call_applies`).
+    /// Returns the argument and whether the build read the callee itself.
+    fn narrows_arg_candidate(&self, call: &crate::ast::FunctionCall<'_>, scope_idx: ScopeIndex) -> Option<(usize, bool)> {
+        let ident = call.identifier()?;
         let names = ident.names();
-        // Only single-name external globals (not namespace-qualified or local functions)
-        if names.len() != 1 { return; }
-        let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(names[0].to_string()), scope_idx) else { return };
-        if !sym_idx.is_external() { return; }
-        let narrows_param = {
-            let resolved = self.ir.sym(sym_idx).versions.last()
-                .and_then(|v| v.resolved_type.as_ref());
-            let func_idx = match resolved {
-                Some(ValueType::Function(Some(idx))) => *idx,
-                _ => return,
+        let name = names.last()?;
+        if names.len() == 1 && !ident.is_call_to_self()
+            && let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(name.clone()), scope_idx)
+        {
+            let func = if sym_idx.is_external() {
+                match self.ir.sym(sym_idx).versions.last().and_then(|v| v.resolved_type.as_ref()) {
+                    Some(ValueType::Function(Some(idx))) => Some(*idx),
+                    _ => None,
+                }
+            } else {
+                let ver = self.ir.version_for_scope(sym_idx, scope_idx);
+                match self.ir.sym(sym_idx).versions[ver].type_source.map(|ts| self.ir.expr(ts)) {
+                    Some(Expr::FunctionDef(idx)) => Some(*idx),
+                    _ => None,
+                }
             };
-            match self.ir.func(func_idx).narrows_arg {
-                Some(idx) => idx,
-                None => return,
+            if let Some(arg) = func.and_then(|f| self.ir.func(f).narrows_arg) {
+                return Some((arg, true));
             }
+        }
+        let mut found = match self.ir.ext.narrows_arg_by_name(name) {
+            Some(None) => return None,
+            found => found.flatten(),
         };
+        for &table_idx in self.ir.classes.local_values() {
+            let Some(fi) = self.ir.table(table_idx).fields.get(name.as_str()) else { continue };
+            let (Expr::FunctionDef(func) | Expr::Literal(ValueType::Function(Some(func)))) = self.ir.expr(fi.expr) else { continue };
+            if let Some(arg) = self.ir.func(*func).narrows_arg {
+                if found.is_some_and(|other| other != arg) {
+                    return None;
+                }
+                found = Some(arg);
+            }
+        }
+        found.map(|arg| (arg, false))
+    }
+
+    /// Narrow the argument a statement call's `@narrows-arg` callee names
+    /// ([`Self::narrows_arg_candidate`]): a local gets a new symbol version whose
+    /// `type_source` is the call, which resolves to the callee's return type (with
+    /// generics substituted, `Mixin(f, M)`'s `T & M`); a field gets a
+    /// `DeferredFieldMixin`. The call is recorded in `Ir::narrowing_calls`, so a
+    /// candidate callee that turns out not to narrow leaves the argument as it was.
+    fn try_narrows_arg(&mut self, call: &crate::ast::FunctionCall<'_>, call_expr_id: ExprId, scope_idx: ScopeIndex) {
+        let Some((narrows_param, read_callee)) = self.narrows_arg_candidate(call, scope_idx) else { return };
+        if !read_callee {
+            self.ir.narrowing_candidates.insert(call_expr_id);
+        }
         // Get the argument AST expression at the narrows_arg index (1-based)
         let Some(ast_args) = call.arguments() else { return };
         let arg_exprs = ast_args.expressions();
@@ -4561,6 +4629,7 @@ impl<'a> Analysis<'a> {
             if let Some(origin) = prev_source.and_then(|src| self.ir.narrowed_call_origin(src)) {
                 self.ir.narrowed_calls.insert(origin, call_expr_id);
             }
+            self.ir.narrowing_calls.insert(call_expr_id, narrows_param - 1);
         } else if arg_names.len() == 2 {
             if let Some(origin) = field_call_before(call.syntax(), &arg_names) {
                 self.ir.narrowed_calls.insert(origin, call_expr_id);
@@ -4569,7 +4638,8 @@ impl<'a> Analysis<'a> {
             // so record a deferred mixin to augment the field's type after the
             // Phase 2 fixpoint (its base type intersected with each mixin). The
             // mixin arguments are every lowered call argument except the narrowed
-            // field target at `narrows_param`.
+            // field target at `narrows_param`; with none (`Lib:Embed(self.x)`), the
+            // call's return names them.
             let mixin_exprs: Vec<ExprId> = match self.ir.expr(call_expr_id) {
                 Expr::FunctionCall { args, .. } => args.iter().enumerate()
                     .filter(|(i, _)| *i != narrows_param - 1)
@@ -4577,12 +4647,13 @@ impl<'a> Analysis<'a> {
                     .collect(),
                 _ => return,
             };
-            if mixin_exprs.is_empty() { return; }
+            self.ir.narrowing_calls.insert(call_expr_id, narrows_param - 1);
             self.deferred_field_mixins.push(crate::types::DeferredFieldMixin {
                 root_name: arg_names[0].to_string(),
                 field_name: arg_names[1].to_string(),
                 scope_idx,
                 mixin_exprs,
+                call: call_expr_id,
             });
         }
     }

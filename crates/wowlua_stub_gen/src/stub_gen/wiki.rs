@@ -854,6 +854,103 @@ pub(in crate::stub_gen) fn wiki_optional_params(wikitext: &str, param_names: &[&
     param_names.iter().filter(|n| param_types[**n].1).map(|n| n.to_string()).collect()
 }
 
+/// One element of an `{{apisig}}` call form's argument list: a name outside any optional
+/// marker, or a top-level optional group (`[, a, b]`, `{a}`) with every name inside it,
+/// nested groups included.
+#[derive(Debug, PartialEq)]
+enum ApisigArg {
+    Name(String),
+    Group(Vec<String>),
+}
+
+/// The top-level elements of an `{{apisig}}` call form's raw argument string
+/// (`relativePoint [, relativeTo] [, offsetX, offsetY]`).
+fn apisig_top_level_args(args: &str) -> Vec<ApisigArg> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut word = String::new();
+    let mut group: Vec<String> = Vec::new();
+    let flush = |word: &mut String, depth: usize, group: &mut Vec<String>, out: &mut Vec<ApisigArg>| {
+        if word.is_empty() { return; }
+        let w = std::mem::take(word);
+        if depth == 0 { out.push(ApisigArg::Name(w)) } else { group.push(w) }
+    };
+    for c in args.chars() {
+        match c {
+            '[' | '{' => {
+                flush(&mut word, depth, &mut group, &mut out);
+                depth += 1;
+            }
+            ']' | '}' => {
+                flush(&mut word, depth, &mut group, &mut out);
+                depth = depth.saturating_sub(1);
+                if depth == 0 && !group.is_empty() {
+                    out.push(ApisigArg::Group(std::mem::take(&mut group)));
+                }
+            }
+            c if c.is_alphanumeric() || c == '_' || c == '.' => word.push(c),
+            _ => flush(&mut word, depth, &mut group, &mut out),
+        }
+    }
+    flush(&mut word, depth, &mut group, &mut out);
+    out
+}
+
+/// `@overload`s for an annotated widget method whose wiki signature lets an optional
+/// argument group be left out while a later argument is passed:
+/// `Line:SetStartPoint(relativePoint [, relativeTo] [, offsetX, offsetY])` takes
+/// `(point, x, y)` as `Region:SetPoint` does, which the vendor's one signature, with
+/// `relativeTo` second, rejects. One overload per such group, without it, typed from the
+/// vendor's own `@param`s and `@return`s. Empty unless the page's signature names exactly
+/// the stub's parameters, and when the vendor block declares overloads of its own (the
+/// hand-written ones `ScriptRegionResizing:SetPoint` has for these forms).
+pub(in crate::stub_gen) fn wiki_skippable_group_overloads(wikitext: &str, method: &WidgetMethodInfo) -> Vec<String> {
+    if method.has_overloads || method.params.len() != method.param_names.len() {
+        return Vec::new();
+    }
+    let clean = strip_nowiki_tags(wikitext).replace("{{=}}", "=");
+    let sig_re = regex_lite::Regex::new(r"(?s)\{\{apisig\|(.+?)\}\}").unwrap();
+    let call_re = regex_lite::Regex::new(r"[\w.:]+\s*\(([^)]*)\)").unwrap();
+    let Some(sig) = sig_re.captures(&clean).and_then(|c| c.get(1)) else { return Vec::new() };
+    let sig = sig.as_str().replace('\n', " ");
+    let call_part = sig.split_once('=').map_or(sig.as_str(), |(_, call)| call);
+    let Some(args) = call_re.captures(call_part).and_then(|c| c.get(1)) else { return Vec::new() };
+    let elements = apisig_top_level_args(args.as_str());
+    let names: Vec<&str> = elements.iter().flat_map(|e| match e {
+        ApisigArg::Name(n) => vec![n.as_str()],
+        ApisigArg::Group(g) => g.iter().map(String::as_str).collect(),
+    }).collect();
+    if names.len() != method.params.len() || names.iter().zip(&method.params).any(|(n, (p, _, _))| n != p) {
+        return Vec::new();
+    }
+    let returns = if method.return_types.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", method.return_types.join(", "))
+    };
+    let param_type = |name: &str| method.params.iter().find(|(p, _, _)| p == name).map(|(_, ty, opt)| (ty.as_str(), *opt));
+    let mut overloads = Vec::new();
+    for (skipped, element) in elements.iter().enumerate() {
+        if !matches!(element, ApisigArg::Group(_)) || skipped + 1 == elements.len() {
+            continue;
+        }
+        let mut params = vec!["self".to_string()];
+        for (i, e) in elements.iter().enumerate() {
+            if i == skipped { continue; }
+            let (group, names): (bool, Vec<&str>) = match e {
+                ApisigArg::Name(n) => (false, vec![n.as_str()]),
+                ApisigArg::Group(g) => (true, g.iter().map(String::as_str).collect()),
+            };
+            for name in names {
+                let Some((ty, optional)) = param_type(name) else { return Vec::new() };
+                params.push(format!("{name}{}: {ty}", if optional || group { "?" } else { "" }));
+            }
+        }
+        overloads.push(format!("---@overload fun({}){returns}", params.join(", ")));
+    }
+    overloads
+}
+
 /// Scan vendor widget stubs for methods that have a `---[Documentation]` link and either
 /// no `@param`/`@return` annotations (enriched with the wiki's types) or a `@param` marked
 /// required (checked against the wiki's optional markers). Returns the list of methods
@@ -925,12 +1022,28 @@ pub(in crate::stub_gen) fn collect_widget_enrichment_methods(vendor_dirs: &[Path
                     Vec::new()
                 };
 
+                // `---@param name[?] type[?] ...` → (name, type, optional), `---@return type name`
+                let params: Vec<(String, String, bool)> = block.iter().filter_map(|&j| {
+                    let mut parts = lines[j].strip_prefix("---@param ")?.split_whitespace();
+                    let (name, ty) = (parts.next()?, parts.next()?);
+                    let optional = name.ends_with('?') || ty.ends_with('?');
+                    Some((name.trim_end_matches('?').to_string(), ty.trim_end_matches('?').to_string(), optional))
+                }).collect();
+                let return_types: Vec<String> = block.iter()
+                    .filter_map(|&j| lines[j].strip_prefix("---@return ")?.split_whitespace().next().map(str::to_string))
+                    .collect();
+                let has_overloads = block.iter().any(|&j| lines[j].starts_with("---@overload"));
+
                 methods.push(WidgetMethodInfo {
                     file_path: (*path).clone(),
                     line_idx: i,
                     api_name,
                     param_names,
                     required_params,
+                    func_idx,
+                    params,
+                    return_types,
+                    has_overloads,
                 });
             }
         }
@@ -959,6 +1072,7 @@ pub(in crate::stub_gen) fn enrich_widget_stubs(
 
     #[derive(Default)]
     struct FilePatches {
+        /// `(line index to insert at, lines)`.
         insertions: Vec<(usize, Vec<String>)>,
         optional_params: Vec<(usize, String)>,
     }
@@ -979,11 +1093,12 @@ pub(in crate::stub_gen) fn enrich_widget_stubs(
 
         let param_refs: Vec<&str> = method.param_names.iter().map(|s| s.as_str()).collect();
         if let Some(annotations) = parse_widget_wiki_annotations(wikitext, &param_refs) {
+            // After the doc link line, before the function line.
             file_patches
                 .entry(method.file_path.clone())
                 .or_default()
                 .insertions
-                .push((method.line_idx, annotations));
+                .push((method.line_idx + 1, annotations));
             enriched += 1;
         } else {
             no_parse += 1;
@@ -994,6 +1109,7 @@ pub(in crate::stub_gen) fn enrich_widget_stubs(
     log::info!("  Enriched {enriched} widget methods with wiki annotations");
 
     let mut relaxed = 0;
+    let mut overloaded = 0;
     let mut no_page = 0;
     for method in &annotated {
         let Some(wikitext) = wiki_page(method) else {
@@ -1011,11 +1127,18 @@ pub(in crate::stub_gen) fn enrich_widget_stubs(
             file_patches.entry(method.file_path.clone()).or_default().optional_params.extend(to_mark);
             relaxed += 1;
         }
+        let overloads = wiki_skippable_group_overloads(wikitext, method);
+        if !overloads.is_empty() {
+            // Last in the block, right before the function line.
+            file_patches.entry(method.file_path.clone()).or_default().insertions.push((method.func_idx, overloads));
+            overloaded += 1;
+        }
     }
     log::info!(
         "  Marked params optional per wiki on {relaxed} of {} annotated widget methods with required params ({no_page} without a wiki page)",
         annotated.len()
     );
+    log::info!("  Added the wiki's skippable-argument overloads to {overloaded} annotated widget methods");
 
     for (path, FilePatches { mut insertions, optional_params }) in file_patches {
         let content = match std::fs::read_to_string(&path) {
@@ -1032,9 +1155,7 @@ pub(in crate::stub_gen) fn enrich_widget_stubs(
         // Sort insertions by line index descending so they don't shift later indices
         insertions.sort_by(|a, b| b.0.cmp(&a.0));
 
-        for (doc_line_idx, annotations) in insertions {
-            // Insert annotations after the doc link line (before the function line)
-            let insert_at = doc_line_idx + 1;
+        for (insert_at, annotations) in insertions {
             for (i, ann) in annotations.into_iter().enumerate() {
                 lines.insert(insert_at + i, ann);
             }
@@ -1124,6 +1245,155 @@ pub(in crate::stub_gen) fn generate_wiki_stubs(
     log::info!("  Wiki stubs: {documented} documented, {undocumented} undocumented");
 
     out.join("\n")
+}
+
+// ── Alternate-version pages (`API:GetTalentInfo/Classic`) ─────────────────────
+
+/// Takes the wiki's alternate-version pages out of `names` (the API categories' members),
+/// as `(function, page)` pairs: `GetTalentInfo/Classic` and `GetTalentInfo/Wrath` document
+/// other clients' signatures of `GetTalentInfo`, and their `{{apisig}}` names the function
+/// itself. Emitted as functions of their own they were invalid Lua
+/// (`function GetTalentInfo/Classic(...)`) and the signatures were lost; they're
+/// [`variant_page_overloads`] of the function instead.
+pub(in crate::stub_gen) fn take_variant_pages(names: &mut Vec<String>) -> Vec<(String, String)> {
+    let mut variants = Vec::new();
+    names.retain(|name| match name.split_once('/') {
+        Some((base, variant)) if !base.is_empty() && !variant.is_empty() => {
+            variants.push((base.to_string(), name.clone()));
+            false
+        }
+        _ => true,
+    });
+    variants
+}
+
+/// The `---@overload` lines each function's alternate-version pages ([`take_variant_pages`])
+/// give it: every signature a page documents, typed from that page.
+pub(in crate::stub_gen) fn variant_page_overloads(
+    variants: &[(String, String)],
+    wiki_pages: &HashMap<String, String>,
+    wiki_redirects: &HashMap<String, String>,
+    wiki_doc_paths: &HashMap<String, String>,
+) -> HashMap<String, Vec<String>> {
+    let mut overloads: HashMap<String, Vec<String>> = HashMap::default();
+    for (base, page) in variants {
+        let Some(wikitext) = wiki_pages.get(page) else { continue };
+        let doc_name = wiki_redirects.get(page).unwrap_or(page);
+        // A page documenting another function (a redirect, a renamed form) isn't one of its forms.
+        if apisig_function_name(wikitext).is_none_or(|f| !f.eq_ignore_ascii_case(base)) {
+            continue;
+        }
+        let Some(stub) = parse_wikitext(base, wikitext, doc_name, wiki_doc_paths.get(page).map(String::as_str)) else { continue };
+        let lines = overloads.entry(base.clone()).or_default();
+        for line in stub_as_overloads(&stub) {
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    overloads
+}
+
+/// The function the first call form of a page's `{{apisig}}` names (`GetTalentInfo` in
+/// `name, rank = GetTalentInfo(tabIndex, talentIndex)`).
+fn apisig_function_name(wikitext: &str) -> Option<String> {
+    let clean = strip_nowiki_tags(wikitext).replace("{{=}}", "=");
+    let sig_re = regex_lite::Regex::new(r"(?s)\{\{apisig\|(.+?)\}\}").unwrap();
+    let call_re = regex_lite::Regex::new(r"(\w[\w.:]*)\s*\(").unwrap();
+    let sig = sig_re.captures(&clean)?.get(1)?.as_str().replace('\n', " ");
+    let call_part = sig.split_once('=').map_or(sig.as_str(), |(_, call)| call);
+    Some(call_re.captures(call_part)?.get(1)?.as_str().to_string())
+}
+
+/// A generated stub's signatures as `---@overload` lines: the one its `---@param`s and
+/// `---@return`s declare, then the overloads it declares.
+fn stub_as_overloads(stub: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    let mut returns = Vec::new();
+    let mut overloads = Vec::new();
+    for line in stub.lines() {
+        if let Some(rest) = line.strip_prefix("---@param ") {
+            let mut parts = rest.split_whitespace();
+            let (Some(name), Some(ty)) = (parts.next(), parts.next()) else { continue };
+            params.push(if name == "..." { format!("...: {ty}") } else { format!("{name}: {ty}") });
+        } else if let Some(rest) = line.strip_prefix("---@return ") {
+            if let Some(ty) = rest.split_whitespace().next() {
+                returns.push(ty.to_string());
+            }
+        } else if line.starts_with("---@overload ") {
+            overloads.push(line.to_string());
+        }
+    }
+    let primary = if returns.is_empty() {
+        format!("---@overload fun({})", params.join(", "))
+    } else {
+        format!("---@overload fun({}): {}", params.join(", "), returns.join(", "))
+    };
+    std::iter::once(primary).chain(overloads).collect()
+}
+
+/// The parameter names of a `---@overload fun(a: T, b?: U): R` line, `self` excluded.
+fn overload_param_names(line: &str) -> Vec<String> {
+    let Some(inner) = line.strip_prefix("---@overload fun(") else { return Vec::new() };
+    let mut depth = 0usize;
+    let mut end = inner.len();
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' | '<' | '{' | '[' => depth += 1,
+            ')' if depth == 0 => { end = i; break; }
+            ')' | '>' | '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for c in inner[..end].chars().chain(std::iter::once(',')) {
+        match c {
+            '(' | '<' | '{' | '[' => { depth += 1; current.push(c); }
+            ')' | '>' | '}' | ']' => { depth = depth.saturating_sub(1); current.push(c); }
+            ',' if depth == 0 => {
+                let param = std::mem::take(&mut current);
+                let name = param.split(':').next().unwrap_or("").trim().trim_end_matches('?');
+                if !name.is_empty() && name != "self" {
+                    names.push(name.to_string());
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    names
+}
+
+/// `text` (a stub file) with `overloads` added to the annotations of its `function name(...)`,
+/// before the function line. An overload taking the function's own parameters is left out
+/// (the arguments can't select it, so an alternate return list there only competes with the
+/// function's), as is one the block already has. `None` when `text` doesn't define `name`.
+pub(in crate::stub_gen) fn insert_function_overloads(text: &str, name: &str, overloads: &[String]) -> Option<String> {
+    let prefix = format!("function {name}(");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let func_idx = lines.iter().position(|l| l.starts_with(&prefix))?;
+    let own_params: Vec<String> = lines[func_idx][prefix.len()..]
+        .split(')')
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && p != "...")
+        .collect();
+    let block_start = (0..func_idx).rev().take_while(|&j| lines[j].starts_with("---")).last().unwrap_or(func_idx);
+    let new: Vec<&str> = overloads.iter()
+        .map(String::as_str)
+        .filter(|o| overload_param_names(o) != own_params && !lines[block_start..func_idx].contains(o))
+        .collect();
+    for (i, line) in new.into_iter().enumerate() {
+        lines.insert(func_idx + i, line);
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
 }
 
 // ── CVar alias generation (replaces Ketho's CVar.lua) ─────────────────────────

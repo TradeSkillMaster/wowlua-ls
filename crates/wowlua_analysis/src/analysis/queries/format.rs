@@ -378,7 +378,10 @@ fn resolve_expr_type_uncleared(
             // value, as in the fixpoint's `resolve_field_access`.
             let mut field_types: Vec<ValueType> = Vec::new();
             table_type.collect_shape_field_types(&field, &mut field_types);
+            // The object's own field, as in `resolve_field_of`.
+            let own_member = ir.own_instance_member(&table_type, &field);
             let table_indices: Vec<TableIndex> = match &table_type {
+                _ if own_member.is_some() => own_member.into_iter().collect(),
                 ValueType::Table(Some(idx)) => vec![*idx],
                 ValueType::Intersection(types) => types.iter().filter_map(|t| match t {
                     ValueType::Table(Some(idx)) => Some(*idx),
@@ -1339,9 +1342,17 @@ impl AnalysisResult {
         let tables: Vec<TableIndex> = std::iter::once(table_idx).chain(self.table(table_idx).parent_classes.iter().copied()).collect();
         let mut classes = tables.clone();
         let mut groups: Vec<Vec<(TableIndex, &str, &FieldInfo)>> = vec![Vec::new(); classes.len()];
+        // A table standing for one object of a class (a call's object) has the
+        // members this file writes through the class's other values too, after
+        // its own.
+        let object_class = match self.ir.instance_class(&ValueType::Table(Some(table_idx))) {
+            Some(ValueType::Table(Some(class))) => Some(class),
+            _ => None,
+        };
         for &table in &tables {
             let overlay = self.ir.overlay_fields.get(&table);
-            let added = overlay.filter(|_| table == table_idx).into_iter().flatten().map(|(name, fi)| (name, fi, table));
+            let added = overlay.filter(|_| table == table_idx || Some(table) == object_class)
+                .into_iter().flatten().map(|(name, fi)| (name, fi, table));
             let retyped = overlay.filter(|_| table.is_external());
             let held = self.table(table).fields.iter().map(|(name, fi)| {
                 (name, retyped.and_then(|o| o.get(name)).unwrap_or(fi), self.field_definer(table, name, fi))

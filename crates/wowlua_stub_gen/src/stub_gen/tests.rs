@@ -1620,6 +1620,180 @@ function Cooldown:SetBlingTexture(texture, colorR, colorA) end
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+#[test]
+fn test_enrich_widget_stubs_adds_skippable_group_overloads() {
+    let dir = std::env::temp_dir().join("wowlua-ls-test-widget-skippable/Widget");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = dir.join("Line.lua");
+    std::fs::write(&stub, "\
+---[Documentation](https://warcraft.wiki.gg/wiki/API_Line_SetStartPoint)
+---@param relativePoint FramePoint
+---@param relativeTo? ScriptRegion
+---@param offsetX? uiUnit Default = 0
+---@param offsetY? uiUnit Default = 0
+---@secret-args untainted
+function Line:SetStartPoint(relativePoint, relativeTo, offsetX, offsetY) end
+
+---[Documentation](https://warcraft.wiki.gg/wiki/API_Region_SetPoint)
+---@param point FramePoint
+---@param relativeTo? any
+---@param relativePoint? FramePoint
+---@param offsetX? uiUnit
+---@param offsetY? uiUnit
+---@overload fun(self, point: FramePoint, ofsx?: number, ofsy?: number)
+function Region:SetPoint(point, relativeTo, relativePoint, offsetX, offsetY) end
+
+---[Documentation](https://warcraft.wiki.gg/wiki/API_Line_SetThickness)
+---@param thickness uiUnit
+function Line:SetThickness(thickness) end
+
+---[Documentation](https://warcraft.wiki.gg/wiki/API_Frame_Mixed)
+---@param a number
+---@param b string
+---@param c? number
+---@return boolean ok
+function Frame:Mixed(a, b, c) end
+").unwrap();
+    let methods = collect_widget_enrichment_methods(std::slice::from_ref(&dir));
+    let pages: HashMap<String, String> = HashMap::from_iter([
+        ("Line_SetStartPoint".to_string(), "{{widgetmethod|system=SimpleLineAPI}}
+{{apisig|Line:SetStartPoint(relativePoint [, relativeTo] [, offsetX, offsetY])}}".to_string()),
+        // Hand-written overloads in the vendor block stand.
+        ("Region_SetPoint".to_string(), "{{apisig|Region:SetPoint(point [, relativeTo [, relativePoint]] [, offsetX, offsetY])}}".to_string()),
+        // A group that is the last argument is no more than optional.
+        ("Line_SetThickness".to_string(), "{{apisig|Line:SetThickness([thickness])}}".to_string()),
+        // The page documents other parameters than the stub's: left alone.
+        ("Frame_Mixed".to_string(), "{{apisig|ok {{=}} Frame:Mixed(a [, x] [, c])}}".to_string()),
+    ]);
+    enrich_widget_stubs(&methods, &pages, &HashMap::default());
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("---@secret-args untainted\n---@overload fun(self, relativePoint: FramePoint, offsetX?: uiUnit, offsetY?: uiUnit)\nfunction Line:SetStartPoint("), "{text}");
+    assert_eq!(text.matches("---@overload").count(), 2, "{text}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+
+    // The returns are the vendor's, and a skipped group in the middle keeps the later
+    // group's arguments optional.
+    let dir = std::env::temp_dir().join("wowlua-ls-test-widget-skippable-returns/Widget");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = dir.join("Frame.lua");
+    std::fs::write(&stub, "\
+---[Documentation](https://warcraft.wiki.gg/wiki/API_Frame_Mixed)
+---@param a number
+---@param b? string
+---@param c number
+---@return boolean ok
+function Frame:Mixed(a, b, c) end
+").unwrap();
+    let methods = collect_widget_enrichment_methods(std::slice::from_ref(&dir));
+    let pages: HashMap<String, String> = HashMap::from_iter([
+        ("Frame_Mixed".to_string(), "{{apisig|ok {{=}} Frame:Mixed(a [, b] [, c])}}".to_string()),
+    ]);
+    enrich_widget_stubs(&methods, &pages, &HashMap::default());
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("---@overload fun(self, a: number, c?: number): boolean\nfunction Frame:Mixed("), "{text}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn test_take_variant_pages() {
+    // A user's sandbox subpage in an API category is no function either (it was emitted
+    // as `function User:Ketho/Sandbox/x(...)`); its apisig names no function of that name,
+    // so it gives no overloads.
+    let mut names: Vec<String> = ["GetBattlefieldStatus", "GetTalentInfo", "GetTalentInfo/Classic", "GetTalentInfo/Wrath", "C_Foo.Bar", "User:Ketho/Sandbox/x"]
+        .iter().map(|s| s.to_string()).collect();
+    let variants = take_variant_pages(&mut names);
+    assert_eq!(names, ["GetBattlefieldStatus", "GetTalentInfo", "C_Foo.Bar"]);
+    assert_eq!(variants, [
+        ("GetTalentInfo".to_string(), "GetTalentInfo/Classic".to_string()),
+        ("GetTalentInfo".to_string(), "GetTalentInfo/Wrath".to_string()),
+        ("User:Ketho".to_string(), "User:Ketho/Sandbox/x".to_string()),
+    ]);
+}
+
+#[test]
+fn test_variant_page_overloads() {
+    let classic = "{{wowapi}}
+{{apisig|name, iconTexture, rank {{=}} GetTalentInfo(tabIndex, talentIndex [, isInspect])}}
+
+==Arguments==
+:;tabIndex:{{apitype|number}}
+:;talentIndex:{{apitype|number}}
+:;isInspect:{{apitype|boolean?}}
+
+==Returns==
+:;name:{{apitype|string}}
+:;iconTexture:{{apitype|number}} : [[FileID]]
+:;rank:{{apitype|number}}";
+    let wrath = "{{apisig|name, rank {{=}} GetTalentInfo(tabIndex, talentIndex [, isInspect [, isPet [, groupIndex]]])}}
+==Arguments==
+:;tabIndex:{{apitype|number}}
+:;talentIndex:{{apitype|number}}
+:;isInspect:{{apitype|boolean?}}
+:;isPet:{{apitype|boolean?}}
+:;groupIndex:{{apitype|number?}}
+==Returns==
+:;1. name:{{apitype|string}}
+:;2. rank:{{apitype|number}}";
+    // A page whose signature is another function's isn't one of this one's forms.
+    let other = "{{apisig|x {{=}} GetTalentInfo(talentID)}}";
+    let pages: HashMap<String, String> = HashMap::from_iter([
+        ("GetTalentInfo/Classic".to_string(), classic.to_string()),
+        ("GetTalentInfo/Wrath".to_string(), wrath.to_string()),
+        ("GetTalentInfoByID/Classic".to_string(), other.to_string()),
+    ]);
+    let variants = [
+        ("GetTalentInfo".to_string(), "GetTalentInfo/Classic".to_string()),
+        ("GetTalentInfo".to_string(), "GetTalentInfo/Wrath".to_string()),
+        ("GetTalentInfoByID".to_string(), "GetTalentInfoByID/Classic".to_string()),
+        ("Missing".to_string(), "Missing/Classic".to_string()),
+    ];
+    let overloads = variant_page_overloads(&variants, &pages, &HashMap::default(), &HashMap::default());
+    assert_eq!(overloads.len(), 1, "{overloads:?}");
+    assert_eq!(overloads["GetTalentInfo"], [
+        "---@overload fun(tabIndex: number, talentIndex: number, isInspect?: boolean): string, number, number",
+        "---@overload fun(tabIndex: number, talentIndex: number, isInspect?: boolean, isPet?: boolean, groupIndex?: number): string, number",
+    ]);
+}
+
+#[test]
+fn test_insert_function_overloads() {
+    let text = "---@meta _
+
+---[Documentation](https://warcraft.wiki.gg/wiki/API_GetTalentInfo)
+---@param talentTier number
+---@param talentColumn number
+---@return number talentID
+function GetTalentInfo(talentTier, talentColumn) end
+
+function GetTalentInfoByID(talentID) end
+";
+    let overloads = [
+        "---@overload fun(tabIndex: number, talentIndex: number): string".to_string(),
+        // Takes the function's own parameters: only another return list, left out.
+        "---@overload fun(talentTier: number, talentColumn: number): string".to_string(),
+    ];
+    let out = insert_function_overloads(text, "GetTalentInfo", &overloads).unwrap();
+    assert_eq!(out, "---@meta _
+
+---[Documentation](https://warcraft.wiki.gg/wiki/API_GetTalentInfo)
+---@param talentTier number
+---@param talentColumn number
+---@return number talentID
+---@overload fun(tabIndex: number, talentIndex: number): string
+function GetTalentInfo(talentTier, talentColumn) end
+
+function GetTalentInfoByID(talentID) end
+");
+    // Already there: unchanged. Not defined: none.
+    assert_eq!(insert_function_overloads(&out, "GetTalentInfo", &overloads).unwrap(), out);
+    assert!(insert_function_overloads(text, "GetTalent", &overloads).is_none());
+    // A function with a block-less definition gets the lines right above it.
+    let out = insert_function_overloads(text, "GetTalentInfoByID", &["---@overload fun(id: number, group: number)".to_string()]).unwrap();
+    assert!(out.ends_with("---@overload fun(id: number, group: number)\nfunction GetTalentInfoByID(talentID) end\n"), "{out}");
+}
+
 /// A `C_TooltipInfo` getter fixture: `(name, Blizzard type, nilable)` arguments.
 fn tooltip_getter(name: &str, args: &[(&str, &str, bool)]) -> BlizzardFunction {
     BlizzardFunction {

@@ -369,6 +369,9 @@ pub fn regenerate_stubs() {
         }
     };
     phase!("join wiki_function_names (overlapped w/ clones)");
+    // Other clients' signatures of a function (`GetTalentInfo/Classic`) become its overloads
+    // below; their pages are still fetched with the rest.
+    let variant_pages = take_variant_pages(&mut wiki_names);
     let widget_methods = collect_widget_enrichment_methods(&vendor_dir_paths);
     let unannotated = widget_methods.iter().filter(|m| m.required_params.is_empty()).count();
     log::info!("  Widget methods needing enrichment: {unannotated}");
@@ -377,6 +380,7 @@ pub fn regenerate_stubs() {
     let mut all_wiki_names: HashSet<String> = HashSet::default();
     all_wiki_names.extend(classic_diff.missing.iter().cloned());
     all_wiki_names.extend(wiki_names.iter().cloned());
+    all_wiki_names.extend(variant_pages.iter().map(|(_, page)| page.clone()));
     all_wiki_names.extend(widget_methods.iter().map(|m| m.api_name.clone()));
     // Fetch wiki pages for classic-only widget methods (e.g. "GameTooltip_SetTradeSkillItem")
     all_wiki_names.extend(
@@ -446,7 +450,7 @@ pub fn regenerate_stubs() {
     // enum-merge step below can add classic-exclusive field names into retail enums
     // without a second traversal of the classic API doc directories.
     log::info!("Generating classic stubs...");
-    let (classic_lua, classic_enum_union, frame_flavor_map) = generate_classic_stubs(
+    let (mut classic_lua, classic_enum_union, frame_flavor_map) = generate_classic_stubs(
         &classic_diff,
         &wiki_pages,
         &wiki_redirects,
@@ -558,7 +562,42 @@ pub fn regenerate_stubs() {
         .filter(|name| !existing_for_dedup.contains(name))
         .collect();
     log::info!("  Wiki names after dedup: {} (filtered from vendor stubs)", wiki_names_filtered.len());
-    let wiki_globals_lua = generate_wiki_stubs(&wiki_names_filtered, &wiki_pages, &wiki_redirects, &wiki_doc_paths);
+    let mut wiki_globals_lua = generate_wiki_stubs(&wiki_names_filtered, &wiki_pages, &wiki_redirects, &wiki_doc_paths);
+
+    // Step 5a1: The alternate-version pages' signatures, as overloads of the function in
+    // every stub defining it — a generated one, Ketho's, or (below) the one Blizzard's
+    // documentation gives — since a function the wiki and Ketho both define reads as
+    // Ketho's (an override is curated).
+    let variant_overloads = variant_page_overloads(&variant_pages, &wiki_pages, &wiki_redirects, &wiki_doc_paths);
+    let mut vendor_files: Vec<PathBuf> = Vec::new();
+    for dir in &vendor_dir_paths {
+        collect_lua_paths(dir, &mut vendor_files);
+    }
+    vendor_files.sort();
+    let mut placed_variants: HashSet<&String> = HashSet::default();
+    for (base, overloads) in &variant_overloads {
+        for text in [&mut wiki_globals_lua, &mut classic_lua] {
+            if let Some(new) = insert_function_overloads(text, base, overloads) {
+                *text = new;
+                placed_variants.insert(base);
+            }
+        }
+    }
+    for path in &vendor_files {
+        let Ok(mut content) = std::fs::read_to_string(path) else { continue };
+        let mut changed = false;
+        for (base, overloads) in &variant_overloads {
+            if let Some(new) = insert_function_overloads(&content, base, overloads) {
+                changed |= new != content;
+                content = new;
+                placed_variants.insert(base);
+            }
+        }
+        if changed && let Err(e) = std::fs::write(path, content) {
+            source_errors.push(format!("{}: writing alternate-version overloads failed — {e}", path.display()));
+        }
+    }
+    log::info!("  Alternate-version pages: {} giving {} function(s) overloads", variant_pages.len(), variant_overloads.len());
 
     // Step 5b: Write generated stubs to temp dir for scanning
     let gen_dir = scan_tmp.join("generated");
@@ -572,7 +611,16 @@ pub fn regenerate_stubs() {
     std::fs::write(gen_dir.join("FrameXMLUtilities.lua"), &fxml_util_lua).unwrap();
     log::info!("  Existing names for dedup: {}", existing_for_dedup.len());
 
-    let blizzard_api_lua = generate_blizzard_api_stubs(&blizzard_docs, &existing_for_dedup, &known_enum_names);
+    let mut blizzard_api_lua = generate_blizzard_api_stubs(&blizzard_docs, &existing_for_dedup, &known_enum_names);
+    let mut variant_bases: Vec<&String> = variant_overloads.keys().collect();
+    variant_bases.sort();
+    for base in variant_bases {
+        if let Some(text) = insert_function_overloads(&blizzard_api_lua, base, &variant_overloads[base]) {
+            blizzard_api_lua = text;
+        } else if !placed_variants.contains(base) {
+            log::info!("  No generated or vendor stub defines {base}; its alternate-version pages add nothing");
+        }
+    }
     std::fs::write(gen_dir.join("BlizzardAPI.lua"), &blizzard_api_lua).unwrap();
 
     let blizzard_structures_lua = generate_blizzard_structure_stubs(&blizzard_docs, &existing_for_dedup, &known_enum_names);

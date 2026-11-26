@@ -156,7 +156,7 @@ Dynamic global prefixes are also detected automatically. When a file writes glob
 
 Names bound in your `.xml` files are allowed too: `mixin=` / `secureMixin=` table names and `<On… function="…">` script-handler function names.
 
-`SavedVariables` and `SavedVariablesPerCharacter` from `.toc` files are automatically added to both lists - you don't need to configure them manually.
+`SavedVariables` and `SavedVariablesPerCharacter` from `.toc` files are automatically added to both lists - you don't need to configure them manually. They're allowed in every file of the workspace, not only the addon that declares them, since the game makes them ordinary globals: an options addon can read and reset its main addon's saved variables.
 
 ### `inference`
 

@@ -377,3 +377,59 @@ takesBoth({ a = "x", b = 2 })
 --        ^ diag: type-mismatch ~wrong type for field: 'a'
 takesBoth({ a = 1 })
 --        ^ diag: missing-fields ~missing required field 'b' in class 'IsectRight'
+
+-- A tagged union: the literal is described against the member its tag selects.
+-- A member the literal gives a field of the wrong type (its discriminant) is a
+-- worse match than one it only lacks fields of, which may be set afterwards.
+---@class FeedDisplay
+---@field type "data source"
+---@field text string
+---@field label string?
+
+---@class FeedLauncher
+---@field type "launcher"
+---@field icon string
+---@field OnClick fun(frame: table, button: string)
+---@field label string?
+
+---@param name string
+---@param obj? FeedDisplay | FeedLauncher
+local function newFeed(name, obj) return name, obj end
+
+-- Lacks only the launcher's `OnClick`, a function a constructor needn't supply
+-- (`missing-fields`), while each member lacks one field: the launcher is the match,
+-- not the display, whose `type` it gets wrong.
+newFeed("a", { type = "launcher", label = "A", icon = "x" })
+-- A member the literal's tag rules out isn't satisfied by it, however few of its
+-- required fields the literal lacks: this one is the display, missing its `text`.
+newFeed("b", { type = "data source", label = "B" })
+--           ^ diag: missing-fields ~missing required field 'text' in class 'FeedDisplay'
+-- A wrong-typed field on the selected member is still described against it.
+newFeed("c", { type = "launcher", icon = 5, OnClick = function() end })
+--           ^ diag: type-mismatch ~wrong type for field: 'icon' (expected `string`, got `number`)
+newFeed("d", { type = "launcher", icon = "x", OnClick = function() end })
+newFeed("e", { type = "data source", text = "E" })
+
+-- A member the literal gives one wrong value is still its member, against one whose
+-- fields the literal has none of: the wrong value is what's reported.
+---@class IconOptions
+---@field icon string
+---@field size number
+
+---@class TextOptions
+---@field text string
+---@field font string
+
+---@param o IconOptions | TextOptions
+local function showOptions(o) return o end
+showOptions({ icon = 5, size = 2 })
+--          ^ diag: type-mismatch ~wrong type for field: 'icon' (expected `string`, got `number`)
+showOptions({ icon = "x", size = 2 })
+showOptions({ text = "x" })
+--          ^ diag: missing-fields ~missing required field 'font' in class 'TextOptions'
+
+-- A declared variable is held to a whole object: described against the launcher.
+---@type FeedDisplay | FeedLauncher
+local feed = { type = "launcher", icon = "x" }
+--           ^ diag: assign-type-mismatch ~(expected 'FeedDisplay | FeedLauncher'); missing field: 'OnClick'
+_consume(feed)

@@ -241,12 +241,60 @@ impl<'a> Analysis<'a> {
         call_site: CallSiteInfo,
     ) -> Option<ValueType> {
         let is_method_call = call_site.is_method_call;
-        let result = self.resolve_function_call_inner(expr_id, func, args, arg_ranges, ret_index, call_site)?;
+        let result = self.resolve_function_call_inner(expr_id, func, args, arg_ranges, ret_index, call_site);
+        // A statement call the build gave a narrowing of an argument: its type is
+        // the argument's from then on, which stays what it was unless the call
+        // reaches a function narrowing it — not while its callee is unresolved,
+        // which would leave the argument untyped for the reads the fixpoint
+        // resolves meanwhile (a candidate's version is volatile, so a callee
+        // resolving later still narrows it: `Ir::narrowing_candidates`). It is resolved above all the same, for the checks the
+        // resolution records.
+        if let Some(&arg) = self.ir.narrowing_calls.get(&expr_id)
+            && self.narrowing_call_applies(expr_id) != Some(true)
+        {
+            return args.get(arg).and_then(|&a| self.resolve_expr(a));
+        }
+        let result = result?;
         let call_offset = match self.expr(expr_id) {
             Expr::FunctionCall { call_range, .. } => call_range.0,
             _ => 0,
         };
         Some(self.apply_call_secrecy(*func, args, is_method_call, call_offset, result))
+    }
+
+    /// Whether the statement call `expr_id`, which the build gave a narrowing of
+    /// the argument `Ir::narrowing_calls` records for it, reaches a `@narrows-arg`
+    /// function narrowing that argument: `None` while its callee is unresolved.
+    /// The build only knows a candidate for most callees (a method of an
+    /// expression receiver: `LibStub("AceTimer-3.0"):Embed(t)`). A `.` call of a
+    /// method passes the receiver first among the arguments (`Lib.Embed(Lib, t)`),
+    /// which moves the narrowed argument along.
+    pub(super) fn narrowing_call_applies(&mut self, expr_id: ExprId) -> Option<bool> {
+        let &arg = self.ir.narrowing_calls.get(&expr_id)?;
+        let (func, is_method_call) = match self.expr(expr_id) {
+            Expr::FunctionCall { func, is_method_call, .. } => (*func, *is_method_call),
+            _ => return Some(false),
+        };
+        let func_idx = match self.resolve_expr(func)?.into_strip_opaque() {
+            ValueType::Function(Some(idx)) => idx,
+            _ => return Some(false),
+        };
+        Some(self.narrowed_argument(func_idx, is_method_call) == Some(arg))
+    }
+
+    /// The position among a call's arguments of the one the function `func_idx`
+    /// narrows (`@narrows-arg`), called as a method or not: a `.` call of a method
+    /// passes the receiver first among the arguments.
+    pub(super) fn narrowed_argument(&self, func_idx: FunctionIndex, is_method_call: bool) -> Option<usize> {
+        let func_idx = self.ir.own_definition(func_idx).unwrap_or(func_idx);
+        let narrowed = self.func(func_idx).narrows_arg?;
+        let has_self = self.func(func_idx).args.first()
+            .is_some_and(|&sym| matches!(&self.sym(sym).id, SymbolIdentifier::Name(n) if n == "self"));
+        match (has_self, is_method_call) {
+            (true, false) => Some(narrowed),
+            (false, true) => narrowed.checked_sub(2),
+            _ => narrowed.checked_sub(1),
+        }
     }
 
     /// Secrecy of a call's result beyond its declared return types: a
@@ -1486,6 +1534,8 @@ impl<'a> Analysis<'a> {
             expected_args: resolved_call_args,
             generic_subs: generic_subs_ir,
             projected_f_idx: None,
+            is_expansion: false,
+            first_arg_range: arg_ranges.first().copied(),
             receiver_param_subs: class_type_param_subs.clone(),
             receiver_table_idx,
             keyof_arg_targets,
@@ -1780,12 +1830,8 @@ impl<'a> Analysis<'a> {
         expr_id: ExprId,
     ) -> Option<ValueType> {
         let last_proj_index = self.func(func_idx).return_projections.keys().max().copied();
-        // Slots past the projection carry F's later values only when the projection
-        // is the last `@return`: `@return returns<F>` then `@return string` is
-        // `return f(), "s"`, where Lua keeps F's first value alone.
         let is_expansion = last_proj_index.is_some_and(|lpi|
             ret_index > lpi
-            && lpi + 1 >= self.func(func_idx).return_annotations.len()
             && !self.func(func_idx).return_projections.contains_key(&ret_index));
         let proj = if is_expansion {
             last_proj_index.and_then(|lpi| self.func(func_idx).return_projections.get(&lpi).cloned())
@@ -1888,6 +1934,7 @@ impl<'a> Analysis<'a> {
                         } else { vt };
                         if let Some(cr) = self.ir.call_resolutions.get_mut(&expr_id) {
                             cr.projected_f_idx = Some(f_idx);
+                            cr.is_expansion = is_expansion;
                         }
                         // Cache generic subs for resolve_overload_narrow to
                         // resolve projections during sibling narrowing.

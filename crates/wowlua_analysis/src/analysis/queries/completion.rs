@@ -427,8 +427,14 @@ impl AnalysisResult {
                     all_fields.push((name, fi, mi));
                 }
             }
-            if let Some(ov) = self.ir.overlay_fields.get(&mi) {
-                for (name, fi) in ov.iter() {
+            // A table standing for one object of a class (a call's object) has the
+            // members this file writes through the class's other values too.
+            let object_class = match self.ir.instance_class(&ValueType::Table(Some(mi))) {
+                Some(ValueType::Table(Some(class))) => Some(class),
+                _ => None,
+            };
+            for overlay in [Some(mi), object_class].into_iter().flatten().filter_map(|t| self.ir.overlay_fields.get(&t)) {
+                for (name, fi) in overlay.iter() {
                     if seen_fields.insert(name) {
                         all_fields.push((name, fi, mi));
                     }

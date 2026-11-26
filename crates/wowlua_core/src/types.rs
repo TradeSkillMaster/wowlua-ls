@@ -1971,7 +1971,12 @@ pub struct DeferredFieldMixin {
     pub scope_idx: ScopeIndex,
     /// Lowered expressions of the mixin arguments (every call argument except the
     /// narrowed field target), each resolved to a table type and intersected in.
+    /// Empty when the call passes only the target (`Lib:Embed(self.x)`): the
+    /// tables the call's return adds to it are the mixins then.
     pub mixin_exprs: Vec<ExprId>,
+    /// The narrowing call, which applies only where it reaches a `@narrows-arg`
+    /// function (`Analysis::narrowing_call_applies`).
+    pub call: ExprId,
 }
 
 /// Records a field assignment on a variable whose class table isn't known during Phase 1
@@ -2026,6 +2031,8 @@ pub struct CallResolution {
     pub expected_args: Vec<ResolvedCallArg>,
     pub generic_subs: Vec<GenericBinding>,
     pub projected_f_idx: Option<FunctionIndex>,
+    pub is_expansion: bool,
+    pub first_arg_range: Option<(u32, u32)>,
     /// For method calls on a parameterized receiver, the substitution of the
     /// receiver class's type params to concrete types (e.g. `{T: boolean}`).
     /// Used by the `param-constraint-mismatch` diagnostic to enforce `@requires`.

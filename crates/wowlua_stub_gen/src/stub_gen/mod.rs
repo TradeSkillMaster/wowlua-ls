@@ -480,6 +480,15 @@ pub(in crate::stub_gen) struct WidgetMethodInfo {
     /// `(line index, name)` of each vendor `---@param` marked required; empty for an
     /// unannotated method, which gets the wiki's annotations injected instead.
     required_params: Vec<(usize, String)>,
+    /// Line index of the `function` line the doc link documents.
+    func_idx: usize,
+    /// The vendor block's `---@param`s as `(name, type, optional)`, in order.
+    params: Vec<(String, String, bool)>,
+    /// The vendor block's `---@return` types, in order.
+    return_types: Vec<String>,
+    /// Whether the vendor block already declares `---@overload`s (hand-written ones,
+    /// like `ScriptRegionResizing:SetPoint`'s, which the wiki's forms then don't add to).
+    has_overloads: bool,
 }
 
 const WIKI_API_URL: &str = "https://warcraft.wiki.gg/api.php";

@@ -661,6 +661,11 @@ function Addon:OnLogin() end
 `self` inside its methods) without hand-writing `---@class MyAddon : AceEvent-3.0, …`.
 This is built into the bundled Ace3 typings for `NewAddon` and `NewModule`.
 
+Embedding a library into an existing table, `LibStub("AceTimer-3.0"):Embed(obj)`,
+is typed the same way through the bundled `Embed` typings, an
+[in-place argument narrowing](/guide/type-guards#narrows-arg): `obj` has the library's
+methods from that call on.
+
 An addon named by the file's `...` is the class named after its folder (the one
 holding its `.toc`), the same class `GetAddon(addonName)` returns in every other
 file of the addon:

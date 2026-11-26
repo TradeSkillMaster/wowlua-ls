@@ -295,10 +295,14 @@ pub struct ProjectConfigs {
     /// (flavor-aware `deprecated`), and by `flavors_for` only to tell whether
     /// the addon declares Forever.
     toc_interface_flavors: HashMap<PathBuf, u8>,
-    /// `.toc` `SavedVariables` / `SavedVariablesPerCharacter` names, keyed by the
-    /// directory containing the `.toc`. Kept out of `entries` so an addon folder
-    /// without its own `.wowluarc.json` still inherits the nearest config.
-    toc_saved_variables: HashMap<PathBuf, AllowedGlobals>,
+    /// `.toc` `SavedVariables` / `SavedVariablesPerCharacter` names of every addon
+    /// folder in the workspace. The client defines them as plain globals, which every
+    /// loaded addon reads and writes (an options addon resetting its main addon's
+    /// database, an addon loading its archive addon and initializing that one's), so
+    /// they're allowed in every file, not just those under the declaring `.toc`. Kept
+    /// out of `entries` so an addon folder without its own `.wowluarc.json` still
+    /// inherits the nearest config.
+    toc_saved_variables: AllowedGlobals,
     /// Workspace-wide dynamic global prefix patterns detected from
     /// `_G["PREFIX"..k] = v` assignments in scanned files. Merged into
     /// both `allowed_read_globals_for` and `allowed_write_globals_for` so
@@ -325,7 +329,7 @@ impl ProjectConfigs {
     }
 
     /// Scan `.toc` files in `dir` for `SavedVariables` / `SavedVariablesPerCharacter`
-    /// (allowed read+write globals for files under `dir`). Also parses TOC file
+    /// (allowed read+write globals for every file). Also parses TOC file
     /// listings to derive per-file flavor masks from filename suffixes,
     /// `AllowLoadGameType` headers, and per-line `[AllowLoadGameType]` directives.
     pub fn try_load_toc(&mut self, dir: &Path) {
@@ -339,11 +343,7 @@ impl ProjectConfigs {
             self.toc_interface_flavors.insert(dir.to_path_buf(), toc_data.interface_flavor);
         }
 
-        if !toc_data.saved_variables.is_empty() {
-            let mut saved_vars = AllowedGlobals::default();
-            saved_vars.extend_from_strings(toc_data.saved_variables);
-            self.toc_saved_variables.insert(dir.to_path_buf(), saved_vars);
-        }
+        self.toc_saved_variables.extend_from_strings(toc_data.saved_variables);
 
         self.toc_file_flavors.extend(toc_data.file_flavors);
     }
@@ -485,34 +485,30 @@ impl ProjectConfigs {
 
     /// Get effective allowed read globals for a file.
     /// Isolated: only the nearest config's read globals apply, plus the TOC
-    /// `SavedVariables` of every ancestor `.toc` directory.
+    /// `SavedVariables` of every addon folder in the workspace.
     pub fn allowed_read_globals_for(&self, file_path: &Path) -> AllowedGlobals {
         let mut result = self.nearest_config(file_path)
             .map(|c| c.allowed_read_globals.clone())
             .unwrap_or_default();
-        self.extend_implicit_globals(&mut result, file_path);
+        self.extend_implicit_globals(&mut result);
         result
     }
 
     /// Get effective allowed write globals for a file.
     /// Isolated: only the nearest config's write globals, plus the TOC
-    /// `SavedVariables` of every ancestor `.toc` directory.
+    /// `SavedVariables` of every addon folder in the workspace.
     pub fn allowed_write_globals_for(&self, file_path: &Path) -> AllowedGlobals {
         let mut result = self.nearest_config(file_path)
             .map(|c| c.allowed_write_globals.clone())
             .unwrap_or_default();
-        self.extend_implicit_globals(&mut result, file_path);
+        self.extend_implicit_globals(&mut result);
         result
     }
 
-    /// Globals allowed for both reads and writes without any config entry:
-    /// ancestor TOC `SavedVariables`, `_G` prefixes, and XML-bound names.
-    fn extend_implicit_globals(&self, result: &mut AllowedGlobals, file_path: &Path) {
-        for dir in file_path.ancestors().skip(1) {
-            if let Some(saved_vars) = self.toc_saved_variables.get(dir) {
-                result.extend(saved_vars);
-            }
-        }
+    /// Globals allowed for both reads and writes without any config entry: TOC
+    /// `SavedVariables`, `_G` prefixes, and XML-bound names.
+    fn extend_implicit_globals(&self, result: &mut AllowedGlobals) {
+        result.extend(&self.toc_saved_variables);
         result.extend(&self.dynamic_global_prefixes);
         result.extend(&self.xml_bound_globals);
     }
@@ -2367,6 +2363,47 @@ mod tests {
 
         let write = configs.allowed_write_globals_for(&sub.join("x.lua"));
         assert!(write.contains("AddonDB"), "ancestor toc SavedVariables reach a nested config as write");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_toc_globals_reach_sibling_addon_folders() {
+        // A repository holding an addon and its load-on-demand companions: each
+        // declares its own saved variables, which the client defines as plain
+        // globals, and the others write them (an options addon resetting the main
+        // addon's database, the main addon initializing its archive addon's).
+        let root = std::env::temp_dir().join("wowlua_ls_test_toc_siblings");
+        let main = root.join("Main");
+        let options = root.join("Main_Options");
+        let archive = root.join("Main_Archive");
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [&main, &options, &archive] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(main.join("Main.toc"), "## SavedVariables: MainDB\n## SavedVariablesPerCharacter: MainCharDB\n").unwrap();
+        std::fs::write(options.join("Main_Options.toc"), "## Dependencies: Main\n").unwrap();
+        std::fs::write(archive.join("Main_Archive_Vanilla.toc"), "## SavedVariables: MainArchive\n").unwrap();
+        std::fs::write(options.join(".wowluarc.json"), r#"{ "globals": { "write": ["OptionsOnly"] } }"#).unwrap();
+
+        let mut configs = ProjectConfigs::default();
+        for dir in [&root, &main, &options, &archive] {
+            configs.try_load(dir);
+            configs.try_load_toc(dir);
+        }
+
+        let in_options = options.join("Options.lua");
+        let write = configs.allowed_write_globals_for(&in_options);
+        assert!(write.contains("MainDB") && write.contains("MainCharDB"), "sibling's SavedVariables written from its options addon");
+        assert!(write.contains("OptionsOnly"), "the folder's own config still applies");
+        let read = configs.allowed_read_globals_for(&in_options);
+        assert!(read.contains("MainArchive"), "sibling's SavedVariables read");
+
+        let in_main = main.join("Core").join("Core.lua");
+        let write = configs.allowed_write_globals_for(&in_main);
+        assert!(write.contains("MainArchive"), "the archive addon's SavedVariables written from the main addon");
+        assert!(!write.contains("OptionsOnly"), "another folder's config stays isolated");
+        assert!(!write.contains("Undeclared"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -8,8 +8,13 @@
 ---@class AceEvent-3.0 : AceEvent
 local AceEventLib = {}
 
---- Mix the AceEvent methods into `target`.
----@param target table
+--- Mix the AceEvent methods into `target` and return it: a bare
+--- `LibStub("AceEvent-3.0"):Embed(obj)` statement retypes `obj` as `obj & AceEvent`
+--- from there on (`@narrows-arg 1`).
+---@generic T
+---@narrows-arg 1
+---@param target T
+---@return T & AceEvent
 function AceEventLib:Embed(target) end
 
 --- The embeddable AceEvent prototype: game-event and inter-addon message

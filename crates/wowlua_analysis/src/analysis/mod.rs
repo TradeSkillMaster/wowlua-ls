@@ -210,7 +210,8 @@ pub(crate) fn local_class_field_writes(
 /// containing the class `ann` is an instance of (`Ir::instance_class`, for a
 /// table holding the methods defined through a field), which `ann` then stands in
 /// for; for a class itself, also a subclass of it (the narrower return an
-/// overload picks) or an intersection containing one.
+/// overload picks) or a table standing for one object of it (a call's object,
+/// `Ir::call_object_table`), or an intersection containing one.
 pub(crate) fn refined_class_view(ty: &ValueType, ann: &ValueType, ir: &Ir) -> Option<ValueType> {
     let ValueType::Table(Some(class)) = ann else { return None };
     if let Some(instance_of) = ir.instance_class(ann) {
@@ -227,9 +228,14 @@ pub(crate) fn refined_class_view(ty: &ValueType, ann: &ValueType, ir: &Ir) -> Op
     let subclass = |m: &ValueType| {
         matches!(m, ValueType::Table(Some(t)) if !ir.same_class(*t, *class) && ir.is_subclass_of(*t, *class))
     };
+    // A table standing for one object of the class (a call's object) is that
+    // object's own view of it.
+    let object = |m: &ValueType| {
+        matches!(ir.instance_class(m), Some(ValueType::Table(Some(c))) if ir.same_class(c, *class))
+    };
     match ty {
-        ValueType::Table(Some(_)) if subclass(ty) => Some(ty.clone()),
-        ValueType::Intersection(members) if members.iter().any(|m| m == ann || subclass(m)) => Some(ty.clone()),
+        ValueType::Table(Some(_)) if subclass(ty) || object(ty) => Some(ty.clone()),
+        ValueType::Intersection(members) if members.iter().any(|m| m == ann || object(m) || subclass(m)) => Some(ty.clone()),
         _ => None,
     }
 }
@@ -921,6 +927,20 @@ pub struct Ir {
     /// `Mixin(t.f, M)`), by the call's start: the last such call, whose type is
     /// the object's from then on (the cross-file call harvest reads it).
     pub narrowed_calls: HashMap<u32, ExprId>,
+    /// Statement calls the build gave a narrowing of one of their arguments
+    /// (`@narrows-arg`), with that argument's position among the call's arguments.
+    /// A callee the build can't read (`LibStub("X"):Embed(t)`) is only a candidate:
+    /// such a call resolves to the narrowed argument's own type unless it reaches a
+    /// function narrowing that argument (`Analysis::narrowing_call_applies`).
+    pub narrowing_calls: HashMap<ExprId, usize>,
+    /// The [`Self::narrowing_calls`] whose callee the build couldn't read, only
+    /// resolution: their versions stay volatile through the fixpoint, so a callee
+    /// resolving late still narrows.
+    pub narrowing_candidates: HashSet<ExprId>,
+    /// Fields a narrowing call typed (`Mixin(self.x, M)`, `Lib:Embed(self.x)`) by
+    /// their receiver table: the field reads `base & M` while its write holds only
+    /// the base, which `field-type-mismatch` accepts.
+    pub narrowed_fields: HashSet<(TableIndex, String)>,
     pub call_resolutions: HashMap<ExprId, CallResolution>,
     pub and_guarded_call_exprs: HashSet<ExprId>,
     /// Every expression evaluated only under a short-circuit `and` chain's
@@ -1360,10 +1380,21 @@ impl Ir {
     /// annotation, or an `--[[@as]]` cast on its initializer, each of which lowers
     /// to a `Literal` of that type, or of a union containing it when optional.
     /// Not one a call infers (a templated `CreateFrame`, `Mixin`), including
-    /// through a later assignment of the variable.
+    /// through a later assignment of the variable. A table standing for the
+    /// variable's own object (`Self::instance_class`) counts as its class.
     pub fn declares_intersection(&self, sym: SymbolIndex, isect: &ValueType) -> bool {
         if sym.is_external() { return false; }
         let Some(decl) = self.symbols[sym.val()].versions.first().and_then(|v| v.type_source) else { return false };
+        let as_declared;
+        let isect = match isect {
+            ValueType::Intersection(members) if members.iter().any(|m| self.instance_class(m).is_some()) => {
+                as_declared = ValueType::Intersection(members.iter()
+                    .map(|m| self.instance_class(m).unwrap_or_else(|| m.clone()))
+                    .collect());
+                &as_declared
+            }
+            _ => isect,
+        };
         match self.expr(decl) {
             Expr::Literal(ValueType::Union(members)) => members.contains(isect),
             Expr::Literal(declared) => declared == isect,
@@ -3052,6 +3083,13 @@ impl Ir {
             | Expr::StripNil(inner)
             | Expr::StripFalsy(inner) => ensure_sufficient_stack(|| self.find_table_index(*inner)),
             Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.find_table_index(*inner)),
+            // A narrowing call (`Mixin(t, M)`, `Lib:Embed(t)`) changes its argument
+            // in place: the table is the argument's, written through as before.
+            Expr::FunctionCall { args, .. } => {
+                let arg = *self.narrowing_calls.get(&expr_id)?;
+                let arg_expr = *args.get(arg)?;
+                ensure_sufficient_stack(|| self.find_table_index(arg_expr))
+            }
             _ => None,
         }
     }
@@ -3150,6 +3188,23 @@ impl Ir {
         let t = self.table(*idx);
         let &class = t.parent_classes.first()?;
         (t.class_name.is_some() && self.table(class).class_name == t.class_name).then_some(ValueType::Table(Some(class)))
+    }
+
+    /// The member of the intersection `ty` (`nil` aside) standing for one object
+    /// (an instance table, [`Self::instance_class`]: a call's object) that holds
+    /// the field `field` itself. Its own field is the object's: a class beside it
+    /// would add the one its parents reach (`Button & Template`, whose template
+    /// is a `Button`, reaches the file's view of `Button`, which every object of
+    /// it shares), where in Lua an object's own field shadows its classes'.
+    pub fn own_instance_member(&self, ty: &ValueType, field: &str) -> Option<TableIndex> {
+        let ValueType::Intersection(members) = ty.strip_nil() else { return None };
+        members.iter().find_map(|m| match m {
+            ValueType::Table(Some(idx))
+                if !idx.is_external()
+                    && self.tables[idx.val()].fields.contains_key(field)
+                    && self.instance_class(m).is_some() => Some(*idx),
+            _ => None,
+        })
     }
 
     /// The table to hold the methods defined through a field whose value `expr` is
@@ -4610,6 +4665,26 @@ pub struct SynthOverloadRefinement {
     pub resolved: Vec<ValueType>,
 }
 
+/// A write landed on this file's view of the external class `class` through a
+/// value that may hold one object of it (`Analysis::overlay_object_writes`).
+pub struct OverlayObjectWrite {
+    /// The value written.
+    pub expr: ExprId,
+    pub receiver: WriteReceiver,
+    pub class: TableIndex,
+    pub field: String,
+    /// The written field's name chain (`b.text`), when known.
+    pub ident: Option<(u32, u32)>,
+}
+
+/// What an [`OverlayObjectWrite`] writes through.
+pub enum WriteReceiver {
+    /// A local, at its version current at the write (`b.text = v`).
+    Local(SymbolIndex, usize),
+    /// A field of a table (`M.title.text = v`: `M`'s `title`).
+    Field(TableIndex, String),
+}
+
 // ── Main struct ──────────────────────────────────────────────────────────────
 
 pub struct Analysis<'a> {
@@ -4627,6 +4702,11 @@ pub struct Analysis<'a> {
     /// (`overlay_written_functions`).
     pub ctor_overlays: Vec<(TableIndex, ExprId)>,
     pub deferred_field_assignments: Vec<DeferredFieldAssignment>,
+    /// The writes landed on this file's view of an external class through a value
+    /// that may hold one object of it — a local (`b.text = v`) or a field
+    /// (`M.title.text = v`) — which `split_shared_instance_fields` gives each
+    /// object its own view of.
+    pub overlay_object_writes: Vec<OverlayObjectWrite>,
     /// Scan placeholder reads that waited on a local a write of the field reads,
     /// untyped yet (`Analysis::wait_on_local_write`): what is resolved through one
     /// stays pending and uncached, to take the local's type once it is typed.
@@ -5028,6 +5108,9 @@ impl<'a> Analysis<'a> {
                 bound_field_reads: HashMap::default(),
                 bound_field_type_args: HashMap::default(),
                 narrowed_calls: HashMap::default(),
+                narrowing_calls: HashMap::default(),
+                narrowing_candidates: HashSet::default(),
+                narrowed_fields: HashSet::default(),
                 call_resolutions: HashMap::default(),
                 and_guarded_call_exprs: HashSet::default(),
                 and_guarded_flavor_exprs: HashMap::default(),
@@ -5084,6 +5167,7 @@ impl<'a> Analysis<'a> {
             ctor_twins: HashMap::default(),
             ctor_overlays: Vec::new(),
             deferred_field_assignments: Vec::new(),
+            overlay_object_writes: Vec::new(),
             placeholder_waits: 0,
             deferred_field_mixins: Vec::new(),
             referenced_symbols: HashSet::default(),
@@ -5752,6 +5836,18 @@ fn class_matches_shape_impl(
     })
 }
 
+/// How far a table literal is from one member of a union it was checked against, for
+/// choosing the member to describe, as `(fields off, wrong-typed fields)`, compared in
+/// that order: the member fewest of the literal's fields miss or contradict, and of
+/// those the one it gives fewer wrong types. A tagged union's discriminant counts like
+/// any field — `{ type = "launcher", icon = "x" }` contradicts the `type: "data source"`
+/// member and lacks its `text`, but only lacks the launcher's `OnClick` — and a member
+/// the literal gives one wrong value still beats one whose fields it has none of.
+pub fn mismatch_rank(details: &[StructuralMismatchDetail]) -> (usize, usize) {
+    let wrong = details.iter().filter(|d| matches!(d, StructuralMismatchDetail::WrongType { .. })).count();
+    (details.len(), wrong)
+}
+
 pub fn structural_mismatch_details_impl(
     ir: &Ir,
     resolved_expr_cache: &[Option<ValueType>],
@@ -5761,14 +5857,11 @@ pub fn structural_mismatch_details_impl(
     let (actual_idx, expected_idx) = match (actual, expected) {
         (ValueType::Table(Some(a)), ValueType::Table(Some(b))) => (*a, *b),
         // Optional / multi-class unions (e.g. `Class?` = `Class | nil`): describe
-        // the mismatch against the class member the literal best matches (fewest
-        // details), mirroring `missing_fields.rs::check_missing_fields_union`. This
-        // keeps the "missing field" / "wrong type" suffix on type-mismatch messages
-        // for optional class parameters, not just bare ones.
+        // the mismatch against the class member the literal best matches, mirroring
+        // `missing_fields.rs::check_missing_fields_union`. This keeps the "missing
+        // field" / "wrong type" suffix on type-mismatch messages for optional class
+        // parameters, not just bare ones.
         (ValueType::Table(Some(a)), ValueType::Union(types)) => {
-            let missing_count = |d: &[StructuralMismatchDetail]| {
-                d.iter().filter(|x| matches!(x, StructuralMismatchDetail::Missing { .. })).count()
-            };
             let mut best: Option<Vec<StructuralMismatchDetail>> = None;
             for t in types {
                 let ValueType::Table(Some(b)) = t else { continue };
@@ -5777,7 +5870,7 @@ pub fn structural_mismatch_details_impl(
                 // A fully-satisfied member means the literal is assignable to the
                 // union — no mismatch to describe.
                 if details.is_empty() { return None; }
-                if best.as_ref().is_none_or(|d| missing_count(&details) < missing_count(d)) {
+                if best.as_ref().is_none_or(|d| mismatch_rank(&details) < mismatch_rank(d)) {
                     best = Some(details);
                 }
             }

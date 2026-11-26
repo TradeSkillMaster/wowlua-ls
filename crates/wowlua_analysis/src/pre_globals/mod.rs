@@ -478,6 +478,12 @@ pub struct PreResolvedGlobals {
     /// `#[serde(skip)]`.
     #[serde(skip)]
     narrowing_methods: std::sync::OnceLock<HashMap<String, Option<FunctionIndex>>>,
+    /// Function name → the argument its `@narrows-arg` functions of that name
+    /// narrow (`None` when they narrow different ones), over every class's methods
+    /// and every global function, indexed on first use by
+    /// [`Self::narrows_arg_by_name`]. Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    narrows_arg_names: std::sync::OnceLock<HashMap<String, Option<usize>>>,
     /// Globals whose type is harvested lazily from a call's resolved return type
     /// (keyed by the global's scope0 symbol): `@creates-global` side-effect
     /// globals (`deferred_call_type`) and, in `build_on_stubs`, unannotated
@@ -3719,6 +3725,7 @@ impl BuildContext {
             conflicting_arity_funcs: self.conflicting_arity_funcs,
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
+            narrows_arg_names: Default::default(),
             deferred_call_globals: self.deferred_call_globals,
             deferred_call_globals_by_path,
             // Stubs carry no defclass constructor self-fields or call fields needing
@@ -3872,6 +3879,41 @@ impl PreResolvedGlobals {
                 }
             }
             methods
+        }).get(name).copied()
+    }
+
+    /// The 1-based argument that the `@narrows-arg` functions named `name` — class
+    /// methods and global functions — narrow: `Some(None)` when they narrow
+    /// different arguments. Lets the per-file build give a call whose callee only
+    /// resolution can tell (`LibStub("X"):Embed(t)`, `local Mixin = Mixin`) the
+    /// narrowing version, which resolution then keeps only where the call reaches
+    /// such a function (`Analysis::narrowing_call_applies`).
+    pub fn narrows_arg_by_name(&self, name: &str) -> Option<Option<usize>> {
+        self.narrows_arg_names.get_or_init(|| {
+            let mut names: HashMap<String, Option<usize>> = HashMap::default();
+            let mut record = |name: &str, arg: usize| {
+                names.entry(name.to_string())
+                    .and_modify(|found| if *found != Some(arg) { *found = None })
+                    .or_insert(Some(arg));
+            };
+            for &table_idx in self.classes.values() {
+                let Some(table) = self.try_table(table_idx) else { continue };
+                for (field, fi) in &table.fields {
+                    let Some(Expr::FunctionDef(func_idx) | Expr::Literal(ValueType::Function(Some(func_idx)))) = self.try_expr(fi.expr) else { continue };
+                    if let Some(arg) = self.func(*func_idx).narrows_arg {
+                        record(field, arg);
+                    }
+                }
+            }
+            for (id, &sym) in &self.scope0_symbols {
+                let SymbolIdentifier::Name(name) = id else { continue };
+                if let Some(ValueType::Function(Some(func_idx))) = self.sym(sym).versions.last().and_then(|v| v.resolved_type.as_ref())
+                    && let Some(arg) = self.func(*func_idx).narrows_arg
+                {
+                    record(name, arg);
+                }
+            }
+            names
         }).get(name).copied()
     }
 
@@ -4182,6 +4224,7 @@ impl PreResolvedGlobals {
             conflicting_arity_funcs: HashSet::default(),
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
+            narrows_arg_names: Default::default(),
             deferred_call_globals: HashMap::default(),
             deferred_call_globals_by_path: HashMap::default(),
             deferred_call_fields: HashMap::default(),
@@ -6170,6 +6213,61 @@ function Plain:IsShown() end
             // Two classes narrow by an `IsRound` of their own: which one a call means is unknown.
             assert_eq!(pg.narrowing_method("IsRound"), Some(None));
             assert_eq!(pg.narrowing_method("IsShown"), None);
+        }
+    }
+
+    #[test]
+    fn narrows_arg_name_index() {
+        let src = r#"
+---@generic T
+---@narrows-arg 1
+---@param object T
+---@return T
+function Blend(object, ...) end
+
+---@class TimerLib
+local TimerLib = {}
+---@generic T
+---@narrows-arg 1
+---@param target T
+---@return T & TimerLib
+function TimerLib:Embed(target) end
+
+---@class EventLib
+local EventLib = {}
+---@generic T
+---@narrows-arg 1
+---@param target T
+---@return T & EventLib
+function EventLib:Embed(target) end
+
+---@class Odd
+local Odd = {}
+---@narrows-arg 2
+---@return table
+function Odd:Fold(a, b) end
+
+---@class Even
+local Even = {}
+---@narrows-arg 1
+---@return table
+function Even:Fold(a) end
+
+---@class Plain
+local Plain = {}
+function Plain:Show() end
+"#;
+        let tree = crate::syntax::parser::parse(src);
+        let root = crate::syntax::SyntaxNode::new_root(&tree);
+        let classes = crate::annotations::scan_all_annotations(root).classes;
+        let globals = crate::annotations::scan_file_globals(root, Some(Path::new("test.lua")));
+        for pg in both_builds(&globals, &classes) {
+            // A global function and the methods of two classes narrowing the same argument.
+            assert_eq!(pg.narrows_arg_by_name("Blend"), Some(Some(1)));
+            assert_eq!(pg.narrows_arg_by_name("Embed"), Some(Some(1)));
+            // Methods of one name narrowing different arguments: which a call means is unknown.
+            assert_eq!(pg.narrows_arg_by_name("Fold"), Some(None));
+            assert_eq!(pg.narrows_arg_by_name("Show"), None);
         }
     }
 

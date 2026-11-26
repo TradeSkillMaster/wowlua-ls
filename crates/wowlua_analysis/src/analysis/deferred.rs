@@ -4182,7 +4182,7 @@ fn wrap_overlay_shape(
     }
     // The tables a write through the value lands on: its class, or the members of
     // its intersection (an external class's overlay takes a frame's writes).
-    let tables: Vec<TableIndex> = match orig {
+    let mut tables: Vec<TableIndex> = match orig {
         ValueType::Table(Some(idx)) => vec![*idx],
         ValueType::Intersection(members) => members.iter().filter_map(|m| match m {
             ValueType::Table(Some(idx)) => Some(*idx),
@@ -4190,10 +4190,20 @@ fn wrap_overlay_shape(
         }).collect(),
         _ => return lifted,
     };
+    let ir = &result.ir;
+    // A frame the file gave a table of its own (two frames of one class writing a
+    // field, `split_shared_instance_fields`) is an instance of its class, whose
+    // overlay its writes are recorded on, as an unsplit frame's are.
+    let classes: Vec<TableIndex> = tables.iter()
+        .filter_map(|&idx| match ir.instance_class(&ValueType::Table(Some(idx))) {
+            Some(ValueType::Table(Some(class))) => Some(class),
+            _ => None,
+        })
+        .collect();
+    tables.extend(classes);
     if holders.is_empty() || !tables.iter().any(|idx| idx.is_external()) {
         return lifted;
     }
-    let ir = &result.ir;
 
     // Each field's type comes from its own assignment site (`resolve_expr_type`),
     // not the merged overlay union, so a method like `SetValue` defined

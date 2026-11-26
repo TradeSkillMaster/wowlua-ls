@@ -673,6 +673,230 @@ do
     end
 end
 
+-- ── A field two frames of one class write is each frame's own ────────────────
+-- A write through a value of a stub class lands on the file's view of the class,
+-- which every value of it reads. A field another frame of the class writes too
+-- reads, through each frame, that frame's writes (and those through a value that
+-- may be any frame of the class: a parameter, a handler's `self`), not the other's.
+do
+    local cell = CreateFrame("Button")
+    cell.text = cell:CreateFontString()
+    local button = CreateFrame("Button")
+    button.text = "hi"
+    local label = cell:CreateFontString()
+    label:SetText(button.text)
+    --                   ^ hover: (field) text: string  def: local 685:5
+    local own = cell.text
+    --    ^ hover: (local) own: FontString
+    own:SetText("x")
+    -- A frame writing none reads every frame's.
+    local other = CreateFrame("Button")
+    local unknown = other.text
+    --    ^ hover: (local) unknown: FontString | string
+    -- A handler's `self` may be either frame; a closure over the local is this one.
+    button:SetScript("OnClick", function(self)
+        local either = self.text
+        --    ^ hover: (local) either: FontString | string
+        local mine = button.text
+        --    ^ hover: (local) mine: string
+    end)
+    -- Still the class: what no frame writes is undefined, what another frame
+    -- writes is offered, and the frame passes where its class (or a parent of
+    -- it) is expected.
+    local missing = button.notWritten
+    --                     ^ diag: undefined-field
+    button.splitOnly = true
+    local partial = cell.splitO
+    --                         ^ comp: splitOnly  diag: undefined-field
+    label:SetPoint("CENTER", button)
+    other:SetParent(cell)
+end
+
+-- The same for frames created from a template (`Button & Template`, whose
+-- template is a `Button` too), the one a pool hands out beside a fresh one.
+do
+    local pooled = {}
+    local function AcquireCell(parent)
+        local cell = pooled[#pooled]
+        if cell then
+            pooled[#pooled] = nil
+            return cell
+        else
+            cell = CreateFrame("Button", nil, parent, "InsecureActionButtonTemplate")
+            cell.text = cell:CreateFontString(nil, nil, "GameFontNormal")
+            cell.text:SetAllPoints(cell)
+            return cell
+        end
+    end
+    for index = 1, 3 do
+        local button = CreateFrame("Button", nil, UIParent, "InsecureActionButtonTemplate")
+        button.text = tostring(index)
+        local text = button:CreateFontString(nil, nil, "GameFontNormal")
+        text:SetText(button.text)
+        --                  ^ hover: (field) text: string
+    end
+end
+
+-- A write through a value that may be any frame of the class (a parameter) is
+-- every frame's; a local copied from a frame's local is that frame; a local
+-- assigned another frame holds another.
+do
+    ---@param frame Frame
+    local function MarkFrame(frame)
+        frame.splitMarker = true
+    end
+    local first = CreateFrame("Frame")
+    first.splitMarker = 1
+    local second = CreateFrame("Frame")
+    second.splitMarker = "x"
+    local firstMarker = first.splitMarker
+    --    ^ hover: (local) firstMarker: true | number
+    local alias = second
+    alias.splitExtra = 2
+    first.splitExtra = "two"
+    local secondExtra = second.splitExtra
+    --    ^ hover: (local) secondExtra: number
+    local current = CreateFrame("Frame")
+    current.splitMode = 1
+    current = CreateFrame("Frame")
+    current.splitMode = "two"
+    local mode = current.splitMode
+    --    ^ hover: (local) mode: string
+    -- A frame whose own write clears the field reads that.
+    first.splitTimer = nil
+    second.splitTimer = 5
+    local firstTimer = first.splitTimer
+    --    ^ hover: (local) firstTimer: nil
+end
+
+-- A frame a `---@type` declares: its writes, placed while building, are its own,
+-- and a declared intersection is still checked by `undefined-field`.
+do
+    ---@type Button
+    local declared = CreateFrame("Button")
+    declared.splitCount = 12
+    local plain = CreateFrame("Button")
+    plain.splitCount = "many"
+    local declaredCount = declared.splitCount
+    --    ^ hover: (local) declaredCount: number
+    local plainCount = plain.splitCount
+    --    ^ hover: (local) plainCount: string
+    ---@type Frame & {splitFlag: boolean}
+    local flagged = CreateFrame("Frame")
+    flagged.splitShared = 1
+    local unflagged = CreateFrame("Frame")
+    unflagged.splitShared = "x"
+    local flaggedShared = flagged.splitShared
+    --    ^ hover: (local) flaggedShared: number
+    flagged:NotAMethod()
+    --      ^ diag: undefined-field
+end
+
+-- Through a field holding a frame (`M.title = CreateFrame(...)`), written at file
+-- level or in a method, or through a field a frame's local is assigned to.
+do
+    local Panel = {}
+    Panel.title = CreateFrame("Frame")
+    Panel.title.splitCaption = "Title"
+    Panel.body = CreateFrame("Frame")
+    Panel.body.splitCaption = Panel.body:CreateFontString()
+    local titleCaption = Panel.title.splitCaption
+    --    ^ hover: (local) titleCaption: string
+    local bodyCaption = Panel.body.splitCaption
+    --    ^ hover: (local) bodyCaption: FontString
+    local holder = {}
+    local held = CreateFrame("Frame")
+    holder.frame = held
+    holder.frame.splitDepth = 1
+    local loose = CreateFrame("Frame")
+    loose.splitDepth = "s"
+    local heldDepth = held.splitDepth
+    --    ^ hover: (local) heldDepth: number
+    local throughHolder = holder.frame.splitDepth
+    --    ^ hover: (local) throughHolder: number
+    local Dialog = {}
+    function Dialog:Build()
+        self.header = CreateFrame("Button")
+        self.header.splitLabel = 5
+        self.footer = CreateFrame("Button")
+        self.footer.splitLabel = "s"
+        local headerLabel = self.header.splitLabel
+        --    ^ hover: (local) headerLabel: number
+        local footerLabel = self.footer.splitLabel
+        --    ^ hover: (local) footerLabel: string
+    end
+end
+
+-- Frames whose same-named methods are their own keep their fields apart too.
+do
+    local left = CreateFrame("Frame")
+    function left:Refresh() return 1 end
+    left.splitState = 1
+    local right = CreateFrame("Frame")
+    function right:Refresh() return "x" end
+    right.splitState = "x"
+    local leftResult = left:Refresh()
+    --    ^ hover: (local) leftResult: number
+    local leftState = left.splitState
+    --    ^ hover: (local) leftState: number
+    local rightState = right.splitState
+    --    ^ hover: (local) rightState: string
+end
+
+-- Only a factory's call (one returning the class an argument names) is a frame of
+-- its own: `self:GetParent()` in two handlers is one frame, which reads what both
+-- write.
+do
+    local panel = CreateFrame("Frame", nil, UIParent)
+    local closeButton = CreateFrame("Button", nil, panel)
+    closeButton:SetScript("OnClick", function(self)
+        local parent = self:GetParent()
+        if parent.splitFade then
+            local fade = parent.splitFade
+            --    ^ hover: (local) fade: FunctionContainer
+            fade:Cancel()
+        end
+        parent.splitFade = nil
+    end)
+    local openButton = CreateFrame("Button", nil, panel)
+    openButton:SetScript("OnClick", function(self)
+        local parent = self:GetParent()
+        parent.splitFade = C_Timer.NewTimer(5, function() end)
+    end)
+end
+
+-- A frame a helper mixes into stays the frame it was: its writes after the `Mixin`
+-- are those through a parameter, which every frame of the class reads, as they are
+-- without the `Mixin` (not a frame of the `Mixin` call's own, which hid them).
+do
+    ---@param frame Frame
+    local function decorate(frame)
+        Mixin(frame, BackdropTemplateMixin)
+        frame.splitDecorTitle = frame:CreateFontString()
+    end
+    ---@param frame Frame
+    local function decoratePlain(frame)
+        frame.splitDecorCaption = frame:CreateFontString()
+    end
+    local plain = CreateFrame("Frame")
+    plain.splitDecorTitle = "plain"
+    plain.splitDecorCaption = "plain"
+    decorate(plain)
+    decoratePlain(plain)
+    local plainTitle = plain.splitDecorTitle
+    --    ^ hover: (local) plainTitle: FontString
+    local plainCaption = plain.splitDecorCaption
+    --    ^ hover: (local) plainCaption: FontString
+    -- A frame a file mixes into is still that frame: its own writes, not the other's.
+    local mixed = CreateFrame("Frame")
+    Mixin(mixed, BackdropTemplateMixin)
+    mixed.splitLabel = 1
+    local unmixed = CreateFrame("Frame")
+    unmixed.splitLabel = "x"
+    local mixedLabel = mixed.splitLabel
+    --    ^ hover: (local) mixedLabel: number
+end
+
 -- Event string hover on WoW API methods
 ---@type Frame
 local _evFrame = nil
@@ -1443,6 +1667,62 @@ local inferredFrame = inferredFramePool:Acquire()
 -- CreateFramePoolCollection returns a FramePoolCollection
 local poolColl = CreateFramePoolCollection()
 --    ^ hover: (local) poolColl: FramePoolCollection
+-- Its pools are keyed by template, which Acquire takes (not CreateFrame's arguments).
+poolColl:CreatePool("Button", UIParent, "InsecureActionButtonTemplate")
+local collFrame, collFrameIsNew = poolColl:Acquire("InsecureActionButtonTemplate")
+--    ^ hover: (local) collFrame: InsecureActionButtonTemplate
+--               ^ hover: (local) collFrameIsNew: boolean
+poolColl:Release(collFrame)
+local collActive = poolColl:GetNumActive()
+--    ^ hover: (local) collActive: number
+local collPool = poolColl:GetPool("InsecureActionButtonTemplate")
+for byTemplate in poolColl:EnumerateActiveByTemplate("InsecureActionButtonTemplate") do
+  byTemplate:Hide()
+end
+
+-- The secure and unsecured pool constructors are typed like the aliases: FrameXML builds
+-- them from local mixins that lack the derived ones' methods (`ReleaseAll`) and carry no
+-- element type, which made `CreateUnsecuredFramePool(...)` an `ObjectPoolBaseMixin`.
+local unsecuredPool = CreateUnsecuredFramePool("StatusBar", UIParent, "SmallCastingBarFrameTemplate")
+unsecuredPool:ReleaseAll()
+local unsecuredBar = unsecuredPool:Acquire()
+--    ^ hover: (local) unsecuredBar: SmallCastingBarFrameTemplate
+local plainPool = CreateUnsecuredFramePool("Button", UIParent)
+local plainButton = plainPool:Acquire()
+--    ^ hover: (local) plainButton: Button
+local unsecuredTex = CreateUnsecuredTexturePool(UIParent, "ARTWORK"):Acquire()
+--    ^ hover: (local) unsecuredTex: Texture
+local secureFs = CreateSecureFontStringPool(UIParent):Acquire()
+--    ^ hover: (local) secureFs: FontString
+local regionPool = CreateUnsecuredRegionPoolInstance(nil, function() return UIParent:CreateTexture() end)
+local pooledRegion = regionPool:Acquire()
+--    ^ hover: (local) pooledRegion: Texture
+local unsecuredColl = CreateUnsecuredFramePoolCollection()
+--    ^ hover: (local) unsecuredColl: FramePoolCollection
+-- The region pool aliases take a capacity.
+CreateTexturePool(UIParent, "ARTWORK", 0, nil, nil, 4):ReleaseAll()
+
+-- A line anchors like a region: the point and its offsets, without a relative region
+-- (the wiki's `Line:SetStartPoint(relativePoint [, relativeTo] [, offsetX, offsetY])`).
+local stubLine = UIParent:CreateLine()
+stubLine:SetStartPoint("TOPLEFT", 3, -3)
+stubLine:SetEndPoint("BOTTOMRIGHT", UIParent, -3, 3)
+stubLine:SetStartPoint("TOPLEFT", "x")
+--                                ^ diag: type-mismatch
+
+-- Classic clients' `GetTalentInfo(tabIndex, talentIndex [, isInspect, isPet, groupIndex])`
+-- (the wiki's `GetTalentInfo/Classic` and `/Wrath` pages) beside the retail form.
+local classicTalentName, _, _, _, classicTalentRank = GetTalentInfo(2, 3)
+--    ^ hover: (local) classicTalentName: string
+--                                ^ hover: (local) classicTalentRank: number
+local retailTalentID = GetTalentInfo(1, 2, 1)
+--    ^ hover: (local) retailTalentID: number
+
+-- The cast bars `TargetFrameMixin:CreateSpellbar` names after their unit frame at runtime.
+local targetSpellBar = TargetFrameSpellBar
+--    ^ hover: (local) targetSpellBar: TargetSpellBarTemplate
+local bossSpellBar = Boss2TargetFrameSpellBar
+--    ^ hover: (local) bossSpellBar: BossSpellBarTemplate
 
 -- Enum.ItemQuality includes both retail (Common/Uncommon) and classic (Standard/Good)
 -- members so multi-flavor addons do not get undefined-field diagnostics.
@@ -1576,15 +1856,15 @@ local _poolParent
 
 -- CreateTexturePool: subLayer is number, not string
 local _texPool = CreateTexturePool(_poolParent, "ARTWORK", 1)
---               ^ hover: (global) function CreateTexturePool(\nparent: Frame?,\nlayer?: string,\nsubLayer?: number,\ntemplate?: string,\nresetFunc?: function\n)\n-> ObjectPool<Texture>
+--               ^ hover: (global) function CreateTexturePool(\nparent: Frame?,\nlayer?: string,\nsubLayer?: number,\ntemplate?: string,\nresetFunc?: function,\ncapacity?: number\n)\n-> ObjectPool<Texture>
 
 -- CreateMaskTexturePool: subLayer is number, not string
 local _maskPool = CreateMaskTexturePool(_poolParent, "ARTWORK", 2)
---                ^ hover: (global) function CreateMaskTexturePool(\nparent: Frame?,\nlayer?: string,\nsubLayer?: number,\ntemplate?: string,\nresetFunc?: function\n)\n-> ObjectPool<MaskTexture>
+--                ^ hover: (global) function CreateMaskTexturePool(\nparent: Frame?,\nlayer?: string,\nsubLayer?: number,\ntemplate?: string,\nresetFunc?: function,\ncapacity?: number\n)\n-> ObjectPool<MaskTexture>
 
 -- CreateFontStringPool: subLayer param exists and is number
 local _fsPool = CreateFontStringPool(_poolParent, "OVERLAY", 0, "MyTemplate")
---              ^ hover: (global) function CreateFontStringPool(\nparent: Frame?,\nlayer?: string,\nsubLayer?: number,\ntemplate?: string,\nresetFunc?: function\n)\n-> ObjectPool<FontString>
+--              ^ hover: (global) function CreateFontStringPool(\nparent: Frame?,\nlayer?: string,\nsubLayer?: number,\ntemplate?: string,\nresetFunc?: function,\ncapacity?: number\n)\n-> ObjectPool<FontString>
 
 -- ── Missing WoW API method stubs ──────────────────────────────────────────────
 

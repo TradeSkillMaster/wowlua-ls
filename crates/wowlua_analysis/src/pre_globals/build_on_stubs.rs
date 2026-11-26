@@ -1889,6 +1889,7 @@ impl<'a> BuildOnStubsContext<'a> {
             conflicting_arity_funcs: self.conflicting_arity_funcs,
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
+            narrows_arg_names: Default::default(),
             deferred_call_globals: self.deferred_call_globals,
             deferred_call_globals_by_path,
             deferred_call_fields: self.deferred_call_fields,
