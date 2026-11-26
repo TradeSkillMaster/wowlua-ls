@@ -34,6 +34,10 @@
     <p>The plugin drives the language server through the
     <a href="https://plugins.jetbrains.com/plugin/23257-lsp4ij">LSP4IJ</a> plugin, which the
     Marketplace installs automatically as a dependency.</p>
+    <p>If another Lua plugin is installed, one that runs LuaLS or one like EmmyLua, disable it so its
+    completions and inspections don't duplicate wowlua-ls's. See
+    <a href="https://tradeskillmaster.github.io/wowlua-ls/guide/coming-from-luals">Coming from LuaLS</a>
+    for that and what else differs from LuaLS.</p>
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>

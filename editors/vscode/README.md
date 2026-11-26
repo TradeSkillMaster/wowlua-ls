@@ -23,6 +23,8 @@ A language server for World of Warcraft addon development. Built specifically fo
 
 Open a WoW addon folder. The extension automatically scans `.lua` files, loads WoW API stubs, and starts reporting diagnostics. No configuration required.
 
+If you have the **Lua** extension (`sumneko.lua`) or Ketho's **WoW API** extension installed, disable them for your addon's workspace so their hovers, completions and diagnostics don't duplicate wowlua-ls's. wowlua-ls doesn't read LuaLS's `.luarc.json`. [Coming from LuaLS](https://tradeskillmaster.github.io/wowlua-ls/guide/coming-from-luals) covers both, and what else differs.
+
 To restart the language server, run **WoW Lua: Restart Language Server** from the Command Palette.
 
 For project-specific settings, add a `.wowluarc.json` to your addon root:
@@ -47,7 +49,7 @@ The extension bundles the language server for Windows (x64, and Arm through Wind
 
 ## Annotations
 
-LuaLS-compatible `---@` annotations:
+The LuaLS `---@` annotation syntax:
 
 `@param` `@return` `@type` `@class` `@enum` `@field` `@alias` `@overload` `@generic` `@cast` `@as` `@deprecated` `@nodiscard` `@meta` `@diagnostic` `@see`
 

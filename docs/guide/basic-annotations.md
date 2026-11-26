@@ -1,6 +1,6 @@
 # Basic Annotations
 
-Annotations are special comments that tell the language server about your code's types. They use the `---@` prefix (three dashes, then `@`), which is the same syntax as LuaLS. If you've used LuaLS before, your annotations carry over; a few LuaLS-only tags such as `@operator` and `@async` are accepted but have [no effect](/reference/annotations#metadata-annotations).
+Annotations are special comments that tell the language server about your code's types. They use the `---@` prefix (three dashes, then `@`), which is the same syntax as LuaLS. If you've used LuaLS before, most of your annotations carry over; a few LuaLS-only tags such as `@operator` and `@async` are accepted but have [no effect](/reference/annotations#metadata-annotations). [Coming from LuaLS](/guide/coming-from-luals#annotations) lists the differences.
 
 ## Documentation comments
 

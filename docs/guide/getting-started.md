@@ -2,17 +2,25 @@
 
 ## Installation
 
+::: tip Switching from LuaLS?
+Turn LuaLS off for your addon, or every hover, completion and diagnostic shows up twice, and move your `.luarc.json` settings to `.wowluarc.json`, since wowlua-ls doesn't read LuaLS's config. [Coming from LuaLS](/guide/coming-from-luals) covers both, and what else differs.
+:::
+
 ### VS Code
 
 Install the **wowlua-ls** extension from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls). It bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server).
 
 On editors that use the [Open VSX Registry](https://open-vsx.org/extension/TradeSkillMaster/wowlua-ls) instead of the Marketplace (VSCodium, Cursor, Gitpod, Eclipse Theia), install it from there - it's the same extension.
 
+If you have the **Lua** extension (`sumneko.lua`) or Ketho's **WoW API** extension installed, disable them for your addon's workspace so their hovers, completions and diagnostics don't duplicate wowlua-ls's: see [Turn off LuaLS](/guide/coming-from-luals#vs-code).
+
 To restart the language server - after adding a [plugin](/guide/plugins), or if it has stopped - run **WoW Lua: Restart Language Server** from the Command Palette.
 
 ### JetBrains IDEs
 
 Install **WoW Lua Language Server** from the [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/31581-wow-lua-language-server) (or **Settings → Plugins → Marketplace**, search for "WoW Lua"). Works in any JetBrains IDE 2025.2 or newer; it uses the [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij) plugin as its LSP client, which the Marketplace installs automatically as a dependency. The plugin bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server).
+
+If another Lua plugin is installed, one that runs LuaLS or one like EmmyLua, disable it so its completions and inspections don't duplicate wowlua-ls's: see [Turn off LuaLS](/guide/coming-from-luals#jetbrains-ides).
 
 ### Zed
 
@@ -143,7 +151,7 @@ require('lspconfig').wowlua_ls.setup({})
 ```
 
 ::: tip
-If you also use a general-purpose Lua language server (e.g. lua_ls), you may want to disable it for WoW addon projects to avoid duplicate diagnostics. You can do this by checking for `.wowluarc.json` in your lua_ls config's `root_dir` or using a filetype autocmd.
+If you also use a general-purpose Lua language server (e.g. lua_ls), you may want to disable it for WoW addon projects to avoid duplicate diagnostics. You can do this by checking for `.wowluarc.json` in your lua_ls config's `root_dir` or using a filetype autocmd. [Coming from LuaLS](/guide/coming-from-luals) covers moving your lua_ls settings over.
 :::
 
 ### Other editors
@@ -208,7 +216,7 @@ This tells wowlua-ls:
 - **Target retail and classic**: warn about flavor-specific APIs
 - **Enable nil checking**: report `need-check-nil` warnings (off by default)
 
-See the [Configuration guide](/guide/configuration) for more, and the [Configuration reference](/reference/configuration) for every setting.
+See the [Configuration guide](/guide/configuration) for more, and the [Configuration reference](/reference/configuration) for every setting. wowlua-ls doesn't read LuaLS's `.luarc.json`; [Coming from LuaLS](/guide/coming-from-luals#settings) shows where its common settings go.
 
 ## Adding annotations
 

@@ -2,6 +2,8 @@
 
 wowlua-ls is configured via `.wowluarc.json` files placed in your project directories. No configuration is required to get started. The defaults work for most addons.
 
+wowlua-ls doesn't read LuaLS's `.luarc.json`. [Coming from LuaLS](/guide/coming-from-luals#settings) shows where its common settings go.
+
 ## File placement
 
 Config files are hierarchical, like `.gitignore`. Place one at your workspace root for project-wide settings:

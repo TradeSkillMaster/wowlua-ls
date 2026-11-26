@@ -36,6 +36,8 @@ Full feature list and a complete LuaLS comparison in the [documentation](https:/
 
 ## Install
 
+Switching from LuaLS? Turn it off for your addon so hovers, completions and diagnostics aren't doubled, and move your `.luarc.json` settings to `.wowluarc.json`: see [Coming from LuaLS](https://tradeskillmaster.github.io/wowlua-ls/guide/coming-from-luals).
+
 ### VS Code
 
 Install **wowlua-ls** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls). The extension bundles the language server binary for Windows, macOS and Linux (x64 and Arm) - no separate install needed. On other platforms, build the server and set `wowlua-ls.server.path` in your User settings ([details](https://tradeskillmaster.github.io/wowlua-ls/guide/getting-started#platforms-without-a-bundled-server)).
@@ -116,7 +118,7 @@ Hover (with clickable types), go-to-definition (lists every site when a global o
 
 ### Type system
 
-LuaLS-compatible annotations (`@param`, `@return`, `@class`, `@field`, `@generic`, `@overload`, etc.) plus WoW-specific extensions (`@event`, `@defclass`, `@builds-field`, `@type-narrows`, `@flavor-narrows`, and more). Full type system with unions, intersections, generics, parameterized classes, anonymous table shapes, optionals, lateinit, tuple-union returns, and opaque aliases.
+The LuaLS annotation syntax (`@param`, `@return`, `@class`, `@field`, `@generic`, `@overload`, etc.) plus WoW-specific extensions (`@event`, `@defclass`, `@builds-field`, `@type-narrows`, `@flavor-narrows`, and more). Full type system with unions, intersections, generics, parameterized classes, anonymous table shapes, optionals, lateinit, tuple-union returns, and opaque aliases.
 
 See the [annotation reference](https://tradeskillmaster.github.io/wowlua-ls/reference/annotations) and [diagnostic reference](https://tradeskillmaster.github.io/wowlua-ls/reference/diagnostics).
 

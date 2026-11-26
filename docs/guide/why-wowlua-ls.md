@@ -5,7 +5,7 @@ WoW addon development has a tooling problem. Lua is dynamically typed, WoW's API
 LuaLS is a good general-purpose Lua language server. But it wasn't built for WoW, and it shows. wowlua-ls was built from scratch specifically for WoW addon development, and it's opinionated about what matters.
 
 ::: tip The short version
-Most of what follows works **out of the box, no annotations required**: WoW API stubs, event payloads, XML frames, `.toc` files, mixins, and multi-flavor guards. It reads the same `---@` syntax as LuaLS, so migrating costs you nothing. Skip straight to the [full comparison](#coming-from-luals).
+Most of what follows works **out of the box, no annotations required**: WoW API stubs, event payloads, XML frames, `.toc` files, mixins, and multi-flavor guards. It reads the same `---@` syntax as LuaLS, so most of your annotations carry over, but it isn't a drop-in replacement: [Coming from LuaLS](/guide/coming-from-luals) covers what to change. Skip straight to the [full comparison](#compared-with-luals).
 :::
 
 ## WoW-native, not bolted on
@@ -305,9 +305,9 @@ Exit code is `1` if any diagnostics are found. Drop it straight into your CI pip
 
 wowlua-ls is written in Rust. Workspace scanning is parallel (via rayon). The WoW API stubs are precomputed and compressed, loaded once at startup, shared across all files, never re-parsed. Per-file analysis runs in three phases with a fixpoint resolution loop, so even complex cross-file type chains converge quickly.
 
-## Coming from LuaLS
+## Compared with LuaLS
 
-wowlua-ls uses the same `---@` annotation syntax as LuaLS. Your existing `@param`, `@return`, `@class`, `@field`, `@type`, `@alias`, `@generic`, `@overload`, `@deprecated`, `@nodiscard`, and `@diagnostic` annotations all work. You don't need to rewrite anything.
+wowlua-ls uses the same `---@` annotation syntax as LuaLS, so your `@param`, `@return`, `@class`, `@field`, `@type`, `@alias`, `@generic`, `@overload`, `@deprecated`, `@nodiscard`, and `@diagnostic` annotations carry over. It isn't backwards compatible with LuaLS, though: it doesn't read `.luarc.json`, a few LuaLS annotations have no effect, and its diagnostics have their own names and defaults. [Coming from LuaLS](/guide/coming-from-luals) lists the differences and what to do about each.
 
 What you gain:
 

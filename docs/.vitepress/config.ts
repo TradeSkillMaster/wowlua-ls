@@ -45,6 +45,7 @@ export default defineConfig({
         items: [
           { text: 'Why wowlua-ls', link: '/guide/why-wowlua-ls' },
           { text: 'Getting Started', link: '/guide/getting-started' },
+          { text: 'Coming from LuaLS', link: '/guide/coming-from-luals' },
         ],
       },
       {
