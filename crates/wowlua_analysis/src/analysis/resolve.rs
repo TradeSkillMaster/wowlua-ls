@@ -1549,19 +1549,8 @@ impl<'a> Analysis<'a> {
                 // Only a callee with already-established arity > 1 (from annotations
                 // or multi-expression returns) triggers expansion.
                 let callee_func_idx = self.ir.own_definition(callee_func_idx).unwrap_or(callee_func_idx);
-                let callee_func = self.func(callee_func_idx);
-                let callee_arity = if !callee_func.return_annotations.is_empty() {
-                    callee_func.return_annotations.len()
-                } else {
-                    // Infer from callee's rets
-                    callee_func.rets.iter()
-                        .filter_map(|&s| match &self.sym(s).id {
-                            SymbolIdentifier::FunctionRet(_, idx) => Some(*idx + 1),
-                            _ => None,
-                        })
-                        .max()
-                        .unwrap_or(0)
-                };
+                let callee_arity = self.projected_call_arity(type_source, callee_func_idx)
+                    .unwrap_or_else(|| self.declared_return_arity(callee_func_idx));
 
                 if callee_arity <= 1 { continue; }
 
@@ -1592,11 +1581,7 @@ impl<'a> Analysis<'a> {
 
                 // Propagate callee's return-only overloads to the wrapper so
                 // callers of the wrapper benefit from sibling narrowing.
-                let callee_overloads: Vec<ResolvedOverload> = self.func(callee_func_idx)
-                    .overloads.iter()
-                    .filter(|o| o.is_return_only)
-                    .cloned()
-                    .collect();
+                let callee_overloads = self.call_site_return_overloads(type_source, callee_func_idx);
                 if !callee_overloads.is_empty() {
                     let func_def = self.ir.functions.get_mut(func_id.val()).unwrap();
                     for ovl in callee_overloads {
@@ -1607,6 +1592,95 @@ impl<'a> Analysis<'a> {
             }
         }
         new_pending
+    }
+
+    /// How many values a function returns: its `@return` count, else one past the
+    /// highest slot its `return` statements fill.
+    fn declared_return_arity(&self, func_idx: FunctionIndex) -> usize {
+        let func = self.func(func_idx);
+        if !func.return_annotations.is_empty() {
+            return func.return_annotations.len();
+        }
+        func.rets.iter()
+            .filter_map(|&s| match &self.sym(s).id {
+                SymbolIdentifier::FunctionRet(_, idx) => Some(*idx + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The trailing `returns<F>` projection of `callee` and the function the
+    /// resolved call `call` bound to its `F`, as `(projection slot, F)`. `None`
+    /// when the projection isn't `callee`'s last `@return` (`returns<F>` then
+    /// `@return string` is `return f(), "s"`, which keeps F's first value only),
+    /// is offset (`returns<F, index>`, positioned by a literal argument), or the
+    /// call bound no function to `F`.
+    fn call_projected_function(&self, call: ExprId, callee: FunctionIndex) -> Option<(usize, FunctionIndex)> {
+        let callee_func = self.func(callee);
+        let (&slot, proj) = callee_func.return_projections.iter().max_by_key(|(slot, _)| **slot)?;
+        if slot + 1 < callee_func.return_annotations.len() { return None; }
+        let ProjectionKind::Return(name, None) = proj else { return None };
+        let f_idx = self.ir.call_resolutions.get(&call)?.generic_subs.iter()
+            .find_map(|(generic, bound, _)| match bound {
+                ValueType::Function(Some(f)) if generic == name => Some(*f),
+                _ => None,
+            })?;
+        Some((slot, f_idx))
+    }
+
+    /// How many values the resolved call `call` returns when its callee ends in a
+    /// `returns<F>` projection: the slots before the projection plus every value of
+    /// the `F` this call bound. The callee's `@return` list counts the projection as
+    /// one slot, so a function that only tail-calls it (`return run(f)`) would
+    /// otherwise keep just F's first value. `None` without such a projection
+    /// (`call_projected_function`).
+    fn projected_call_arity(&self, call: ExprId, callee: FunctionIndex) -> Option<usize> {
+        let (slot, f_idx) = self.call_projected_function(call, callee)?;
+        Some(slot + self.declared_return_arity(f_idx))
+    }
+
+    /// `callee`'s return-only overloads as the call `call` returns them, for a
+    /// function that only tail-calls it and takes them on. The generics the call
+    /// bound are substituted, and a case ending in the trailing `returns<F>` — its
+    /// placeholder slot reads `any` — ends instead in every value of the function
+    /// bound to `F`: `pcall(f)`'s `(true, returns<F>) | (false, string)` gives
+    /// `(true, <f's returns>) | (false, string)`.
+    fn call_site_return_overloads(&mut self, call: ExprId, callee: FunctionIndex) -> Vec<ResolvedOverload> {
+        let mut overloads: Vec<ResolvedOverload> = self.func(callee).overloads.iter()
+            .filter(|o| o.is_return_only)
+            .cloned()
+            .collect();
+        if overloads.is_empty() { return overloads; }
+        let subs: HashMap<String, ValueType> = self.ir.call_resolutions.get(&call)
+            .map(|cr| cr.generic_subs.iter().map(|(generic, bound, _)| (generic.clone(), bound.clone())).collect())
+            .unwrap_or_default();
+        let projected = self.call_projected_function(call, callee).and_then(|(slot, f_idx)| {
+            let f = self.func(f_idx);
+            let f_returns = if f.return_annotations.is_empty() {
+                (0..self.declared_return_arity(f_idx))
+                    .map(|k| super::queries::return_type_at_slot(&self.ir, &f.rets, k))
+                    .collect::<Option<Vec<_>>>()?
+            } else {
+                f.return_annotations.clone()
+            };
+            Some((slot, f_returns, f.has_vararg_return))
+        });
+        for ovl in &mut overloads {
+            if let Some((slot, f_returns, f_vararg)) = &projected
+                && ovl.returns.len() == slot + 1
+                && matches!(ovl.returns[*slot], ValueType::Any)
+            {
+                ovl.returns.truncate(*slot);
+                ovl.returns.extend(f_returns.iter().cloned());
+                ovl.has_vararg_tail |= *f_vararg;
+                ovl.returns_raw.clear();
+            }
+            if !subs.is_empty() {
+                ovl.returns = ovl.returns.iter().map(|t| self.substitute_generics_deep(t, &subs)).collect();
+            }
+        }
+        overloads
     }
 
     /// Detect functions whose single return statement re-returns values from a

@@ -48,7 +48,6 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `doc-func-no-function` | Function-level annotation (`@param`, `@return`, etc.) not attached to a function definition |
 | `circle-doc-class` | Circular `@class` inheritance chains |
 | `malformed-annotation` | Unknown or incomplete `---@` annotations, and types nested more than 64 levels deep (read as `any` past that depth) |
-| `multi-return-projection` | `returns<F>` discards extra return values from F |
 | `builds-field-not-self` | `@builds-field` method uses `@return ClassName` instead of `@return self` |
 | `unknown-diag-code` | Unknown code in `@diagnostic` directives |
 | `unknown-cast-variable` | `@cast` of a variable that isn't in scope |

@@ -2026,8 +2026,6 @@ pub struct CallResolution {
     pub expected_args: Vec<ResolvedCallArg>,
     pub generic_subs: Vec<GenericBinding>,
     pub projected_f_idx: Option<FunctionIndex>,
-    pub is_expansion: bool,
-    pub first_arg_range: Option<(u32, u32)>,
     /// For method calls on a parameterized receiver, the substitution of the
     /// receiver class's type params to concrete types (e.g. `{T: boolean}`).
     /// Used by the `param-constraint-mismatch` diagnostic to enforce `@requires`.

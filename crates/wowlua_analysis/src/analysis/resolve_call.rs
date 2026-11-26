@@ -1486,8 +1486,6 @@ impl<'a> Analysis<'a> {
             expected_args: resolved_call_args,
             generic_subs: generic_subs_ir,
             projected_f_idx: None,
-            is_expansion: false,
-            first_arg_range: arg_ranges.first().copied(),
             receiver_param_subs: class_type_param_subs.clone(),
             receiver_table_idx,
             keyof_arg_targets,
@@ -1782,8 +1780,12 @@ impl<'a> Analysis<'a> {
         expr_id: ExprId,
     ) -> Option<ValueType> {
         let last_proj_index = self.func(func_idx).return_projections.keys().max().copied();
+        // Slots past the projection carry F's later values only when the projection
+        // is the last `@return`: `@return returns<F>` then `@return string` is
+        // `return f(), "s"`, where Lua keeps F's first value alone.
         let is_expansion = last_proj_index.is_some_and(|lpi|
             ret_index > lpi
+            && lpi + 1 >= self.func(func_idx).return_annotations.len()
             && !self.func(func_idx).return_projections.contains_key(&ret_index));
         let proj = if is_expansion {
             last_proj_index.and_then(|lpi| self.func(func_idx).return_projections.get(&lpi).cloned())
@@ -1886,7 +1888,6 @@ impl<'a> Analysis<'a> {
                         } else { vt };
                         if let Some(cr) = self.ir.call_resolutions.get_mut(&expr_id) {
                             cr.projected_f_idx = Some(f_idx);
-                            cr.is_expansion = is_expansion;
                         }
                         // Cache generic subs for resolve_overload_narrow to
                         // resolve projections during sibling narrowing.
