@@ -16,6 +16,8 @@ pub struct TocCompletion {
     pub label: String,
     pub detail: Option<String>,
     pub insert_text: Option<String>,
+    /// Byte range the item replaces, when it's wider than the word at the cursor.
+    pub replace_range: Option<(u32, u32)>,
 }
 
 /// Hover at a byte offset in a TOC file.
@@ -150,13 +152,19 @@ pub fn completions_at(doc: &TocDocument, text: &str, offset: u32, toc_dir: Optio
                 Vec::new()
             }
         }
-        Some(TocLine::FilePath { .. }) => {
-            // Complete file paths
-            if let Some(dir) = toc_dir {
-                complete_file_paths(text, offset, dir)
-            } else {
-                Vec::new()
+        Some(TocLine::FilePath { directives, path, path_range, .. }) => {
+            let Some(dir) = toc_dir else {
+                return Vec::new();
+            };
+            // Complete the path the line parsed, from its start to the cursor; on
+            // a line of directives alone, a path starting at the cursor. Never
+            // inside a `[...]` bracket or past the path's end.
+            let (start, end) = if path.is_empty() { (offset, offset) } else { *path_range };
+            let in_bracket = directives.iter().any(|d| d.range.0 < offset && offset < d.range.1);
+            if in_bracket || offset < start || offset > end {
+                return Vec::new();
             }
+            complete_file_paths(text, start, offset, dir, preferred_separator(doc))
         }
         Some(TocLine::Empty { .. }) | None => {
             // On an empty line, offer both header and file completions
@@ -164,7 +172,7 @@ pub fn completions_at(doc: &TocDocument, text: &str, offset: u32, toc_dir: Optio
             if prefix.starts_with("## ") || prefix.starts_with("##") {
                 complete_field_names(doc, "")
             } else if let Some(dir) = toc_dir {
-                complete_file_paths(text, offset, dir)
+                complete_file_paths(text, offset, offset, dir, preferred_separator(doc))
             } else {
                 Vec::new()
             }
@@ -199,6 +207,7 @@ fn complete_field_names(doc: &TocDocument, _prefix: &str) -> Vec<TocCompletion> 
                 label: f.name.to_string(),
                 detail,
                 insert_text: Some(format!("{}: ", f.name)),
+                replace_range: None,
             }
         })
         .collect()
@@ -215,19 +224,20 @@ fn complete_field_values(key: &str) -> Vec<TocCompletion> {
                     label: val.to_string(),
                     detail: Some(desc.to_string()),
                     insert_text: None,
+                    replace_range: None,
                 }
             }).collect()
         }
         TocValueKind::BooleanLike => {
             if key.eq_ignore_ascii_case("DefaultState") {
                 vec![
-                    TocCompletion { label: "enabled".to_string(), detail: None, insert_text: None },
-                    TocCompletion { label: "disabled".to_string(), detail: None, insert_text: None },
+                    TocCompletion { label: "enabled".to_string(), detail: None, insert_text: None, replace_range: None },
+                    TocCompletion { label: "disabled".to_string(), detail: None, insert_text: None, replace_range: None },
                 ]
             } else {
                 vec![
-                    TocCompletion { label: "1".to_string(), detail: Some("Enabled".to_string()), insert_text: None },
-                    TocCompletion { label: "0".to_string(), detail: Some("Disabled".to_string()), insert_text: None },
+                    TocCompletion { label: "1".to_string(), detail: Some("Enabled".to_string()), insert_text: None, replace_range: None },
+                    TocCompletion { label: "0".to_string(), detail: Some("Disabled".to_string()), insert_text: None, replace_range: None },
                 ]
             }
         }
@@ -235,30 +245,37 @@ fn complete_field_values(key: &str) -> Vec<TocCompletion> {
     }
 }
 
-fn complete_file_paths(text: &str, offset: u32, toc_dir: &Path) -> Vec<TocCompletion> {
-    // Get the partial path typed so far on this line
-    let partial = line_text_at_offset(text, offset);
-    // Strip any directive prefix
-    let path_part = if partial.starts_with('[') {
-        if let Some(close) = partial.find(']') {
-            &partial[close + 1..]
-        } else {
-            partial
+/// The separator a completed path gets when the line has none typed yet: the
+/// one most of the TOC's file lines use, else `\` (WoW accepts either).
+fn preferred_separator(doc: &TocDocument) -> char {
+    let (mut forward, mut back) = (0usize, 0usize);
+    for line in &doc.lines {
+        if let TocLine::FilePath { path, .. } = line {
+            forward += usize::from(path.contains('/'));
+            back += usize::from(path.contains('\\'));
         }
-    } else {
-        partial
-    };
+    }
+    if forward > back { '/' } else { '\\' }
+}
 
-    // Determine which subdirectory to list
-    let (search_dir, prefix) = if let Some(last_slash) = path_part.rfind('/') {
-        let dir_part = &path_part[..last_slash];
-        (toc_dir.join(dir_part), format!("{}/", dir_part))
-    } else if let Some(last_slash) = path_part.rfind('\\') {
-        let dir_part = &path_part[..last_slash];
-        (toc_dir.join(dir_part), format!("{}/", dir_part))
-    } else {
-        (toc_dir.to_path_buf(), String::new())
+/// Path completions for the path typed at `path_start..offset`.
+fn complete_file_paths(text: &str, path_start: u32, offset: u32, toc_dir: &Path, default_separator: char) -> Vec<TocCompletion> {
+    let Some(path_part) = text.get(path_start as usize..offset as usize) else {
+        return Vec::new();
     };
+    // Each item replaces the whole typed path, not just the word at the cursor
+    // (which stops at a separator), so accepting `Libs/Util.lua` after `Libs/`
+    // doesn't leave `Libs/Libs/Util.lua`.
+    let replace_range = Some((path_start, offset));
+
+    // Keep the directory as typed and continue with the separator typed last.
+    // Lookup reads either separator: `\` isn't one on Unix. It stays in the TOC's
+    // folder: a leading separator would make the joined path the filesystem root.
+    let (dir_part, separator) = match path_part.rfind(['/', '\\']) {
+        Some(i) => (&path_part[..=i], char::from(path_part.as_bytes()[i])),
+        None => ("", default_separator),
+    };
+    let search_dir = toc_dir.join(dir_part.replace('\\', "/").trim_start_matches('/'));
 
     let Ok(entries) = std::fs::read_dir(&search_dir) else {
         return Vec::new();
@@ -271,17 +288,19 @@ fn complete_file_paths(text: &str, offset: u32, toc_dir: &Path) -> Vec<TocComple
 
         if entry.path().is_dir() {
             completions.push(TocCompletion {
-                label: format!("{}{}/", prefix, name),
+                label: format!("{dir_part}{name}{separator}"),
                 detail: Some("Directory".to_string()),
-                insert_text: Some(format!("{}{}/", prefix, name)),
+                insert_text: None,
+                replace_range,
             });
         } else {
             let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             if ext == "lua" || ext == "xml" {
                 completions.push(TocCompletion {
-                    label: format!("{}{}", prefix, name),
+                    label: format!("{dir_part}{name}"),
                     detail: Some(format!(".{} file", ext)),
                     insert_text: None,
+                    replace_range,
                 });
             }
         }
@@ -376,6 +395,141 @@ mod tests {
         let doc = parse_toc("## Interface: 110002\nCore/Init.lua\n");
         let hover = hover_at(&doc, 25).unwrap(); // in "Core/Init.lua"
         assert!(hover.type_str.contains("Core/Init.lua"));
+    }
+
+    /// A TOC directory holding `Core.lua`, `Libs/Util.lua`, `Libs/notes.txt` and
+    /// `Libs/LibThing-1.0/LibThing.lua`, removed on drop.
+    struct PathFixture(PathBuf);
+
+    impl PathFixture {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("wowlua_toc_paths_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("Libs/LibThing-1.0")).unwrap();
+            for file in ["Core.lua", "Libs/Util.lua", "Libs/notes.txt", "Libs/LibThing-1.0/LibThing.lua"] {
+                std::fs::write(root.join(file), "").unwrap();
+            }
+            PathFixture(root)
+        }
+
+        /// The path completions for `text` with the cursor at `|`.
+        fn complete(&self, text: &str) -> (String, Vec<TocCompletion>) {
+            let offset = text.find('|').unwrap();
+            let text = text.replacen('|', "", 1);
+            let completions = completions_at(&parse_toc(&text), &text, offset as u32, Some(&self.0));
+            (text, completions)
+        }
+
+        fn labels(&self, text: &str) -> Vec<String> {
+            self.complete(text).1.into_iter().map(|c| c.label).collect()
+        }
+
+        /// The text after accepting the item labeled `label` at `|`.
+        fn accept(&self, text: &str, label: &str) -> String {
+            let (mut text, completions) = self.complete(text);
+            let item = completions.iter().find(|c| c.label == label).unwrap_or_else(|| panic!("no {label} in {completions:?}"));
+            let (start, end) = item.replace_range.expect("a path item replaces the typed path");
+            text.replace_range(start as usize..end as usize, item.insert_text.as_deref().unwrap_or(&item.label));
+            text
+        }
+    }
+
+    impl Drop for PathFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn path_completions_keep_the_typed_separator() {
+        let dir = PathFixture::new("typed");
+        assert_eq!(dir.labels("Libs\\|"), ["Libs\\LibThing-1.0\\", "Libs\\Util.lua"]);
+        assert_eq!(dir.labels("Libs/|"), ["Libs/LibThing-1.0/", "Libs/Util.lua"]);
+        // The directory stays as typed; new segments follow the last separator.
+        assert_eq!(dir.labels("Libs\\LibThing-1.0/|"), ["Libs\\LibThing-1.0/LibThing.lua"]);
+        assert_eq!(dir.labels("Libs/LibThing-1.0\\|"), ["Libs/LibThing-1.0\\LibThing.lua"]);
+    }
+
+    #[test]
+    fn root_path_completions_use_the_files_separator() {
+        let dir = PathFixture::new("root");
+        // Nothing to go by: WoW's own `\`.
+        assert_eq!(dir.labels("|"), ["Core.lua", "Libs\\"]);
+        assert_eq!(dir.labels("## Title: Addon\n|"), ["Core.lua", "Libs\\"]);
+        // The separator most file lines use; a tie keeps `\`.
+        assert_eq!(dir.labels("A/One.lua\nB/C/Two.lua\nD\\Three.lua\n|"), ["Core.lua", "Libs/"]);
+        assert_eq!(dir.labels("A/One.lua\nD\\Three.lua\n|"), ["Core.lua", "Libs\\"]);
+        assert_eq!(dir.labels("|\nA/One.lua\n"), ["Core.lua", "Libs/"]);
+    }
+
+    /// Accepting an item replaces the whole typed path. Clients replace only the
+    /// word at the cursor otherwise, which stops at a separator, so `Libs/Ut`
+    /// became `Libs/Libs/Util.lua`.
+    #[test]
+    fn accepting_a_path_completion_replaces_the_typed_path() {
+        let dir = PathFixture::new("accept");
+        assert_eq!(dir.accept("Libs/Ut|", "Libs/Util.lua"), "Libs/Util.lua");
+        assert_eq!(dir.accept("Libs\\|", "Libs\\LibThing-1.0\\"), "Libs\\LibThing-1.0\\");
+        assert_eq!(dir.accept("Co|", "Core.lua"), "Core.lua");
+        assert_eq!(dir.accept("|", "Libs\\"), "Libs\\");
+        // Absolute offsets on a later line, with the lines around it untouched.
+        assert_eq!(
+            dir.accept("## Title: Addon\nLibs/Ut|\nCore.lua\n", "Libs/Util.lua"),
+            "## Title: Addon\nLibs/Util.lua\nCore.lua\n",
+        );
+    }
+
+    /// The path is the one the line parsed: whitespace and `[Directive]` brackets
+    /// around it don't reach the lookup, and accepting an item keeps them.
+    #[test]
+    fn path_completions_complete_the_parsed_path() {
+        let dir = PathFixture::new("directives");
+        assert_eq!(dir.labels("[AllowLoad Game]Libs/|"), ["Libs/LibThing-1.0/", "Libs/Util.lua"]);
+        assert_eq!(
+            dir.accept("  [AllowLoad Game] [Family]Libs\\U|", "Libs\\Util.lua"),
+            "  [AllowLoad Game] [Family]Libs\\Util.lua",
+        );
+        assert_eq!(
+            dir.accept("Libs/Ut| [AllowLoad Game]", "Libs/Util.lua"),
+            "Libs/Util.lua [AllowLoad Game]",
+        );
+        // A line of directives alone: a path starts at the cursor.
+        assert_eq!(dir.labels("[AllowLoad Game]|"), ["Core.lua", "Libs\\"]);
+        assert_eq!(dir.accept("[AllowLoad Game] |", "Core.lua"), "[AllowLoad Game] Core.lua");
+    }
+
+    /// A cursor inside a bracket, or before or after the path, isn't typing the
+    /// path: an item accepted there would land in the directive or the path.
+    #[test]
+    fn path_completions_need_the_cursor_in_the_path() {
+        let dir = PathFixture::new("outside");
+        for text in [
+            "|[AllowLoad Game]Libs/Util.lua",
+            "[AllowLo|ad Game]Libs/",
+            "[AllowLoad Game|]",
+            "Libs/Util.lua [AllowLoad Game]|",
+            "Libs/Util.lua |",
+            "Libs\\[Fam|ily]\\",
+        ] {
+            assert_eq!(dir.labels(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn path_completions_for_a_missing_directory_are_empty() {
+        let dir = PathFixture::new("missing");
+        assert!(dir.labels("Nowhere/|").is_empty());
+    }
+
+    /// A leading separator still lists the TOC's folder, not the filesystem root
+    /// that joining a rooted path onto it would give.
+    #[test]
+    fn path_completions_with_a_leading_separator_stay_in_the_toc_folder() {
+        let dir = PathFixture::new("rooted");
+        assert_eq!(dir.labels("/|"), ["/Core.lua", "/Libs/"]);
+        assert_eq!(dir.labels("\\|"), ["\\Core.lua", "\\Libs\\"]);
+        assert_eq!(dir.labels("\\Libs\\|"), ["\\Libs\\LibThing-1.0\\", "\\Libs\\Util.lua"]);
+        assert_eq!(dir.labels("//Libs/|"), ["//Libs/LibThing-1.0/", "//Libs/Util.lua"]);
     }
 
     #[test]

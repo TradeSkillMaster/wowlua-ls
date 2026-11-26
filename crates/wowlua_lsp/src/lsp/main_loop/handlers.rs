@@ -656,11 +656,22 @@ pub(super) fn handle_request(
                     let toc_dir = uri_to_abs_path(&uri).and_then(|p| p.parent().map(|pp| pp.to_path_buf()));
                     let items: Vec<lsp_types::CompletionItem> = with_toc_doc_at_position(documents, &uri, position, |toc, text, offset| {
                         let comps = crate::toc::queries::completions_at(toc, text, offset, toc_dir.as_deref());
+                        let numbers = crate::lsp::SafeLinePositions::new(text);
                         Some(comps.into_iter().map(|c| {
+                            let text_edit = c.replace_range.map(|(start, end)| {
+                                lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                                    range: Range {
+                                        start: numbers.lsp_position(start as usize, use_utf8()),
+                                        end: numbers.lsp_position(end as usize, use_utf8()),
+                                    },
+                                    new_text: c.insert_text.clone().unwrap_or_else(|| c.label.clone()),
+                                })
+                            });
                             lsp_types::CompletionItem {
                                 label: c.label,
                                 detail: c.detail,
                                 insert_text: c.insert_text,
+                                text_edit,
                                 kind: Some(lsp_types::CompletionItemKind::PROPERTY),
                                 ..Default::default()
                             }

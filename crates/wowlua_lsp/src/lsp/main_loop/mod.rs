@@ -6924,6 +6924,44 @@ end
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A TOC path completion carries a `textEdit` over the whole typed path (past
+    /// the directive brackets), not just the word at the cursor, which a client
+    /// would end at the separator and so repeat the directory.
+    #[test]
+    fn toc_path_completion_edits_the_typed_path() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_toc_path_completion_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Libs")).unwrap();
+        std::fs::write(tmp.join("Libs/Util.lua"), "").unwrap();
+        let toc = tmp.join("Addon.toc");
+        let text = "## Title: Addon\n[AllowLoad Game]Libs/Ut\n";
+        std::fs::write(&toc, text).unwrap();
+
+        let mut ws = build_ws_for_dir(&tmp);
+        let uri = abs_path_to_uri(&toc).unwrap();
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        documents.insert(uri.to_string(), Document {
+            text: text.to_string(), pending_text: None, analysis: None, tree: None,
+            toc: Some(crate::toc::parse_toc(text)), plugin_diags: Vec::new(), dirty: false,
+            ws_generation: ws.ws_generation, pending_line_delta: None,
+            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+        });
+
+        let result = request_result(&mut documents, &mut ws, "textDocument/completion", serde_json::json!({
+            "textDocument": { "uri": uri.to_string() },
+            "position": { "line": 1, "character": 23 },
+        }));
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["label"], "Libs/Util.lua");
+        assert_eq!(items[0]["textEdit"], serde_json::json!({
+            "range": { "start": { "line": 1, "character": 16 }, "end": { "line": 1, "character": 23 } },
+            "newText": "Libs/Util.lua",
+        }));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// A rescan that makes an open document ignored clears what a push-only client
     /// was last sent for it (a pull client re-pulls and gets an empty report).
     #[test]

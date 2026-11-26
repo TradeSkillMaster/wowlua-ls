@@ -10,7 +10,7 @@ With TOC support enabled, you get:
 
 - **Syntax highlighting**: Header keys, values, comments, directives, and file paths are colorized
 - **Hover documentation**: Hover any standard field name to see what it does, or hover an Interface version to see which expansion it maps to
-- **Completions**: Type `## ` and get suggestions for all standard fields; type a value and get context-aware options (game types, boolean values, file paths)
+- **Completions**: Type `## ` and get suggestions for all standard fields; type a value and get context-aware options (game types, boolean values, file paths). File paths continue with the separator you typed (`\` or `/`); before you've typed one, they use the one most of the TOC's file lines use, or `\`
 - **Go-to-definition**: Click a file path to jump directly to that `.lua` or `.xml` file
 - **Diagnostics**: Catch common mistakes before you reload your addon
 
