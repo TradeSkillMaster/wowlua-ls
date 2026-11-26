@@ -701,7 +701,7 @@ impl AnalysisResult {
     /// what the receiver's other members say, and whether the receiver (but its
     /// `nil`) is an intersection. `None` for ordinary class/record fields
     /// (handled by the table-index field-chain path).
-    fn shape_field_hover_at(&self, offset: u32) -> Option<(String, ValueType, bool)> {
+    pub(super) fn shape_field_hover_at(&self, offset: u32) -> Option<(String, ValueType, bool)> {
         for (eid, expr) in self.ir.field_access_exprs_at(offset) {
             let Expr::FieldAccess { table, field, .. } = expr else { continue };
             let Some(recv) = self.resolve_expr_type(*table).map(|t| t.into_strip_opaque()) else { continue };

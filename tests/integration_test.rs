@@ -2635,6 +2635,12 @@ fn slot_frames_crossfile() {
         "tests/slot-frames/slider_user.lua",
         "tests/slot-frames/button.lua",
         "tests/slot-frames/gear.lua",
+        "tests/slot-frames/castbar_core.lua",
+        "tests/slot-frames/castbar_frames.lua",
+        "tests/slot-frames/castbar_hide.lua",
+        "tests/slot-frames/castbar_user.lua",
+        "tests/slot-frames/options_main.lua",
+        "tests/slot-frames/options_user.lua",
     ] {
         run_annotation_tests(&TestConfig {
             lua_file,
@@ -2649,6 +2655,24 @@ fn slot_frames_crossfile() {
         .expect("run crossfile-types");
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(report.contains(", 0 of which disagree"), "{report}");
+}
+
+// A frame a function body creates by name, which writes a member through its
+// local that another file clears: the creating file keeps reading its own writes
+// (the other file's lone `nil` says nothing, as for a plain global's field), and
+// the clearing file reads what the creating file writes there.
+#[test]
+fn slot_frame_clear_crossfile() {
+    for lua_file in [
+        "tests/slot-frame-clear/binding_frame.lua",
+        "tests/slot-frame-clear/binding_reset.lua",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: true,
+            scan_dir: Some("tests/slot-frame-clear"),
+        });
+    }
 }
 
 // Entries of constructors — a `@class` instance a function builds with

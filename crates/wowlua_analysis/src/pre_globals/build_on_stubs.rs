@@ -1902,6 +1902,7 @@ impl<'a> BuildOnStubsContext<'a> {
             deferred_slot_globals,
             call_global_instances,
             slot_table_paths: Default::default(),
+            call_instance_tables: Default::default(),
             document_overrides: Default::default(),
             source_texts: Default::default(),
             project_configs: None,

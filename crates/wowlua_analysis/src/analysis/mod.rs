@@ -896,6 +896,11 @@ pub struct Ir {
     /// (`R.f = Call()` + `function R.f:m()`), by that call. See
     /// [`Self::call_object_table`].
     pub call_objects: HashMap<ExprId, TableIndex>,
+    /// The table holding what files write on the global a call creates by name
+    /// (`PreResolvedGlobals::call_global_instances`), by that call: the call's
+    /// object is the global's, so a local it initializes reads those members as
+    /// the global does (`deferred::with_instance_table`).
+    pub created_global_instances: HashMap<ExprId, TableIndex>,
     /// What a read of a generic class's field binds the class's params to, by the
     /// read (`box.value` with `---@type Box<number>` and `---@field value T`:
     /// `number`; `bind_field_class_params`). The query-side resolver reads it,
@@ -2799,6 +2804,58 @@ impl Ir {
     /// `keep_call_field_methods`).
     pub fn is_call_object_members(&self, idx: TableIndex) -> bool {
         idx.is_external() && self.table(idx).placeholder
+    }
+
+    /// Whether `ty` says no more than "a table" (`table`, an empty shape, or another
+    /// file's table with nothing in it here), which a read of a field through an
+    /// intersection drops beside a member's specific table: the dual of
+    /// `make_union`'s `table | T → table`. A table of this file isn't, empty or
+    /// not: what the file writes into it after the fixpoint reaches the read
+    /// through it.
+    pub fn is_generic_table(&self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Table(None) => true,
+            ValueType::TableShape(shape) => shape.fields.is_empty() && shape.value_type.is_none() && shape.key_type.is_none(),
+            ValueType::Table(Some(idx)) => idx.is_external()
+                && self.table(*idx).is_shapeless()
+                && self.overlay_fields.get(idx).is_none_or(|fields| fields.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// `field_types`, what the members of an intersection read for a field, without
+    /// the generic tables ([`Self::is_generic_table`]) when a specific one is there.
+    pub fn narrow_intersection_field_types(&self, field_types: &mut Vec<ValueType>) {
+        let specific = |t: &ValueType| matches!(t, ValueType::Table(Some(_)) | ValueType::TableShape(_)) && !self.is_generic_table(t);
+        if field_types.iter().any(specific) && field_types.iter().any(|t| self.is_generic_table(t)) {
+            field_types.retain(|t| !self.is_generic_table(t));
+        }
+    }
+
+    /// `tables`, the members a read of `field` looks in, without the table of what
+    /// files write on a global a call creates (`deferred::with_instance_table`)
+    /// where another member types the field: an author's `@field` or `---@type` on
+    /// its class or an ancestor, as it does any slot, or anything at all while no
+    /// other file's write types the instance's here (its existence `any`, or the
+    /// table the build makes to hold deeper writes, which say nothing of its
+    /// value). While a write of this file through a frame local is still to land
+    /// (`pending`), the read waits for it, the instance's included. The instance
+    /// holds the members the call's type doesn't.
+    pub fn without_shadowed_instances(&self, tables: Vec<TableIndex>, field: &str, pending: bool) -> Vec<TableIndex> {
+        if !tables.iter().any(|&t| self.ext.is_call_global_instance(t)) {
+            return tables;
+        }
+        let others = || tables.iter().copied().filter(|&t| !self.ext.is_call_global_instance(t));
+        let declared_on = |t: TableIndex| self.table(t).fields.get(field)
+            .is_some_and(|fi| fi.annotation.is_some() && !fi.scan_inferred());
+        let declared = others().any(|t| declared_on(t) || self.table(t).parent_classes.iter().any(|&p| declared_on(p)));
+        let held = declared || pending || others().any(|t| self.get_field(t, field).is_some());
+        if !held {
+            return tables;
+        }
+        let typed_here = |t: TableIndex| self.overlay_fields.get(&t).is_some_and(|fields| fields.contains_key(field));
+        let shadowed = |t: TableIndex| self.ext.is_call_global_instance(t) && (declared || pending || !typed_here(t));
+        tables.iter().copied().filter(|&t| !shadowed(t)).collect()
     }
 
     /// A scan-fabricated bare `table` placeholder that is never an authoritative
@@ -4939,6 +4996,7 @@ impl<'a> Analysis<'a> {
                 annotated_targets: HashSet::default(),
                 field_write_targets: Vec::new(),
                 call_objects: HashMap::default(),
+                created_global_instances: HashMap::default(),
                 bound_field_reads: HashMap::default(),
                 bound_field_type_args: HashMap::default(),
                 narrowed_calls: HashMap::default(),

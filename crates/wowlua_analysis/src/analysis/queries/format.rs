@@ -391,6 +391,7 @@ fn resolve_expr_type_uncleared(
                 _ if !field_types.is_empty() => Vec::new(),
                 _ => return None,
             };
+            let table_indices = ir.without_shadowed_instances(table_indices, &field, false);
             // Try each table in the union for the field, including parent classes
             for &idx in &table_indices {
                 if let Some(fi) = ir.get_field(idx, &field) {
@@ -473,11 +474,8 @@ fn resolve_expr_type_uncleared(
                 return ir.explicit_map_value_type(&table_indices);
             }
             // An intersection narrows across members, as in `resolve_field_access`.
-            if matches!(table_type, ValueType::Intersection(_))
-                && field_types.iter().any(|t| matches!(t, ValueType::Table(Some(_)) | ValueType::TableShape(_)))
-                && field_types.iter().any(|t| matches!(t, ValueType::Table(None)))
-            {
-                field_types.retain(|t| !matches!(t, ValueType::Table(None)));
+            if matches!(table_type, ValueType::Intersection(_)) {
+                ir.narrow_intersection_field_types(&mut field_types);
             }
             Some(ValueType::make_union(field_types))
         }
@@ -1472,6 +1470,11 @@ impl AnalysisResult {
                 // subclass's inherited ones, which follow the subclass's own.
                 let (mut ordered, ancestors): (Vec<TableIndex>, Vec<TableIndex>) = table_indices.iter().partition(|&&idx| !subclassed(idx));
                 ordered.extend(ancestors);
+                // What files write on a global a call creates lists after the call's
+                // own members, adding the ones those lack.
+                let (mut ordered, instances): (Vec<TableIndex>, Vec<TableIndex>) =
+                    ordered.into_iter().partition(|&idx| !self.ir.ext.is_call_global_instance(idx));
+                ordered.extend(instances);
                 let fields = self.collect_accessible_fields(&ordered, viewers);
                 if fields.is_empty() {
                     return header;
@@ -1924,8 +1927,10 @@ impl AnalysisResult {
             }
             ValueType::Intersection(types) => {
                 // The table holding what files define or write through a call's
-                // object (`keep_call_field_methods`) shows as the object.
-                let call_object = |t: &&ValueType| matches!(t, ValueType::Table(Some(idx)) if self.ir.is_call_object_members(*idx));
+                // object (`keep_call_field_methods`), or on a global a call creates
+                // (`deferred::with_instance_table`), shows as the object.
+                let call_object = |t: &&ValueType| matches!(t, ValueType::Table(Some(idx))
+                    if self.ir.is_call_object_members(*idx) || self.ir.ext.is_call_global_instance(*idx));
                 let shown: Vec<&ValueType> = types.iter().filter(|t| !call_object(t)).collect();
                 let shown = if shown.is_empty() { types.iter().collect() } else { shown };
                 let parts: Vec<String> = shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)).collect();
@@ -2069,7 +2074,9 @@ impl AnalysisResult {
     pub(super) fn format_function_shape(&self, shape: &crate::types::FunctionShape, depth: usize) -> String {
         let mut all_args: Vec<String> = shape.params.iter().map(|p| {
             let suffix = if p.optional { "?" } else { "" };
-            let type_str = self.format_value_type_depth(&p.ty, depth + 1);
+            // A receiver collapses as its definition shows it (`format_function_value`).
+            let param_depth = if p.name == "self" && depth > 0 { depth.max(5) } else { depth + 1 };
+            let type_str = self.format_value_type_depth(&p.ty, param_depth);
             format!("{}{}: {}", p.name, suffix, type_str)
         }).collect();
         if shape.is_vararg {

@@ -660,6 +660,45 @@ Open, of this round's rule:
   file as in others, only the constructor's elements: the harvest adds element writes to
   records, not maps (`with_dynamic_elements`).
 
+## Slice 1 follow-up (2026-11-23): globals a call creates, through locals
+
+A global a call creates by name (`local f = CreateFrame("Frame", "Name")`) is one object
+with the local the call initializes (ARCHITECTURE.md, "Namespace and global table field
+slots"): the creating call's value holds the table of what other files write on the
+global (`Ir::created_global_instances`), so the local reads those members as the global
+does, in every file. Discovery: a file-level `local X = _G.Name` / `_G["Name"]` is a global
+alias like `local X = Name`, and a function defined through any alias (`function X:m()`),
+with `self.f = v` in it, writes the global's field (`ForeignField`); a definition is a write
+of its field at file level too. The instance yields to the call's declared members
+(`@field`), to anything while no other file's write types its field, and to this file's
+writes through a frame local while they are still to land; those writes never land on it.
+What the creating file writes through its local still crosses on the call-global harvest's
+carried shape, not as slots (making them slots turned the file's own records into the
+union's bare `table`), and the harvest takes the call's type without the instance.
+
+Gate against main: `check` −18 `undefined-field` in ClassicCastbars (methods another file
+defines through `local X = _G.X`, read through the creating local), nothing else.
+`crossfile-types`: ClassicCastbars 2 → 1, DeadlyBossMods 13 → 11 (slice 4's discovery item
+`DBM_GUI_OptionsFrame.{SetCollapsed, ScheduleAutoUncollapse}`), UtilityHub 12 → 11,
+TestProject 10 → 13; the rest unchanged. `dump-types`: no hover typed on main is untyped,
+27 gain a type. Analyses: Auctionator 340 → 346 (343 files), ClassicCastbars 11 → 16 (59),
+TSM 539 → 538, the rest unchanged; `check` times unchanged (TSM 3.4–3.5 s, DeadlyBossMods
+3.7–4.1 s, Auctionator 1.8–2.8 s on both). The stub blob regenerates byte-identical.
+
+Open, by cause:
+- Newly visible, the creating file's accesses now keyed by the global's path: a member
+  it writes and another file clears reads as for a plain global's field (`[optional in
+  some files]`: TestProject `MacroToolkitBindingFrame.selected`,
+  `MacroToolkitFrame.selectedMacro`); `MacroToolkitFrame.textChanged` and
+  ClassicCastbars `db` differ where files write the member through values discovery
+  can't follow (`MTF = MT:CreateMTFrame()`) or through brackets.
+- A global named like the `@class` its local declares (`---@class X` on `local f =
+  CreateFrame("Frame", "X")`) is that class's: what other files write there exists on the
+  class untyped, as on main.
+- Writes another file makes by name at file level (`Name.x = v`, `function Name:m()` in a
+  file other than the creating one) make the global a table of its own, losing the call's
+  type, as on main (none in the corpus outside a test mock).
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

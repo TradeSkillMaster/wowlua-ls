@@ -581,8 +581,9 @@ fn expand_field_alias(names: &mut Vec<String>, aliases: &FieldAliases, offset: u
 }
 
 /// Locals bound once in the whole file, at file level, to a global (`local MT =
-/// MyAddon`), never reassigned: the global, and the offset of the declaration. A
-/// field written through one is the global's (`ExternalGlobalKind::ForeignField`).
+/// MyAddon`, `local MT = _G.MyAddon`), never reassigned: the global, and the
+/// offset of the declaration. A field written or a function defined through one
+/// is the global's (`ExternalGlobalKind::ForeignField`).
 type GlobalAliases = HashMap<String, (String, u32)>;
 
 fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals: &HashSet<String>) -> GlobalAliases {
@@ -594,14 +595,30 @@ fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals
         if ident.has_non_string_bracket_in_chain() || ident.has_prefix_expr_base() {
             return None;
         }
-        let [global]: [String; 1] = ident.names().try_into().ok()?;
-        (global == *name || !locals.contains(&global))
-            .then(|| (name.clone(), global, u32::from(assign.syntax().text_range().start())))
+        let global = match ident.names().as_slice() {
+            [global] if global == name || !locals.contains(global) => global.clone(),
+            // `_G.X` / `_G["X"]` is the global whatever the file's locals are.
+            [g, global] if g == "_G" && !locals.contains(g) => global.clone(),
+            _ => return None,
+        };
+        Some((name.clone(), global, u32::from(assign.syntax().text_range().start())))
     }).collect();
     let mut aliases = GlobalAliases::default();
     if candidates.is_empty() {
         return aliases;
     }
+    let bindings = name_bindings(root);
+    for (name, global, offset) in candidates {
+        if bindings.get(&name) == Some(&1) {
+            aliases.insert(name, (global, offset));
+        }
+    }
+    aliases
+}
+
+/// How many times the file binds each name, anywhere: a `local`, a parameter or
+/// loop variable, a `local function`, or an assignment of the bare name.
+fn name_bindings(root: &SyntaxNode<'_>) -> HashMap<String, usize> {
     let mut bindings: HashMap<String, usize> = HashMap::default();
     for node in root.descendants() {
         let reassigned: Vec<String> = Assign::cast(node).and_then(|assign| assign.variable_list())
@@ -614,12 +631,7 @@ fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals
             *bindings.entry(name).or_default() += 1;
         }
     }
-    for (name, global, offset) in candidates {
-        if bindings.get(&name) == Some(&1) {
-            aliases.insert(name, (global, offset));
-        }
-    }
-    aliases
+    bindings
 }
 
 /// The global a field write rooted at `root` at `offset` writes through a global
@@ -629,9 +641,10 @@ fn aliased_global<'g>(aliases: &'g GlobalAliases, root: &str, offset: u32) -> Op
 }
 
 /// The existence-only write of the field `names` (root first) through a global
-/// another file may build (`ExternalGlobalKind::ForeignField`), at `assign`.
-fn foreign_field_global(names: &[String], assign: &Assign<'_>, ident: &crate::ast::Identifier<'_>, in_function: bool, source_path: Option<std::path::PathBuf>) -> ExternalGlobal {
-    let range = assign.syntax().text_range();
+/// another file may build (`ExternalGlobalKind::ForeignField`), at `stmt` (the
+/// assignment, or the function definition defining the field).
+fn foreign_field_global(names: &[String], stmt: SyntaxNode<'_>, ident: &crate::ast::Identifier<'_>, in_function: bool, source_path: Option<std::path::PathBuf>) -> ExternalGlobal {
+    let range = stmt.text_range();
     let (name_start, name_end) = ident.syntax().descendants_with_tokens()
         .filter_map(|c| match c {
             NodeOrToken::Token(t) if t.kind() == SyntaxKind::Name => {
@@ -2272,6 +2285,18 @@ pub fn scan_file_globals_with_synth(
                         let method_name = &names[names.len() - 1];
                         let intermediates: Vec<String> = names[1..names.len()-1].to_vec();
                         let func_offset: u32 = func.syntax().text_range().start().into();
+                        // Through a local bound to a global (`local MT = _G.MyAddon`):
+                        // the global's field, typed by the file's analysis (a slot).
+                        if let Some(global) = aliased_global(&global_alias_roots, root_name, func_offset)
+                            && !renamed_local(root_name)
+                        {
+                            if let Some(ident) = func.identifier().filter(|ident| !ident.has_non_string_bracket_in_chain()) {
+                                let mut names = names.clone();
+                                names[0] = global.to_string();
+                                globals.push(foreign_field_global(&names, func.syntax(), &ident, false, owned_path.clone()));
+                            }
+                            continue;
+                        }
                         if unrouted_local(root_name, func_offset) {
                             continue;
                         }
@@ -2566,7 +2591,7 @@ pub fn scan_file_globals_with_synth(
                                 }
                                 let mut names = names.clone();
                                 names[0] = global.to_string();
-                                globals.push(foreign_field_global(&names, assign, &idents[0], false, owned_path.clone()));
+                                globals.push(foreign_field_global(&names, assign.syntax(), &idents[0], false, owned_path.clone()));
                                 continue;
                             }
                             if unrouted_local(root_name, assign_offset) {
@@ -3195,6 +3220,21 @@ pub fn scan_file_globals_with_synth(
                     // so skip it rather than misattribute. A function-scoped local
                     // can't be a cross-file mixin table either.
                     let locals = all_local_names.get_or_insert_with(|| collect_all_local_names(&root));
+                    // A method defined through a local bound to a global
+                    // (`local MT = _G.MyAddon`, `function MT:m()`): `self` is the
+                    // global, whose field this is, as written through the local.
+                    if func_names.len() == 2
+                        && !class_vars.contains_key(&receiver)
+                        && !local_type_vars.contains_key(&receiver)
+                        && let Some(global) = aliased_global(&global_alias_roots, &receiver, u32::from(func_ident.syntax().text_range().start()))
+                    {
+                        if !ident.has_non_string_bracket_in_chain() {
+                            let mut names = names.clone();
+                            names[0] = global.to_string();
+                            globals.push(foreign_field_global(&names, assign.syntax(), ident, in_function, owned_path.clone()));
+                        }
+                        continue;
+                    }
                     if locals.contains(&receiver) {
                         // A local table the file exports (`ns.Viewer = Viewer`): its
                         // methods are the export's (`push_exported_methods`), and so are
@@ -3208,7 +3248,7 @@ pub fn scan_file_globals_with_synth(
                                 let mut export_names = vec![export.owner.clone()];
                                 export_names.extend(export.path.iter().cloned());
                                 export_names.extend(names[1..].iter().cloned());
-                                globals.push(foreign_field_global(&export_names, &assign, ident, in_function, owned_path.clone()));
+                                globals.push(foreign_field_global(&export_names, assign.syntax(), ident, in_function, owned_path.clone()));
                             }
                         }
                         continue;
@@ -3281,7 +3321,7 @@ pub fn scan_file_globals_with_synth(
                 }
                 let mut names = names.clone();
                 names[0] = canonical_name;
-                globals.push(foreign_field_global(&names, &assign, ident, in_function, owned_path.clone()));
+                globals.push(foreign_field_global(&names, assign.syntax(), ident, in_function, owned_path.clone()));
                 continue;
             }
             let existence_kind = match rhs_exprs.get(target_idx) {

@@ -564,6 +564,10 @@ pub struct PreResolvedGlobals {
     /// on the first slot harvest. Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     slot_table_paths: std::sync::OnceLock<crate::analysis::queries::TablePaths>,
+    /// The tables of [`Self::call_global_instances`], computed on first use.
+    /// Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    call_instance_tables: std::sync::OnceLock<HashSet<TableIndex>>,
     /// In-memory document content for files the editor has open. When set,
     /// the deferred harvester reads from here instead of disk, so unsaved
     /// edits are picked up immediately. The LSP layer owns the map (updated on
@@ -3731,6 +3735,7 @@ impl BuildContext {
             deferred_slot_globals: HashMap::default(),
             call_global_instances: HashMap::default(),
             slot_table_paths: Default::default(),
+            call_instance_tables: Default::default(),
             document_overrides: Default::default(),
             source_texts: Default::default(),
             project_configs: None,
@@ -4190,6 +4195,7 @@ impl PreResolvedGlobals {
             deferred_slot_globals: HashMap::default(),
             call_global_instances: HashMap::default(),
             slot_table_paths: Default::default(),
+            call_instance_tables: Default::default(),
             document_overrides: Default::default(),
             source_texts: Default::default(),
             project_configs: None,
@@ -4209,6 +4215,13 @@ impl PreResolvedGlobals {
     /// (e.g. the test harness) can obtain the spec map for the scan.
     pub fn creates_global_specs(&self) -> &crate::annotations::CreatesGlobalMap {
         &self.creates_global_specs
+    }
+
+    /// Whether `idx` holds what files write on a global a call creates
+    /// ([`Self::call_global_instances`]).
+    pub fn is_call_global_instance(&self, idx: TableIndex) -> bool {
+        !self.call_global_instances.is_empty()
+            && self.call_instance_tables.get_or_init(|| self.call_global_instances.values().copied().collect()).contains(&idx)
     }
 
     pub fn build(
@@ -4277,6 +4290,7 @@ impl PreResolvedGlobals {
         pg.deferred_slot_fields = deferred_slot_fields;
         pg.deferred_slot_globals = deferred_slot_globals;
         pg.call_global_instances = call_global_instances;
+        pg.call_instance_tables = Default::default();
         pg.creates_global_specs = crate::annotations::build_creates_global_map(globals);
         pg.returns_enum_paths = returns_enum_paths;
         // Two merge passes: (1) copy methods from addon ns sub-tables (ns.Foo fields)

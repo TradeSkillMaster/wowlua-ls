@@ -1483,7 +1483,23 @@ impl<'a> Analysis<'a> {
         }
         let range = call.syntax().text_range();
         let call_range = (u32::from(range.start()), u32::from(range.end()));
-        self.ir.push_expr(Expr::FunctionCall { func: func_id, args, arg_ranges, ret_index, call_range, discarded, is_method_call })
+        let call_expr = self.ir.push_expr(Expr::FunctionCall { func: func_id, args, arg_ranges, ret_index, call_range, discarded, is_method_call });
+        if let Some(instance) = self.created_global_instance(call) {
+            self.ir.created_global_instances.insert(call_expr, instance);
+        }
+        call_expr
+    }
+
+    /// The table of what files write on the global `call` creates by name
+    /// (`@creates-global`), when files write on it.
+    fn created_global_instance(&self, call: &FunctionCall<'_>) -> Option<TableIndex> {
+        let ext = &self.ir.ext;
+        if ext.call_global_instances.is_empty() {
+            return None;
+        }
+        let name = crate::annotations::scan_globals::extract_created_global(call, ext.creates_global_specs())?;
+        let sym = ext.scope0_symbols.get(&SymbolIdentifier::Name(name))?;
+        ext.call_global_instances.get(sym).copied()
     }
 
     /// Record that `receiver`, lowered from `node`, is indexed or called (`secret-access`).

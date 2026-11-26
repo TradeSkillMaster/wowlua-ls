@@ -5,6 +5,9 @@ local Toolkit = {}
 function Toolkit:CreateMainFrame()
     local frame = CreateFrame("Frame", "LedgerToolkitFrame", UIParent, "BackdropTemplate")
     frame:SetSize(10, 10)
+    -- The local the creating call initializes reads them as the global does.
+    local base = frame.macroBase
+--        ^ hover: (local) base: number
     local text = CreateFrame("EditBox", "LedgerToolkitText", frame, "BackdropTemplate")
     text:SetMultiLine(true)
 end

@@ -7,3 +7,10 @@ slider_user.lua
 main_frame.lua
 copy_frame.lua
 popup_frame.lua
+castbar_core.lua
+castbar_frames.lua
+castbar_hide.lua
+castbar_user.lua
+options_proto.lua
+options_main.lua
+options_user.lua

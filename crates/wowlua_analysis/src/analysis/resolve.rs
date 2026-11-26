@@ -2883,15 +2883,14 @@ impl<'a> Analysis<'a> {
                     Some(call) => self.resolve_expr(call),
                     None => resolved_type,
                 };
+                // What files write on a global a call creates isn't where this
+                // file's writes through the call's object land.
+                let own = |t: &ValueType| match t {
+                    ValueType::Table(Some(idx)) if !self.ir.ext.is_call_global_instance(*idx) => Some(*idx),
+                    _ => None,
+                };
                 current_table = match &root_type {
-                    Some(ValueType::Union(types)) => types.iter().find_map(|t| match t {
-                        ValueType::Table(Some(idx)) => Some(*idx),
-                        _ => None,
-                    }),
-                    Some(ValueType::Intersection(types)) => types.iter().find_map(|t| match t {
-                        ValueType::Table(Some(idx)) => Some(*idx),
-                        _ => None,
-                    }),
+                    Some(ValueType::Union(types) | ValueType::Intersection(types)) => types.iter().find_map(own),
                     _ => None,
                 };
             }
@@ -3046,7 +3045,9 @@ impl<'a> Analysis<'a> {
         let mut tables: Vec<TableIndex> = Vec::new();
         for ty in &root_types {
             for idx in self.field_receiver_tables(ty) {
-                if !tables.contains(&idx) {
+                // What files write on a global a call creates isn't where this
+                // file's writes through the call's object land.
+                if !tables.contains(&idx) && !self.ir.ext.is_call_global_instance(idx) {
                     tables.push(idx);
                 }
             }
@@ -3546,7 +3547,10 @@ impl<'a> Analysis<'a> {
                     // call can't type (`any`) or the function's own generic
                     // (`Mixin({}, mixin)` → `{} & T1`) — is that table.
                     Some(ValueType::Intersection(members)) => {
-                        let mut known = members.iter().filter(|m| !matches!(m, ValueType::Any | ValueType::TypeVariable(_)));
+                        // What files write on a global a call creates isn't where this
+                        // file's writes through the call's object land.
+                        let mut known = members.iter().filter(|m| !matches!(m, ValueType::Any | ValueType::TypeVariable(_)))
+                            .filter(|m| !matches!(m, ValueType::Table(Some(idx)) if self.ir.ext.is_call_global_instance(*idx)));
                         match (known.next(), known.next()) {
                             (Some(ValueType::Table(Some(idx))), None) => Some(*idx),
                             _ => None,
@@ -4521,8 +4525,14 @@ impl<'a> Analysis<'a> {
                 let ty = self.resolve_function_call(expr_id, func, args, arg_ranges, ret_index, super::resolve_call::CallSiteInfo {
                     is_method_call: *is_method_call,
                 })?;
-                Some(match self.ir.call_objects.get(&expr_id) {
+                let ty = match self.ir.call_objects.get(&expr_id) {
                     Some(&object) => self.ir.call_object_type(object, &ty),
+                    None => ty,
+                };
+                // The global the call creates by name is its object: what files
+                // write on that global is on it.
+                Some(match self.ir.created_global_instances.get(&expr_id) {
+                    Some(&instance) => super::deferred::with_instance_table(ty, instance),
                     None => ty,
                 })
             }
@@ -4941,7 +4951,18 @@ impl<'a> Analysis<'a> {
         // Unwrap opaque aliases — field access works on the inner type
         let table_type = table_type.into_strip_opaque();
         let receiver_is_intersection = matches!(table_type, ValueType::Intersection(_));
-        let table_indices = self.field_receiver_tables(&table_type);
+        let mut table_indices = self.field_receiver_tables(&table_type);
+        let instances: Vec<TableIndex> = table_indices.iter().copied().filter(|&idx| self.ir.ext.is_call_global_instance(idx)).collect();
+        if !instances.is_empty() {
+            // What files write on a created global is read typed before it yields.
+            for idx in instances {
+                self.fetch_cross_file_field(idx, field);
+            }
+            // This file's writes through a frame local land after the fixpoint, on
+            // its view of the call's class: until then, the read waits for them.
+            let pending = self.deferred_field_assignments.iter().any(|a| a.field_name == field);
+            table_indices = self.ir.without_shadowed_instances(table_indices, field, pending);
+        }
 
         // Inline `TableShape` members (cross-file overlay carriers, e.g.
         // `Frame & { DropDown: ... }`) declare fields by value with no
@@ -5090,11 +5111,8 @@ impl<'a> Analysis<'a> {
             // `make_union`'s `table | T → table` widening. This is what threads a
             // typed `defaults` shape through `AceDB:New`'s `Defaults &
             // AceDBObject-3.0` return into a copied section (`local p = db.profile`).
-            if receiver_is_intersection
-                && field_types.iter().any(|t| matches!(t, ValueType::Table(Some(_)) | ValueType::TableShape(_)))
-                && field_types.iter().any(|t| matches!(t, ValueType::Table(None)))
-            {
-                field_types.retain(|t| !matches!(t, ValueType::Table(None)));
+            if receiver_is_intersection {
+                self.ir.narrow_intersection_field_types(&mut field_types);
             }
             return Some(ValueType::make_union(field_types));
         }

@@ -592,9 +592,25 @@ impl AnalysisResult {
     fn field_display(&self, tree: &SyntaxTree, offset: u32) -> String {
         let _secrecy = self.secrecy_display_at(offset);
         let chain = self.resolve_field_chain_at(tree, offset);
+        // What files write on a global a call creates beside the members its
+        // creating file's harvest carries (`Frame & { … }`): the access reads as
+        // hover shows it, and a write there writes beside the carried member.
+        let instance = chain.as_ref().is_some_and(|(table_idx, ..)| self.ir.ext.is_call_global_instance(*table_idx));
+        if instance
+            && let Some((_, ty, true)) = self.shape_field_hover_at(offset)
+            && !matches!(ty, ValueType::Function(_))
+        {
+            return collapse_shapes(&self.format_type_depth(&ty.widen_literals(), 1));
+        }
         let field = chain.as_ref().and_then(|(table_idx, field_name, ..)| self.get_field(*table_idx, field_name));
         // A write of a field the build only says exists shows what it writes.
         let shown = if let Some(written) = field.and_then(|fi| self.written_over_placeholder(offset, fi)) {
+            let carried = instance.then(|| SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased()
+                .and_then(|t| self.shape_field_type_at(t))).flatten();
+            let written = match carried {
+                Some(carried) => ValueType::make_union(vec![written, carried]),
+                None => written,
+            };
             self.format_type_depth(&written.widen_literals(), 1)
         } else {
             match field {

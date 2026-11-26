@@ -322,7 +322,23 @@ impl AnalysisResult {
     /// Find a field by name across multiple tables and their parent classes.
     /// Returns the owning table index and the field's expr id.
     pub(super) fn find_field_in_tables(&self, table_indices: &[TableIndex], field_name: &str) -> Option<(TableIndex, ExprId)> {
-        self.find_all_fields_in_tables(table_indices, field_name).into_iter().next()
+        // A member the call's class declares is its own, not what files write on the
+        // global. A method this file defines there shows as its definition, and in
+        // the file making the creating call, a member it writes shows as its writes
+        // (on its view of the call's class), as a plain global's writer sees its own.
+        let tables = self.ir.without_shadowed_instances(table_indices.to_vec(), field_name, false);
+        let found = self.find_all_fields_in_tables(&tables, field_name);
+        if let Some(&(instance, _)) = found.iter().find(|&&(idx, _)| self.ir.ext.is_call_global_instance(idx)) {
+            let creating = self.ir.created_global_instances.values().any(|&t| t == instance);
+            if let Some(&own) = found.iter().find(|&&(idx, expr)| {
+                !self.ir.ext.is_call_global_instance(idx)
+                    && !expr.is_external()
+                    && (creating || matches!(self.ir.expr(expr), Expr::FunctionDef(_)))
+            }) {
+                return Some(own);
+            }
+        }
+        found.into_iter().next()
     }
 
     /// Collect all (table_idx, expr_id) pairs for a field across multiple tables
@@ -579,6 +595,14 @@ impl AnalysisResult {
             return None;
         };
 
+        // A global a call creates, whose first member holds what files write on it:
+        // its first field is read where `find_field_in_tables` finds it.
+        if our_index > 1
+            && self.ir.ext.is_call_global_instance(table_idx)
+            && let Some((owner, _)) = self.find_field_in_tables(&root_tables, names[1].text())
+        {
+            table_idx = owner;
+        }
         // Walk intermediate fields
         let mut receiver_field: Option<(TableIndex, String)> = None;
         for name_token in &names[1..our_index] {
@@ -595,6 +619,22 @@ impl AnalysisResult {
         // Look up the target field, checking parent classes if not found directly
         let field_name = names[our_index].text().to_string();
         let access = Self::detect_access_before_token(&parent, &token);
+        // Every table the receiver's type holds (an intersection's members).
+        let receiver_tables = |receiver_field: Option<(TableIndex, String)>| match receiver_field {
+            None => root_tables.clone(),
+            Some((owner, name)) => self.get_field(owner, &name)
+                .and_then(|fi| self.resolve_field_type(fi))
+                .map(|ty| Self::extract_all_table_indices(&ty))
+                .unwrap_or_default(),
+        };
+        // The receiver is a global a call creates, whose first member holds what
+        // files write on it: a member the call's class declares is the class's.
+        if self.ir.ext.is_call_global_instance(table_idx) {
+            let tables = receiver_tables(receiver_field.clone());
+            if let Some((idx, expr)) = self.find_field_in_tables(&tables, &field_name) {
+                return Some((idx, field_name, expr, access, tables));
+            }
+        }
         if let Some(fi) = self.get_field(table_idx, &field_name) {
             return Some((table_idx, field_name, fi.expr, access, Vec::new()));
         }
@@ -605,13 +645,7 @@ impl AnalysisResult {
         }
         // A member of the receiver's intersection past the first: what files define
         // through a call's object (`with_call_object`).
-        let receiver_tables = match receiver_field {
-            None => root_tables,
-            Some((owner, name)) => self.get_field(owner, &name)
-                .and_then(|fi| self.resolve_field_type(fi))
-                .map(|ty| Self::extract_all_table_indices(&ty))
-                .unwrap_or_default(),
-        };
+        let receiver_tables = receiver_tables(receiver_field);
         if let Some((idx, expr)) = self.find_field_in_tables(&receiver_tables, &field_name) {
             return Some((idx, field_name, expr, access, receiver_tables));
         }
@@ -1182,7 +1216,14 @@ impl AnalysisResult {
             for name_tok in &field_names {
                 let name = name_tok.text().to_string();
                 let indices = Self::extract_all_table_indices(&current_type);
-                let fi = indices.iter().find_map(|&idx| self.get_field(idx, &name))?;
+                // What files write on a global a call creates yields as a member
+                // lookup has it (`find_field_in_tables`).
+                let fi = if indices.iter().any(|&idx| self.ir.ext.is_call_global_instance(idx)) {
+                    let (owner, _) = self.find_field_in_tables(&indices, &name)?;
+                    self.get_field(owner, &name)?
+                } else {
+                    indices.iter().find_map(|&idx| self.get_field(idx, &name))?
+                };
                 current_type = self.resolve_field_type(fi)?;
             }
             if let Some(guard) = self.field_chain_narrowing_at(ancestor, scope_offset) {
@@ -1244,11 +1285,32 @@ impl AnalysisResult {
             if !tables.is_empty() {
                 return tables;
             }
-            self.resolve_identifier_to_table(&ident_node, scope_offset)
+            let table = self.resolve_identifier_to_table(&ident_node, scope_offset);
+            // A global a call creates, whose first member holds what files write on
+            // it: every member of the name's type, as the chain path reads it.
+            if table.is_some_and(|t| self.ir.ext.is_call_global_instance(t))
+                && let Some(tables) = self.name_tables(&ident_node, scope_offset)
+            {
+                return tables;
+            }
+            table
         } else {
             None
         };
         table_idx.into_iter().collect()
+    }
+
+    /// Every table the last version of the bare name `node` holds (an
+    /// intersection's members), as [`Self::resolve_identifier_to_table`] reads it.
+    fn name_tables(&self, node: &SyntaxNode, scope_offset: TextSize) -> Option<Vec<TableIndex>> {
+        if node.kind() != SyntaxKind::NameRef {
+            return None;
+        }
+        let name = node.children_with_tokens().filter_map(|t| t.into_token()).find(|t| t.kind() == SyntaxKind::Name)?;
+        let scope_idx = self.scope_at_offset(scope_offset)?;
+        let symbol_idx = self.get_symbol_at(&SymbolIdentifier::Name(name.text().to_string()), scope_idx, u32::from(scope_offset))?;
+        let resolved = self.sym(symbol_idx).versions.last()?.resolved_type.as_ref()?;
+        Some(Self::extract_all_table_indices(resolved))
     }
 
     /// Every table the value of the field `node` reads (`a.b`) is, on the table

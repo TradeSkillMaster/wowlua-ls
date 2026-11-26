@@ -1799,6 +1799,22 @@ fn held_by_other_global(ir: &Ir, idx: TableIndex, global: &str) -> bool {
     })
 }
 
+/// `ty` without the tables of what files write on globals calls create
+/// ([`with_instance_table`]).
+fn without_instance_tables(ty: ValueType, ext: &PreResolvedGlobals) -> ValueType {
+    let instance = |t: &ValueType| matches!(t, ValueType::Table(Some(idx)) if ext.is_call_global_instance(*idx));
+    match ty {
+        ValueType::Intersection(members) if members.iter().any(instance) => {
+            let mut rest: Vec<ValueType> = members.into_iter().filter(|m| !instance(m)).collect();
+            if rest.len() == 1 { rest.pop().unwrap_or(ValueType::Any) } else { ValueType::Intersection(rest) }
+        }
+        ValueType::Union(members) if members.iter().any(|m| matches!(m, ValueType::Intersection(_))) => {
+            ValueType::make_union(members.into_iter().map(|m| without_instance_tables(m, ext)).collect())
+        }
+        other => other,
+    }
+}
+
 /// `ty`, a call's value, with the table of the fields files write on it
 /// (`PreResolvedGlobals::call_global_instances`) first, where a read of one finds
 /// what every file writes there; this file's writes stay on its view of the
@@ -1807,6 +1823,8 @@ pub(crate) fn with_instance_table(ty: ValueType, instance: TableIndex) -> ValueT
     let nil = ty.contains_nil();
     let mut members = vec![ValueType::Table(Some(instance))];
     match ty.strip_nil() {
+        // The creating call's own value holds it already (`Ir::created_global_instances`).
+        ValueType::Intersection(rest) if rest.contains(&members[0]) => return ty,
         ValueType::Intersection(rest) => members.extend(rest),
         other => members.push(other),
     }
@@ -3135,7 +3153,9 @@ fn harvest_call_globals(
         })
         .and_then(|call| {
             let narrowed = ir.narrowed_calls.get(&dcg.call_offset).copied().unwrap_or(call);
-            let mut ty = result.resolved_expr_cache_get(narrowed).cloned()?;
+            // The call's own type: what other files write on the global is added
+            // where it is read (`ensure_symbol_overlay`), not carried as this file's.
+            let mut ty = without_instance_tables(result.resolved_expr_cache_get(narrowed).cloned()?, ext);
             // The global is the object the local the call initializes holds: typed
             // as that local is declared (`---@class Panel: Frame`), and carrying
             // what the file writes through it (`function panel:Refresh()`).
