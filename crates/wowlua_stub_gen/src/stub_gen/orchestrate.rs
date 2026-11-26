@@ -503,6 +503,10 @@ pub fn regenerate_stubs() {
     // The Lua library isn't in Blizzard's documentation; its numeric parameters
     // get their policy from their own annotated types.
     apply_lua_number_args_to_dir(&clone_dir.join("Annotations/Core/Lua"));
+    // String enums the client compares without regard to case.
+    if let Err(e) = apply_case_insensitive_aliases_to_dir(&clone_dir.join("Annotations/Core")) {
+        source_errors.push(e);
+    }
 
     // Step 4b2: Collect the final set of (class, method) pairs from Ketho's vendor stubs
     // (after wiki enrichment). Used to filter ScriptObject stubs to only new methods.

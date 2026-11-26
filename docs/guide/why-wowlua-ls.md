@@ -339,6 +339,7 @@ What you gain:
 | Lateinit fields (`T!`) | No | Non-nil assertion with nil assignment |
 | Tuple-union returns | No | `(A, B) \| (C, D)` syntax |
 | Opaque type aliases | No | `@alias (opaque) ID number` |
+| Case-insensitive string enums | No | `@alias (case-insensitive)`; the game's anchor points, draw layers, etc. accept any casing |
 | Backward param inference | No | Infers types from function body usage |
 | Inlay hints (6 categories) | Partial | Param names, variable/return/param types, for-loop vars, chained returns |
 | Code lens | Partial | Usages, implementations, overrides |

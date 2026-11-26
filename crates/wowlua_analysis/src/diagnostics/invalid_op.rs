@@ -37,7 +37,7 @@ fn supports_length(ty: &ValueType) -> bool {
         ValueType::Intersection(types) => {
             types.iter().any(supports_length)
         }
-        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => supports_length(inner),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => supports_length(inner),
         _ => false,
     }
 }

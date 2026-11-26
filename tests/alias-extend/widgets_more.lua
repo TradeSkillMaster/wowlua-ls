@@ -1,6 +1,9 @@
 ---@alias AceGUIWidgetType
 ---|"OtherFrame"
 
+---@alias AceGUILayoutType
+---|"Grid"
+
 ---@alias XaMode
 ---| "b"
 
@@ -9,3 +12,6 @@
 
 ---@alias XoUnit
 ---| "y"
+
+---@alias XcMode
+---| "BETA"

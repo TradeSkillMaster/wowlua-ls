@@ -3114,7 +3114,7 @@ fn mentions_type_variable(ty: &ValueType, name: &str) -> bool {
     match ty {
         ValueType::TypeVariable(n) => n == name,
         ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| mentions_type_variable(m, name)),
-        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => mentions_type_variable(inner, name),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => mentions_type_variable(inner, name),
         ValueType::FunctionSig(shape) => shape.params.iter().any(|p| mentions_type_variable(&p.ty, name))
             || shape.returns.iter().any(|r| mentions_type_variable(r, name)),
         ValueType::TableShape(shape) => shape.fields.iter().any(|(_, t)| mentions_type_variable(t, name))

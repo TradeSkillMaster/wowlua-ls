@@ -298,6 +298,14 @@ end
 ---@class (partial) QxPartial: Qp
 --                               ^ comp: QpBase
 
+-- @alias with a modifier: the name being typed gets no type completions, the
+-- type after it does
+---@diagnostic disable-next-line: malformed-annotation
+---@alias (case-insensitive) QcName
+--                                 ^ comp: none
+---@alias (case-insensitive) QcBody TcThe
+--                                       ^ comp: TcTheme, TcThemeManager
+
 -- @class without colon: no type completions (just the class name being defined)
 ---@diagnostic disable-next-line: malformed-annotation
 ---@class QnNewClass

@@ -14,3 +14,11 @@ unit("")
 local function opaqueUnit(u) end
 opaqueUnit("")
 --          ^ comp: x, y
+
+-- A case-insensitive alias extended in another file stays case-insensitive.
+---@param m XcMode
+local function ciMode(m) end
+ciMode("alpha")
+ciMode("Beta")
+ciMode("gamma")
+--     ^ diag: type-mismatch

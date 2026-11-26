@@ -3345,6 +3345,7 @@ mod tests {
             def_range: None,
             def_path: None,
             is_opaque: false,
+            is_case_insensitive: false,
         }
     }
 

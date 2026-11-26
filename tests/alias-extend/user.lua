@@ -20,5 +20,13 @@ widget("Button")
 widget("Bogus")
 --     ^ diag: type-mismatch
 
+-- Extending a case-insensitive alias (AceGUI upper-cases layout names) keeps
+-- it case-insensitive, on the stub method taking it too.
+local group = AceGUI:Create("SimpleGroup")
+group:SetLayout("grid")
+group:SetLayout("flow")
+group:SetLayout("Bogus")
+--              ^ diag: type-mismatch
+
 -- `replace.lua` replaces the stub's `ItemInfo`; its stub parameters keep their type.
 local exists = C_Item.DoesItemExistByID(12345)

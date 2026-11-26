@@ -103,6 +103,7 @@ fn format_value_type(vt: &ValueType, pg: &PreResolvedGlobals) -> String {
         ValueType::String(None) => "string".to_string(),
         ValueType::KeyOf(target) => format!("keyof {}", target),
         ValueType::Secret(inner) => format!("secret<{}>", format_value_type(inner, pg)),
+        ValueType::CaseInsensitive(inner) => format_value_type(inner, pg),
         ValueType::Userdata => "userdata".to_string(),
         ValueType::Thread => "thread".to_string(),
         ValueType::TypeVariable(name) => name.clone(),

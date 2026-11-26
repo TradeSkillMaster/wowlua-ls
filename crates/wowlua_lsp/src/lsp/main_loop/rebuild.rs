@@ -171,6 +171,7 @@ pub(super) fn alias_semantic_eq(x: &AliasDecl, y: &AliasDecl) -> bool {
         && x.type_param_constraints == y.type_param_constraints
         && x.typ == y.typ
         && x.is_opaque == y.is_opaque
+        && x.is_case_insensitive == y.is_case_insensitive
 }
 
 pub(super) fn aliases_match(a: &[AliasDecl], b: &[AliasDecl]) -> bool {

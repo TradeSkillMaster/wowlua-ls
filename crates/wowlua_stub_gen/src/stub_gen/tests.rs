@@ -3910,3 +3910,29 @@ fn ls_remote_heads_give_each_branch_commit() {
     );
     assert!(parse_ls_remote_heads(output, &["forever"]).is_err());
 }
+
+#[test]
+fn case_insensitive_aliases_are_marked_in_stub_text() {
+    let stub = "---@meta _\n---@alias BlendMode\n---|\"ADD\"\n\n---@alias FramePoint\n---|\"TOPLEFT\"\n\n---@alias FramePointish string\n---@alias DrawLayer \"ARTWORK\"|\"OVERLAY\"\n";
+    let mut marked = HashSet::default();
+    let out = mark_case_insensitive_aliases(stub, &mut marked).expect("stub should change");
+    assert_eq!(out, "---@meta _\n---@alias BlendMode\n---|\"ADD\"\n\n---@alias (case-insensitive) FramePoint\n---|\"TOPLEFT\"\n\n---@alias FramePointish string\n---@alias (case-insensitive) DrawLayer \"ARTWORK\"|\"OVERLAY\"\n");
+    assert_eq!(marked, HashSet::from_iter(["FramePoint", "DrawLayer"]));
+    assert!(mark_case_insensitive_aliases("---@alias BlendMode\n---|\"ADD\"\n", &mut marked).is_none());
+    // Text already marked (a clone the generator reuses as is) is left alone and
+    // still counts as declaring the alias.
+    let mut again = HashSet::default();
+    assert!(mark_case_insensitive_aliases(&out, &mut again).is_none());
+    assert_eq!(again, marked);
+}
+
+#[test]
+fn a_case_insensitive_alias_no_stub_declares_fails_the_run() {
+    let dir = std::env::temp_dir().join(format!("wowlua-ci-aliases-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("UIType.lua"), "---@alias FramePoint\n---|\"TOPLEFT\"\n").unwrap();
+    let err = apply_case_insensitive_aliases_to_dir(&dir).unwrap_err();
+    assert!(err.contains("DrawLayer") && !err.contains("FramePoint,") && !err.ends_with("FramePoint"), "{err}");
+    assert!(std::fs::read_to_string(dir.join("UIType.lua")).unwrap().starts_with("---@alias (case-insensitive) FramePoint"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

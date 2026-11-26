@@ -513,7 +513,7 @@ pub fn is_type_permissive(ty: &ValueType) -> bool {
     match ty {
         ValueType::Any | ValueType::TypeVariable(_) => true,
         ValueType::Union(types) => types.iter().any(is_type_permissive),
-        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => is_type_permissive(inner),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => is_type_permissive(inner),
         _ => false,
     }
 }
@@ -562,6 +562,12 @@ pub fn types_disjoint(a: &ValueType, b: &ValueType) -> bool {
         | (ValueType::Secret(inner), other) | (other, ValueType::Secret(inner)) => {
             types_disjoint(inner, other)
         }
+        // A value the game reads without regard to case may be spelled any way
+        // (`"topleft"` passed to a `FramePoint` parameter), so it can equal a
+        // literal that matches one of its members ignoring case.
+        (ValueType::CaseInsensitive(inner), other) | (other, ValueType::CaseInsensitive(inner)) => {
+            types_disjoint(inner, &other.fold_case_to(inner))
+        }
         // A union is disjoint from `x` only if every member is disjoint from `x`.
         (ValueType::Union(members), other) | (other, ValueType::Union(members)) => {
             members.iter().all(|m| types_disjoint(m, other))
@@ -608,7 +614,7 @@ fn base_kind(t: &ValueType) -> u8 {
         ValueType::Intersection(_) => 8,
         ValueType::OpaqueAlias(_, _) => 9,
         ValueType::Union(_) => 10,
-        ValueType::Secret(inner) => base_kind(inner),
+        ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => base_kind(inner),
         ValueType::Any | ValueType::TypeVariable(_) => 255,
     }
 }
@@ -757,7 +763,7 @@ pub fn collect_class_indices(t: &ValueType, out: &mut Vec<TableIndex>) {
         ValueType::Union(members) | ValueType::Intersection(members) => {
             for m in members { collect_class_indices(m, out); }
         }
-        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => collect_class_indices(inner, out),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => collect_class_indices(inner, out),
         _ => {}
     }
 }
@@ -797,7 +803,7 @@ fn class_has_own_method(analysis: &AnalysisResult, table_idx: TableIndex, method
 fn annotation_admits_function(ty: &ValueType) -> bool {
     match ty {
         ValueType::Function(_) | ValueType::FunctionSig(_) => true,
-        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => annotation_admits_function(inner),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => annotation_admits_function(inner),
         ValueType::Union(members) | ValueType::Intersection(members) => {
             members.iter().any(annotation_admits_function)
         }

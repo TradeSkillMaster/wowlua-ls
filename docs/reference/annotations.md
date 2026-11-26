@@ -98,7 +98,7 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 
 | Annotation | Description |
 |---|---|
-| `@alias Name type` | Type alias. Supports parameters: `@alias Name<K,V> V[]`, including constrained parameters: `@alias Box<T: Frame> { value: T }`. Use `@alias (opaque) Name type` for a nominally distinct type (see below). |
+| `@alias Name type` | Type alias. Supports parameters: `@alias Name<K,V> V[]`, including constrained parameters: `@alias Box<T: Frame> { value: T }`. Use `@alias (opaque) Name type` for a nominally distinct type, and `@alias (case-insensitive) Name type` for string literals compared without regard to case (see below). |
 | `@alias Name` + `---\|` lines | Multi-line alias: each `---\| "value"` line adds a member, optionally followed by a `# description`. A `---\|>` line (LuaLS's default-value marker) is a member like the others. Redeclaring an existing alias (a built-in one or another file's) with only literal members adds them to it, e.g. your own widget names to `AceGUIWidgetType`. |
 | `@deprecated [message]` | Mark a function/method as deprecated. Call sites are struck through and get a [`deprecated`](/reference/diagnostics) warning; the name shows a deprecation notice in hover and completion. Optional trailing text (e.g. the replacement API) is shown in the hover notice and appended to the warning. |
 | `@nodiscard` | Warn if return value is ignored. |
@@ -326,6 +326,30 @@ local function process(a) end
 process("YES")          -- OK
 process(getToggle())    -- ERROR: Toggle is not Answer
 ```
+
+## Case-insensitive aliases
+
+`@alias (case-insensitive)` declares string literals that the receiving code compares without regard to case. An argument that spells a member in any casing is accepted as that member:
+
+```lua
+---@alias (case-insensitive) Anchor "TOPLEFT"|"CENTER"
+
+---@param point Anchor
+local function place(point) end
+
+place("topleft")   -- OK: "TOPLEFT" in another casing
+place("Center")    -- OK
+place("middle")    -- ERROR: not a member in any casing
+```
+
+**Rules:**
+- Only the string-literal members are compared without regard to case; other members (`nil`, `number`, a class) stay as they are
+- Completion, hover and diagnostics show the members as declared, so completion offers the canonical spelling
+- A value of the type flows out as its members: it passes where `string` or a union containing those members is expected
+- `==` is still exact at runtime, so `if point == "TOPLEFT"` narrows `point` to `"TOPLEFT"`, but `point ~= "TOPLEFT"` doesn't rule that member out, and a comparison with another casing of a member isn't reported as always false
+- Redeclaring the alias with more `---|` members (in another file) extends it, and the added members are case-insensitive too
+
+The built-in WoW types the game resolves without regard to case are declared this way: `FramePoint`, `DrawLayer`, `FrameStrata`, `JustifyHorizontal`, `JustifyVertical`, `Orientation`, `LoopType`, `ClickButton`, `AnimationType`, `FrameType` and `InventorySlotName`, plus AceGUI's `AceGUILayoutType`.
 
 ## Type syntax
 

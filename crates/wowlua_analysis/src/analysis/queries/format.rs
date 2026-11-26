@@ -132,8 +132,12 @@ pub(crate) fn render_array_or_map(
 /// intersection, and a signature, so `(fun(): string)[]` doesn't read as a
 /// function returning `string[]`.
 fn array_element_needs_parens(val: &ValueType) -> bool {
-    matches!(val, ValueType::Union(_) | ValueType::Intersection(_)
-        | ValueType::Function(Some(_)) | ValueType::FunctionSig(_))
+    match val {
+        // Shown as its literals (`"A" | "B"`), a union when there are several.
+        ValueType::CaseInsensitive(inner) => array_element_needs_parens(inner),
+        _ => matches!(val, ValueType::Union(_) | ValueType::Intersection(_)
+            | ValueType::Function(Some(_)) | ValueType::FunctionSig(_)),
+    }
 }
 
 /// Deduplicate `func.rets` by return position and union the resolved types.
@@ -1522,7 +1526,10 @@ impl AnalysisResult {
         // alias the type came from, otherwise widen to the base primitive. Small
         // unions keep their literals — they're short, more informative, and
         // matching them to an alias by expansion risks a misleading rename.
-        if let ValueType::Union(members) = vt
+        // A case-insensitive alias is registered wrapped, so look its name up by
+        // `vt` itself, but measure and widen the literals it spells out.
+        let spelled = vt.spell_out_case_insensitive();
+        if let ValueType::Union(members) = spelled.as_ref().unwrap_or(vt)
             && literal_union_is_long(members)
         {
             if let Some(name) = self.alias_name_for_type(vt) {
@@ -1756,6 +1763,11 @@ impl AnalysisResult {
         // Safety net: prevent stack overflow from recursive types (e.g. table
         // whose value_type contains the same table via a recursive function).
         if depth > 8 { return "?".to_string(); }
+        // A case-insensitive type shows as its canonical literals, laid out like
+        // the union an exact alias would be (`"A" | "B" | nil`, not `"A" | "B"?`).
+        if let Some(spelled) = vt.spell_out_case_insensitive() {
+            return self.format_value_type_depth(&spelled, depth);
+        }
         match vt {
             ValueType::Any => "any".to_string(),
             ValueType::Nil => "nil".to_string(),
@@ -1769,6 +1781,8 @@ impl AnalysisResult {
             ValueType::KeyOf(target) => format!("keyof {}", target),
             ValueType::Secret(inner) if !self.secrets_displayed() => self.format_value_type_depth(inner, depth),
             ValueType::Secret(inner) => format!("secret<{}>", self.format_value_type_depth(inner, depth + 1)),
+            // Spelled out above.
+            ValueType::CaseInsensitive(inner) => self.format_value_type_depth(inner, depth),
             ValueType::Union(_) if !self.secrets_displayed() && vt.has_secret() => {
                 self.format_value_type_depth(&vt.strip_secret(), depth)
             }

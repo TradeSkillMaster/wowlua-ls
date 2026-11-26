@@ -1,5 +1,6 @@
 ---@meta _
----@alias AceGUILayoutType
+-- `AceGUI:RegisterLayout` and `AceGUI:GetLayout` upper-case the layout name.
+---@alias (case-insensitive) AceGUILayoutType
 ---|"Flow"
 ---|"List"
 ---|"Fill"

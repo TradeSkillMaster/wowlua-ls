@@ -2890,23 +2890,10 @@ impl<'a> Analysis<'a> {
                 let filtered: Vec<&ResolvedOverload> = range_matched.iter().copied().filter(|o| {
                     let off = ovl_self_off(o);
                     o.params.iter().skip(off).take(n_args).enumerate().all(|(i, p)| {
-                        match &p.typ {
-                            Some(ValueType::String(Some(expected))) => {
-                                args.get(i)
-                                    .and_then(|id| self.ir.string_literals.get(id))
-                                    .is_some_and(|actual| actual == expected)
-                            }
-                            Some(ValueType::Union(types)) => {
-                                let lits: Vec<&str> = types.iter().filter_map(|t| {
-                                    if let ValueType::String(Some(s)) = t { Some(s.as_str()) } else { None }
-                                }).collect();
-                                if lits.is_empty() { return true; }
-                                args.get(i)
-                                    .and_then(|id| self.ir.string_literals.get(id))
-                                    .is_some_and(|actual| lits.contains(&actual.as_str()))
-                            }
-                            _ => true,
-                        }
+                        let actual = args.get(i).and_then(|id| self.ir.string_literals.get(id));
+                        p.typ.as_ref()
+                            .and_then(|t| param_names_literal(t, actual.map(String::as_str)))
+                            .unwrap_or(true)
                     })
                 }).collect();
                 if filtered.is_empty() {
@@ -6117,6 +6104,25 @@ fn extract_function_idx_from_type(vt: Option<&ValueType>) -> Option<FunctionInde
         ValueType::Union(parts) => parts.iter().find_map(|p| {
             if let ValueType::Function(Some(idx)) = p { Some(*idx) } else { None }
         }),
+        _ => None,
+    }
+}
+
+/// Whether a parameter of type `t` names the argument's string literal `actual`
+/// (`None` for an argument that isn't one) among its string-literal members —
+/// ignoring case where the game does — or `None` when `t` names no literals to
+/// tell overloads apart by.
+fn param_names_literal(t: &ValueType, actual: Option<&str>) -> Option<bool> {
+    match t {
+        ValueType::String(Some(expected)) => Some(actual == Some(expected.as_str())),
+        ValueType::CaseInsensitive(_) => {
+            Some(actual.is_some_and(|actual| ValueType::String(Some(actual.to_string())).is_assignable_to(t)))
+        }
+        ValueType::Union(types) => {
+            let mut named = types.iter().filter_map(|m| param_names_literal(m, actual)).peekable();
+            named.peek()?;
+            Some(named.any(|b| b))
+        }
         _ => None,
     }
 }

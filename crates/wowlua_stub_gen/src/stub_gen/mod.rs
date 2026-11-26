@@ -24,6 +24,7 @@ mod util;
 mod data_params;
 mod secret_stubs;
 mod tooltip_accessors;
+mod case_insensitive;
 mod orchestrate;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,7 @@ pub(in crate::stub_gen) use util::*;
 pub(in crate::stub_gen) use data_params::*;
 pub(in crate::stub_gen) use secret_stubs::*;
 pub(in crate::stub_gen) use tooltip_accessors::*;
+pub(in crate::stub_gen) use case_insensitive::*;
 pub use orchestrate::regenerate_stubs;
 
 /// Files we generate from wago.tools DB2 data — excluded from dedup scans so that

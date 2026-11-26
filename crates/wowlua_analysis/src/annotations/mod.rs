@@ -805,6 +805,30 @@ pub struct AliasDecl {
     pub def_path: Option<std::path::PathBuf>,
     /// When true, this alias creates a nominally distinct type (`@alias (opaque)`).
     pub is_opaque: bool,
+    /// When true, the game compares this alias's string literals without regard
+    /// to case (`@alias (case-insensitive)`): it registers as a
+    /// [`ValueType::CaseInsensitive`].
+    pub is_case_insensitive: bool,
+}
+
+/// The modifier an `@alias` may name before its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasModifier {
+    /// `(opaque)`: a nominally distinct type.
+    Opaque,
+    /// `(case-insensitive)`: string literals the game compares without regard to case.
+    CaseInsensitive,
+}
+
+/// Split a leading alias modifier (`(opaque)`, `(case-insensitive)`) off the
+/// text after `@alias`, returning the rest with leading whitespace trimmed.
+pub fn strip_alias_modifier(rest: &str) -> (&str, Option<AliasModifier>) {
+    for (text, modifier) in [("(opaque)", AliasModifier::Opaque), ("(case-insensitive)", AliasModifier::CaseInsensitive)] {
+        if let Some(after) = rest.strip_prefix(text) {
+            return (after.trim_start(), Some(modifier));
+        }
+    }
+    (rest, None)
 }
 
 /// An `@alias` as registered; see [`AliasDecl::registered_type`].
@@ -837,6 +861,11 @@ impl AliasDecl {
             ValueType::Union(members) => members.iter().all(is_literal),
             other => is_literal(other),
         };
+        let is_case_insensitive = |t: &ValueType| matches!(t, ValueType::CaseInsensitive(_));
+        let previous_case_insensitive = previous.is_some_and(|p| match p {
+            ValueType::Union(members) => members.iter().any(is_case_insensitive),
+            other => is_case_insensitive(other),
+        });
         let (typ, mut literals, extends) = match previous {
             Some(previous) if all_literals && !self.is_opaque => {
                 let merged = match previous {
@@ -865,6 +894,12 @@ impl AliasDecl {
                 }
             }
         }
+        // Literals that extend a case-insensitive alias are compared the same way.
+        let typ = if self.is_case_insensitive || (extends && previous_case_insensitive) {
+            ValueType::case_insensitive(typ)
+        } else {
+            typ
+        };
         let typ = if self.is_opaque {
             ValueType::OpaqueAlias(self.name.clone(), Box::new(typ))
         } else {
@@ -994,6 +1029,7 @@ pub fn register_event_type_aliases(aliases: &mut Vec<AliasDecl>, events: &[Event
             def_range: None,
             def_path: None,
             is_opaque: false,
+            is_case_insensitive: false,
         });
     }
     if !to_insert.is_empty() {
@@ -1041,6 +1077,7 @@ pub struct AnnotationBlock {
     pub alias_type_params: Vec<String>,
     pub alias_type_param_constraints: Vec<Option<String>>,
     pub alias_is_opaque: bool,
+    pub alias_is_case_insensitive: bool,
     pub alias_continuations: Vec<AnnotationType>,
     pub overloads: Vec<String>,
     pub meta: bool,
@@ -1791,7 +1828,7 @@ fn flush_group(
             parts.extend(block.alias_continuations);
             if parts.len() == 1 { parts.pop().unwrap() } else { AnnotationType::Union(parts) }
         };
-        result.aliases.push(AliasDecl { name, type_params: block.alias_type_params, type_param_constraints: block.alias_type_param_constraints, typ, def_range: alias_range, def_path: None, is_opaque: block.alias_is_opaque });
+        result.aliases.push(AliasDecl { name, type_params: block.alias_type_params, type_param_constraints: block.alias_type_param_constraints, typ, def_range: alias_range, def_path: None, is_opaque: block.alias_is_opaque, is_case_insensitive: block.alias_is_case_insensitive });
     }
     if let Some(event_type) = block.event_type {
         let doc_lines: Vec<&str> = lines.iter()
@@ -2048,13 +2085,9 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             }
         } else if let Some(rest) = content.strip_prefix("@alias") {
             let rest = rest.trim();
-            // Strip (opaque) modifier
-            let (rest, is_opaque) = if let Some(after) = rest.strip_prefix("(opaque)") {
-                (after.trim(), true)
-            } else {
-                (rest, false)
-            };
-            block.alias_is_opaque = is_opaque;
+            let (rest, modifier) = strip_alias_modifier(rest);
+            block.alias_is_opaque = modifier == Some(AliasModifier::Opaque);
+            block.alias_is_case_insensitive = modifier == Some(AliasModifier::CaseInsensitive);
             // Extract alias name, handling spaces in type params: @alias Name<K, V> TYPE
             // Only search the first word for '<' to avoid matching '<' in the type body
             // e.g. `@alias BonusIdCurve table<number,number>` — the '<' is in the type, not the name

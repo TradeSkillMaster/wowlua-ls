@@ -298,6 +298,16 @@ pub enum ValueType {
     /// is the secrecy type-guard wildcard ([`ValueType::secret_guard`]).
     /// Serialized in the stub blob, so kept before the runtime-only variants.
     Secret(Box<ValueType>),
+    /// String literals the game compares without regard to case — an
+    /// `@alias (case-insensitive)` such as `FramePoint`: the client takes
+    /// `"topleft"` for `"TOPLEFT"`. The inner type holds the canonical spellings
+    /// (a string literal or a union of them — build with
+    /// [`ValueType::case_insensitive`]), which completion offers and display
+    /// shows. A string literal equal to one of them ignoring ASCII case stands
+    /// for that member ([`ValueType::fold_case_to`]); otherwise the wrapper is
+    /// transparent, like an opaque alias. Serialized in the stub blob, so kept
+    /// before the runtime-only variants.
+    CaseInsensitive(Box<ValueType>),
     /// Inline function signature produced by the cross-file harvest lift when a
     /// deferred function returns a *local* function value. The local arena index
     /// is meaningless cross-file, so the callable's signature (params + return
@@ -445,15 +455,87 @@ pub struct ShapeParam {
 }
 
 impl ValueType {
-    /// Strip all `OpaqueAlias` (and `Secret`) wrappers, returning a reference to
-    /// the innermost underlying type. Both wrappers are transparent to structure:
-    /// field lookups, calls and operators work on the wrapped value.
+    /// Strip all `OpaqueAlias` (and `Secret`, `CaseInsensitive`) wrappers,
+    /// returning a reference to the innermost underlying type. The wrappers are
+    /// transparent to structure: field lookups, calls and operators work on the
+    /// wrapped value.
     pub fn strip_opaque(&self) -> &ValueType {
         let mut t = self;
-        while let ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) = t {
+        while let ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) = t {
             t = inner;
         }
         t
+    }
+
+    /// `t` compared without regard to case: its string-literal members are
+    /// wrapped together in [`ValueType::CaseInsensitive`], and any other member
+    /// (`nil`, `number`, a class) stays outside the wrapper, so the wrapper only
+    /// ever holds string literals. A type with no string literals is unchanged.
+    pub fn case_insensitive(t: ValueType) -> ValueType {
+        let members = match t {
+            ValueType::Union(members) => members,
+            ValueType::CaseInsensitive(_) => return t,
+            other => vec![other],
+        };
+        let (literals, rest): (Vec<ValueType>, Vec<ValueType>) = members.into_iter()
+            .partition(|m| matches!(m, ValueType::String(Some(_)) | ValueType::CaseInsensitive(_)));
+        if literals.is_empty() {
+            return ValueType::make_union(rest);
+        }
+        let literals = literals.into_iter()
+            .map(|m| match m {
+                ValueType::CaseInsensitive(inner) => *inner,
+                other => other,
+            })
+            .collect();
+        let mut out = vec![ValueType::CaseInsensitive(Box::new(ValueType::make_union(literals)))];
+        out.extend(rest);
+        ValueType::make_union(out)
+    }
+
+    /// This type with its top-level case-insensitive members spelled out as their
+    /// canonical literals (`CaseInsensitive("A" | "B") | nil` → `"A" | "B" | nil`):
+    /// what display shows, so a formatter sees the union it would for an exact
+    /// alias. `None` when there is no such member.
+    pub fn spell_out_case_insensitive(&self) -> Option<ValueType> {
+        match self {
+            ValueType::CaseInsensitive(inner) => Some((**inner).clone()),
+            ValueType::Union(members) if members.iter().any(|m| matches!(m, ValueType::CaseInsensitive(_))) => {
+                Some(ValueType::make_union(members.iter().map(|m| match m {
+                    ValueType::CaseInsensitive(inner) => (**inner).clone(),
+                    other => other.clone(),
+                }).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `self` with each string literal that equals a string literal of
+    /// `canonical` ignoring ASCII case respelled as that member — what the game
+    /// reads it as when comparing to `canonical` without regard to case. Other
+    /// members are unchanged.
+    pub fn fold_case_to(&self, canonical: &ValueType) -> ValueType {
+        fn canonical_spelling<'a>(canonical: &'a ValueType, s: &str) -> Option<&'a str> {
+            match canonical {
+                ValueType::String(Some(c)) if c.eq_ignore_ascii_case(s) => Some(c),
+                ValueType::Union(members) => members.iter().find_map(|m| canonical_spelling(m, s)),
+                _ => None,
+            }
+        }
+        match self {
+            ValueType::String(Some(s)) => match canonical_spelling(canonical, s) {
+                Some(c) => ValueType::String(Some(c.to_string())),
+                None => self.clone(),
+            },
+            ValueType::Union(members) => {
+                ValueType::make_union(members.iter().map(|m| m.fold_case_to(canonical)).collect())
+            }
+            ValueType::Secret(inner) => ValueType::Secret(Box::new(inner.fold_case_to(canonical))),
+            // Another case-insensitive type's members may be spelled differently
+            // (`"TopLeft"` where `canonical` has `"TOPLEFT"`).
+            ValueType::CaseInsensitive(inner) => ValueType::CaseInsensitive(Box::new(inner.fold_case_to(canonical))),
+            other => other.clone(),
+        }
     }
 
     /// Collect inline `TableShape` field types for `field` across this type,
@@ -534,10 +616,10 @@ impl ValueType {
         }
     }
 
-    /// Strip all `OpaqueAlias` (and `Secret`) wrappers, consuming self.
+    /// Strip all `OpaqueAlias` (and `Secret`, `CaseInsensitive`) wrappers, consuming self.
     pub fn into_strip_opaque(self) -> ValueType {
         let mut t = self;
-        while let ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) = t {
+        while let ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) = t {
             t = *inner;
         }
         t
@@ -587,7 +669,7 @@ impl ValueType {
             ValueType::TypeVariable(_) => false,
             ValueType::Userdata => false,
             ValueType::Thread => false,
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => inner.can_concat_to_string(),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.can_concat_to_string(),
         }
     }
 
@@ -598,7 +680,7 @@ impl ValueType {
     pub fn concat_yields_string(&self) -> bool {
         let members = match self {
             ValueType::Union(types) => types.as_slice(),
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => return inner.concat_yields_string(),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => return inner.concat_yields_string(),
             other => std::slice::from_ref(other),
         };
         members.iter().all(|t| t.can_concat_to_string() || matches!(t, ValueType::Nil | ValueType::Boolean(_)))
@@ -609,7 +691,7 @@ impl ValueType {
     /// Used by `or` resolution: `truthy_val or y` always evaluates to `truthy_val`.
     pub fn is_guaranteed_truthy(&self) -> bool {
         match self {
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => inner.is_guaranteed_truthy(),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.is_guaranteed_truthy(),
             other => matches!(other,
                 ValueType::Number
                 | ValueType::NumberLiteral(_)
@@ -633,7 +715,7 @@ impl ValueType {
     pub fn is_guaranteed_falsy(&self) -> bool {
         match self {
             ValueType::Nil | ValueType::Boolean(Some(false)) => true,
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => inner.is_guaranteed_falsy(),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.is_guaranteed_falsy(),
             _ => false,
         }
     }
@@ -654,6 +736,11 @@ impl ValueType {
             // underlying type does (the `secret-*` diagnostics own the misuse).
             (ValueType::Secret(inner), expected) => inner.is_assignable_to(expected),
             (actual, ValueType::Secret(inner)) => actual.is_assignable_to(inner),
+            // The game compares a case-insensitive string without regard to case,
+            // so a literal spelled `"topleft"` is the `"TOPLEFT"` member. A value of
+            // the type flows outward as its canonical members.
+            (actual, ValueType::CaseInsensitive(inner)) => actual.fold_case_to(inner).is_assignable_to(inner),
+            (ValueType::CaseInsensitive(inner), expected) => inner.is_assignable_to(expected),
             // Nil assignable to any union containing nil (optional params)
             (ValueType::Nil, ValueType::Union(types)) => types.contains(&ValueType::Nil),
             // Boolean literal ↔ generic boolean are mutually assignable — we don't
@@ -820,6 +907,9 @@ impl ValueType {
             (ValueType::Secret(_), g) if g.is_secret_guard() => true,
             (_, g) if g.is_secret_guard() => false,
             (ValueType::Secret(inner), _) => inner.matches_type_guard_with(guard, enum_kind_of),
+            // A string to a `type()` guard, but never one exact literal: a value of
+            // the type may be spelled any way (`"count"` reached a `"COUNT"` member).
+            (ValueType::CaseInsensitive(_), _) => ValueType::String(None).matches_type_guard_with(guard, enum_kind_of),
             // Number enums match Number guard (they're integers at runtime)
             (ValueType::Table(Some(idx)), ValueType::Number) if enum_kind_of(*idx) == EnumKind::Number => true,
             // String enums match String(None) guard (they're strings at runtime)
@@ -927,7 +1017,7 @@ impl ValueType {
             ValueType::TypeVariable(_) => true,
             ValueType::Union(types) => types.iter().any(|t| t.contains_type_variable()),
             ValueType::Intersection(types) => types.iter().any(|t| t.contains_type_variable()),
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => inner.contains_type_variable(),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.contains_type_variable(),
             ValueType::Any => false,
             _ => false,
         }
@@ -938,7 +1028,7 @@ impl ValueType {
         match self {
             ValueType::TypeVariable(n) => n == name,
             ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| t.mentions_type_variable(name)),
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => inner.mentions_type_variable(name),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.mentions_type_variable(name),
             _ => false,
         }
     }
@@ -1015,7 +1105,7 @@ impl ValueType {
             }
             ValueType::Boolean(_) | ValueType::Number | ValueType::NumberLiteral(_)
             | ValueType::String(_) | ValueType::KeyOf(_) | ValueType::TypeVariable(_)
-            | ValueType::OpaqueAlias(..) => ValueType::Secret(Box::new(t)),
+            | ValueType::OpaqueAlias(..) | ValueType::CaseInsensitive(_) => ValueType::Secret(Box::new(t)),
             other => other,
         }
     }
@@ -1097,7 +1187,7 @@ impl ValueType {
     pub fn widen_literals(&self) -> ValueType {
         match self {
             ValueType::Boolean(Some(_)) => ValueType::Boolean(None),
-            ValueType::String(Some(_)) => ValueType::String(None),
+            ValueType::String(Some(_)) | ValueType::CaseInsensitive(_) => ValueType::String(None),
             ValueType::NumberLiteral(_) => ValueType::Number,
             ValueType::Union(members) => ValueType::make_union(members.iter().map(ValueType::widen_literals).collect()),
             other => other.clone(),
@@ -1171,7 +1261,7 @@ fn collapse_scalar_variants(deduped: &mut Vec<ValueType>) {
     // `alias_string_literals` for string-argument completion — see the alias
     // registration in `pre_globals::shared` / `analysis::prescan`.
     if deduped.contains(&ValueType::String(None)) {
-        deduped.retain(|t| !matches!(t, ValueType::String(Some(_))));
+        deduped.retain(|t| !matches!(t, ValueType::String(Some(_)) | ValueType::CaseInsensitive(_)));
     }
     // Collapse table variants: table | Table(idx) → table (generic subsumes specific)
     if deduped.contains(&ValueType::Table(None)) {
@@ -2126,6 +2216,62 @@ mod tests {
             .flat_map(|round| members.iter().cycle().skip(round * 5).take(members.len()).cloned())
             .collect();
         assert_eq!(dedup_union_members(flat.clone()), dedup_pairwise(flat));
+    }
+
+    fn lit(s: &str) -> ValueType {
+        ValueType::String(Some(s.into()))
+    }
+
+    #[test]
+    fn case_insensitive_wraps_only_the_string_literals() {
+        let wrapped = ValueType::case_insensitive(ValueType::Union(vec![lit("ON"), ValueType::Nil, lit("OFF"), ValueType::Number]));
+        assert_eq!(wrapped, ValueType::Union(vec![
+            ValueType::CaseInsensitive(Box::new(ValueType::Union(vec![lit("ON"), lit("OFF")]))),
+            ValueType::Nil,
+            ValueType::Number,
+        ]));
+        // Nothing to compare without regard to case: unchanged.
+        assert_eq!(ValueType::case_insensitive(ValueType::String(None)), ValueType::String(None));
+        // Re-wrapping merges into the one wrapper.
+        let again = ValueType::case_insensitive(ValueType::union(wrapped.clone(), lit("AUTO")));
+        assert_eq!(again, ValueType::Union(vec![
+            ValueType::CaseInsensitive(Box::new(ValueType::Union(vec![lit("ON"), lit("OFF"), lit("AUTO")]))),
+            ValueType::Nil,
+            ValueType::Number,
+        ]));
+    }
+
+    #[test]
+    fn a_literal_matching_a_member_ignoring_case_is_that_member() {
+        let point = ValueType::case_insensitive(ValueType::Union(vec![lit("TOPLEFT"), lit("CENTER")]));
+        assert!(lit("topleft").is_assignable_to(&point));
+        assert!(lit("Center").is_assignable_to(&point));
+        assert!(ValueType::Union(vec![lit("topLeft"), lit("CENTER")]).is_assignable_to(&point));
+        assert!(ValueType::secret_of(lit("center")).is_assignable_to(&point));
+        assert!(ValueType::String(None).is_assignable_to(&point));
+        assert!(!lit("middle").is_assignable_to(&point));
+        assert!(!ValueType::Union(vec![lit("topleft"), lit("middle")]).is_assignable_to(&point));
+        assert!(!ValueType::Number.is_assignable_to(&point));
+        // Optional parameter.
+        assert!(lit("center").is_assignable_to(&ValueType::union(point.clone(), ValueType::Nil)));
+        // An exact literal union stays exact.
+        assert!(!lit("topleft").is_assignable_to(&ValueType::Union(vec![lit("TOPLEFT"), lit("CENTER")])));
+    }
+
+    #[test]
+    fn a_case_insensitive_value_flows_as_its_members() {
+        let point = ValueType::case_insensitive(ValueType::Union(vec![lit("TOPLEFT"), lit("CENTER")]));
+        assert!(point.is_assignable_to(&ValueType::String(None)));
+        assert!(point.is_assignable_to(&ValueType::Union(vec![lit("TOPLEFT"), lit("CENTER"), lit("BOTTOM")])));
+        assert!(!point.is_assignable_to(&lit("TOPLEFT")));
+        // Into another case-insensitive type spelling its members differently.
+        let mixed = ValueType::case_insensitive(ValueType::Union(vec![lit("TopLeft"), lit("Center")]));
+        assert!(point.is_assignable_to(&mixed));
+        assert!(point.can_concat_to_string());
+        assert_eq!(point.widen_literals(), ValueType::String(None));
+        assert_eq!(point.strip_opaque(), &ValueType::Union(vec![lit("TOPLEFT"), lit("CENTER")]));
+        // A plain `string` alongside subsumes it, as it does literals.
+        assert_eq!(ValueType::union(point, ValueType::String(None)), ValueType::String(None));
     }
 
     #[test]

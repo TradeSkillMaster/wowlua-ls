@@ -15,6 +15,9 @@
 ---@alias (opaque) XoUnit string
 ---| "x"
 
+---@alias (case-insensitive) XcMode
+---| "ALPHA"
+
 -- The declaring file sees the stub's members along with its own.
 local AceGUI = LibStub("AceGUI-3.0")
 local w = AceGUI:Create("ClickedFrame")

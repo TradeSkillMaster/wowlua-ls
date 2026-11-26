@@ -617,6 +617,15 @@ if choice == "c" then end
 local choice2
 if choice2 == "a" then end
 
+-- case-insensitive literal union: a value may be spelled any way, so a literal
+-- matching a member ignoring case may equal it → NOT flagged; another isn't.
+---@alias (case-insensitive) RcCiPoint "TOPLEFT"|"CENTER"
+---@type RcCiPoint
+local ciPoint
+if ciPoint == "center" then end
+if ciPoint == "middle" then end
+--    ^ diag: redundant-condition
+
 -- ── Two-literal comparisons ──────────────────────────────────────────────────
 
 if 1 == 2 then end

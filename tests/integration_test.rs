@@ -1106,6 +1106,24 @@ fn opaque_alias() {
 }
 
 #[test]
+fn case_insensitive_alias() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/case-insensitive-alias.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn case_insensitive_stub_strings() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/case-insensitive-strings.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn overloads() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/overloads.lua",

@@ -249,6 +249,9 @@ fn is_assignable(actual: &ValueType, expected: &ValueType) -> bool {
         (ValueType::OpaqueAlias(_, inner), _) => is_assignable(inner, expected),
         (ValueType::Secret(inner), _) => is_assignable(inner, expected),
         (_, ValueType::Secret(inner)) => is_assignable(actual, inner),
+        // Case-insensitive strings: same rules as main type system
+        (_, ValueType::CaseInsensitive(inner)) => is_assignable(&actual.fold_case_to(inner), inner),
+        (ValueType::CaseInsensitive(inner), _) => is_assignable(inner, expected),
         _ => actual == expected,
     }
 }

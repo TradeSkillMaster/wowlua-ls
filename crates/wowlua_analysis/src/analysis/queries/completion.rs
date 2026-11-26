@@ -1559,6 +1559,9 @@ impl AnalysisResult {
                     Self::collect_string_literals_inner(t, out);
                 }
             }
+            // Offer the canonical spellings of a string the game compares
+            // without regard to case.
+            ValueType::CaseInsensitive(inner) => Self::collect_string_literals_inner(inner, out),
             _ => {}
         }
     }
@@ -2342,10 +2345,10 @@ impl AnalysisResult {
             return None;
         }
 
-        // @alias name TYPE...
+        // @alias [(modifier)] name TYPE...
         if let Some(rest) = after_at.strip_prefix("alias") {
             if rest.starts_with(' ') || rest.starts_with('\t') {
-                let rest = rest.trim_start();
+                let (rest, _) = crate::annotations::strip_alias_modifier(rest.trim_start());
                 if let Some(space_pos) = rest.find(char::is_whitespace) {
                     return Some(rest[space_pos..].trim_start());
                 }

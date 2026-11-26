@@ -1670,7 +1670,7 @@ impl Ir {
                 shape.params.iter().any(|p| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(&p.ty, visited, bound)))
                 || shape.returns.iter().any(|r| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(r, visited, bound)))
             }
-            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(inner, visited, bound)),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(inner, visited, bound)),
             _ => false,
         }
     }
@@ -1766,7 +1766,7 @@ impl Ir {
         // Only String has an implicit metatable in Lua. The allocation for
         // SymbolIdentifier::Name only happens when vt is String (narrow case).
         let lib_name = match vt {
-            ValueType::String(_) => "string",
+            ValueType::String(_) | ValueType::CaseInsensitive(_) => "string",
             ValueType::Secret(inner) => return self.library_table_for_type(inner),
             _ => return None,
         };
@@ -1934,6 +1934,7 @@ impl Ir {
             ValueType::String(None) => "string".into(),
             ValueType::KeyOf(target) => format!("keyof {target}"),
             ValueType::Secret(inner) => format!("secret<{}>", self.type_sig_str(Some(inner), depth + 1)),
+            ValueType::CaseInsensitive(inner) => format!("nocase<{}>", self.type_sig_str(Some(inner), depth + 1)),
             ValueType::Function(_) => "function".into(),
             ValueType::FunctionSig(shape) => {
                 let params: Vec<String> = shape.params.iter()
@@ -5406,13 +5407,11 @@ fn extract_string_literal_keys(key_type: &ValueType) -> Option<HashSet<String>> 
         ValueType::Union(types) if !types.is_empty() => {
             let mut set = HashSet::default();
             for t in types {
-                match t {
-                    ValueType::String(Some(s)) => { set.insert(s.clone()); }
-                    _ => return None,
-                }
+                set.extend(extract_string_literal_keys(t)?);
             }
             Some(set)
         }
+        ValueType::CaseInsensitive(inner) => extract_string_literal_keys(inner),
         _ => None,
     }
 }
@@ -5432,6 +5431,10 @@ pub fn is_table_subtype_impl(
         // Secrecy is transparent to assignability (see `ValueType::is_assignable_to`).
         (ValueType::Secret(inner), exp) => is_table_subtype_impl(ir, resolved_expr_cache, inner, exp),
         (act, ValueType::Secret(inner)) => is_table_subtype_impl(ir, resolved_expr_cache, act, inner),
+        // A literal the game reads without regard to case is the member it matches
+        // (see `ValueType::is_assignable_to`).
+        (act, ValueType::CaseInsensitive(inner)) => is_table_subtype_impl(ir, resolved_expr_cache, &act.fold_case_to(inner), inner),
+        (ValueType::CaseInsensitive(inner), exp) => is_table_subtype_impl(ir, resolved_expr_cache, inner, exp),
         // Number enum <-> number: @enum types with numeric values are integers at runtime
         (ValueType::Table(Some(a)), ValueType::Number) if ir.table(*a).enum_kind == EnumKind::Number => true,
         (ValueType::Number, ValueType::Table(Some(b))) if ir.table(*b).enum_kind == EnumKind::Number => true,

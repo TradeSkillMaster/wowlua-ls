@@ -1317,7 +1317,7 @@ impl<'a> Analysis<'a> {
     /// Strip specific literal values from a type, keeping only the broad category.
     fn broaden_type(vt: ValueType) -> ValueType {
         match vt {
-            ValueType::String(_) => ValueType::String(None),
+            ValueType::String(_) | ValueType::CaseInsensitive(_) => ValueType::String(None),
             ValueType::Boolean(_) => ValueType::Boolean(None),
             ValueType::Union(types) => {
                 let broad: Vec<ValueType> = types.into_iter().map(Self::broaden_type).collect();
@@ -4069,12 +4069,14 @@ impl<'a> Analysis<'a> {
         match vt {
             ValueType::String(Some(s)) => vec![s.clone()],
             ValueType::String(None) => Vec::new(),
+            ValueType::CaseInsensitive(inner) => Self::extract_string_literals(inner),
             ValueType::Union(types) => {
                 let mut out = Vec::new();
                 for t in types {
                     match t {
                         ValueType::String(Some(s)) => out.push(s.clone()),
                         ValueType::String(None) => return Vec::new(),
+                        ValueType::CaseInsensitive(inner) => out.extend(Self::extract_string_literals(inner)),
                         _ => {}
                     }
                 }
@@ -5960,8 +5962,8 @@ pub(super) fn resolve_binary_op_standalone(op: Operator, lhs_type: ValueType, rh
                     (_, ValueType::Union(types)) => types.iter().all(|t| can_ordered_cmp(lhs, t)),
                     (ValueType::Intersection(types), _) => types.iter().any(|t| can_ordered_cmp(t, rhs)),
                     (_, ValueType::Intersection(types)) => types.iter().any(|t| can_ordered_cmp(lhs, t)),
-                    (ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner), _) => can_ordered_cmp(inner, rhs),
-                    (_, ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner)) => can_ordered_cmp(lhs, inner),
+                    (ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner), _) => can_ordered_cmp(inner, rhs),
+                    (_, ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner)) => can_ordered_cmp(lhs, inner),
                     _ => false,
                 }
             }

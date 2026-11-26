@@ -64,7 +64,7 @@ fn key_accepts_name(key: &ValueType, name: &str) -> bool {
         ValueType::String(None) | ValueType::Any | ValueType::TypeVariable(_) => true,
         ValueType::String(Some(literal)) => literal == name,
         ValueType::Union(members) => members.iter().any(|m| key_accepts_name(m, name)),
-        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) => key_accepts_name(inner, name),
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => key_accepts_name(inner, name),
         _ => false,
     }
 }

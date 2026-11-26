@@ -183,7 +183,7 @@ fn runtime_kinds(t: &ValueType) -> u8 {
         ValueType::Table(None) | ValueType::TableShape(_) => KIND_TABLE,
         ValueType::Function(_) | ValueType::FunctionSig(_) => KIND_FUNCTION,
         ValueType::Userdata | ValueType::Thread => KIND_OTHER,
-        ValueType::Secret(inner) | ValueType::OpaqueAlias(_, inner) => runtime_kinds(inner),
+        ValueType::Secret(inner) | ValueType::OpaqueAlias(_, inner) | ValueType::CaseInsensitive(inner) => runtime_kinds(inner),
         ValueType::Union(members) => members.iter().fold(0, |acc, m| acc | runtime_kinds(m)),
         ValueType::Any | ValueType::TypeVariable(_) | ValueType::Intersection(_) => KIND_UNKNOWN,
     }
