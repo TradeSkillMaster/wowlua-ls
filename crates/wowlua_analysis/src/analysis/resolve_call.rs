@@ -2490,15 +2490,22 @@ impl<'a> Analysis<'a> {
                         self.ir.functions[inline_func_idx.val()].explicit_void_return = true;
                     } else {
                         let mut return_vts = Vec::new();
+                        // Whether the last slot kept is a `...T` tail (`fun(...): ...any`),
+                        // which may return nothing. Unresolved slots are skipped, so
+                        // this follows the slots kept, not `sig.returns.last()`.
+                        let mut vararg_tail = false;
                         for ret_annotation in &sig.returns {
                             if let Some(vt) = self.resolve_annotation_with_class_generics(
                                 ret_annotation, class_gen_context, class_type_param_subs,
                             ) {
                                 return_vts.push(vt);
+                                vararg_tail = matches!(ret_annotation, crate::annotations::AnnotationType::VarArgs(_));
                             }
                         }
                         if !return_vts.is_empty() {
-                            self.ir.functions[inline_func_idx.val()].return_annotations = return_vts;
+                            let inline = &mut self.ir.functions[inline_func_idx.val()];
+                            inline.return_annotations = return_vts;
+                            inline.has_vararg_return = vararg_tail;
                         }
                     }
                 }
@@ -2535,10 +2542,13 @@ impl<'a> Analysis<'a> {
                 // Propagate return types
                 if self.ir.functions[inline_func_idx.val()].return_annotations.is_empty() {
                     let ret_anns = self.func(expected_fn_idx).return_annotations.clone();
+                    let vararg_return = self.func(expected_fn_idx).has_vararg_return;
                     if ret_anns.is_empty() {
                         self.ir.functions[inline_func_idx.val()].explicit_void_return = true;
                     } else {
-                        self.ir.functions[inline_func_idx.val()].return_annotations = ret_anns;
+                        let inline = &mut self.ir.functions[inline_func_idx.val()];
+                        inline.return_annotations = ret_anns;
+                        inline.has_vararg_return = vararg_return;
                     }
                 }
             }

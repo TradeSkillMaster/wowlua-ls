@@ -276,7 +276,7 @@ function getName(name)
 end
 ```
 
-A function that ends in a call to `error()`, or to a function tagged [`@noreturn`](/reference/annotations#metadata-annotations), doesn't fall off the end.
+A function that ends in a call to `error()`, or to a function tagged [`@noreturn`](/reference/annotations#metadata-annotations), doesn't fall off the end. Falling off the end is fine when every return is optional (`string?`) or variadic (`...T`), including a callback whose returns come from the parameter it's passed to (`xpcall(function() … end, handler)`).
 
 ### `redundant-return-value` <Badge type="warning" text="Warning" />
 

@@ -23,8 +23,10 @@ impl DiagnosticPass for MissingReturn {
             .collect();
         for (_func_idx, func) in analysis.local_functions() {
             if func.return_annotations.is_empty() { continue; }
-            // All-optional returns: falling off the end returns nil, which matches Type?
-            if func.return_annotations.iter().all(|t| t.contains_nil()) { continue; }
+            // All-optional returns: falling off the end returns nil, which matches
+            // Type?, and nothing at all for a variadic `...T` tail.
+            let fixed = func.return_annotations.len() - usize::from(func.has_vararg_return);
+            if func.return_annotations[..fixed].iter().all(|t| t.contains_nil()) { continue; }
             let func_node = if let Some(nid) = func.def_node.node_id {
                 SyntaxNode { tree, id: nid }
             } else {

@@ -178,8 +178,17 @@ impl DiagnosticPass for MalformedAnnotation {
                     if class_name.contains("[]") {
                         Some(format!("@{} name '{}' looks like a type expression; did you mean '@type {}'?", tag, class_name, class_name))
                     } else {
+                        // Text after the name is a description, unless it starts
+                        // with a type followed by nothing, a `,` or a marked
+                        // description: parents missing their colon (`@class
+                        // Child Parent`, `@class Foo table<K, V>`, `@class Panel
+                        // Frame, Mixin`, `@class Kid Parent -- note`).
                         let after = r[name_end..].trim();
-                        if !after.is_empty() && !after.starts_with(':') {
+                        let first = crate::annotations::extract_type_prefix(after);
+                        let next = after[first.len()..].trim_start();
+                        if !after.starts_with(':') && !crate::annotations::leading_type(after).is_empty()
+                            && (next.is_empty() || next.starts_with([',', '#', '@']) || next.starts_with("--"))
+                        {
                             Some(format!("@{} parent type requires ':' separator (e.g. @{} Name : Parent)", tag, tag))
                         } else {
                             None
@@ -207,15 +216,18 @@ impl DiagnosticPass for MalformedAnnotation {
                 }
                 "alias" if rest.is_empty() =>
                     Some("@alias requires a name and type".to_string()),
-                "alias" if !rest.contains(char::is_whitespace) => {
+                // Only a description after the name (`@alias Foo -- note`) is no type.
+                "alias" if rest.split_once(char::is_whitespace)
+                    .is_none_or(|(name, after)| !name.contains('<') && crate::annotations::leading_type(after).is_empty()) =>
+                {
                     if next_token_is_continuation(&tok) { None }
                     else { Some("@alias requires a type after the alias name".to_string()) }
                 }
                 "cast" if rest.is_empty() =>
                     Some("@cast requires a variable name and type".to_string()),
-                "cast" if !rest.contains(char::is_whitespace) =>
+                "cast" if crate::annotations::parse_cast_comment(text).is_none() =>
                     Some("@cast requires a type after the variable name".to_string()),
-                "type" if rest.is_empty() =>
+                "type" if crate::annotations::leading_type(rest).is_empty() =>
                     Some("@type requires a type".to_string()),
                 "return" if rest.is_empty() => {
                     if next_token_is_continuation(&tok) { None }

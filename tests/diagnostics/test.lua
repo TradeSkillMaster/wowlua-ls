@@ -850,6 +850,44 @@ local function no_return_mixed()
 end
 _consume(no_return_mixed)
 
+-- A variadic `...T` return may be nothing at all
+---@return ...number
+local function no_return_vararg()
+end
+_consume(no_return_vararg)
+
+---@return string?, ...number
+local function no_return_optional_then_vararg()
+end
+_consume(no_return_optional_then_vararg)
+
+-- ...but a required return before it still needs one
+---@return string, ...number
+local function no_return_required_then_vararg()
+-- ^ diag: missing-return
+end
+_consume(no_return_required_then_vararg)
+
+-- A callback typed by a `fun(...): ...any` parameter may return nothing
+---@param f fun(...): ...any
+local function runCallback(f) return f() end
+runCallback(function() end)
+
+-- ...but an unresolved `...T` doesn't make the return before it optional
+---@param f fun(): string, ...UnknownTail
+local function runStringCallback(f) return f() end
+-- ^ diag: undefined-doc-name
+runStringCallback(function() end)
+--                ^ diag: missing-return
+
+---@class CallbackHolder<F>
+local CallbackHolder = {}
+---@param f F
+function CallbackHolder:Run(f) end
+---@type CallbackHolder<fun(): ...any>
+local callbackHolder
+callbackHolder:Run(function() end)
+
 -- ── Unreachable code ─────────────────────────────────────────────────────
 
 local function test_unreach()
@@ -1518,6 +1556,21 @@ local malformed2d = {}
 ---@class GenChild<K,V> ParentThing
 -- ^ diag: malformed-annotation
 local malformed2e = {}
+
+-- @class with a parent list missing its colon
+---@class ListChild ParentThing, OtherParent
+-- ^ diag: malformed-annotation
+local malformed2e2 = {}
+
+-- @class with a parent missing its colon, then a description
+---@class NotedChild ParentThing -- the noted child
+-- ^ diag: malformed-annotation
+local malformed2e3 = {}
+
+-- @class with a description and no parents is fine
+---@class DescribedThing the thing this file describes
+---@class CommentedThing -- the thing, commented
+local malformed2e4 = {}
 
 -- @class with array type expression (likely meant @type)
 ---@class string[]

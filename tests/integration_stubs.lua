@@ -2033,3 +2033,26 @@ local function SkinButton(frame, button) end
 ---@type Enum.BreakType
 local breakType = nil
 --    ^ links: Enum.BreakType
+
+-- ── `async fun(...)` vendor params ──────────────────────────────────────
+-- A vendor `@param f async fun(...)` keeps its function type (the space after
+-- `async` once cut the type to the bare word `async`)
+xpcall(function() end, print)
+--     ^ sig: fun(f: fun(...): ...any, msgh: function, arg1?: any, ...: any): boolean, any, ...any
+
+-- ── Vendor aliases with a description after the type ────────────────────
+
+-- `---@alias ModelAsset number FileID`, `---@alias ConnectionIptype number
+-- 1=IPv4, 2=IPv6` and `---@alias normalizedValue number [0.0 - 1.0]`: the text
+-- after `number` once left the first two undefined and the third `any`.
+---@type ModelAsset
+--       ^ hover: (alias) ModelAsset = number
+local stubAsset = 1
+---@type ConnectionIptype
+--       ^ hover: (alias) ConnectionIptype = number
+local stubIpType = 1
+---@type normalizedValue
+--       ^ hover: (alias) normalizedValue = number
+local stubRatio = 0.5
+local ipTypes = GetNetIpTypes()
+--    ^ hover: (local) ipTypes: number

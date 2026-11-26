@@ -912,10 +912,9 @@ pub fn strip_return_description(s: &str) -> &str {
 /// path where an `@`-prefixed tail is a meaningful per-case description that
 /// `parse_return_line` captures for tuple-union returns.
 ///
-/// `match_at = true` (`find_inline_description`): used by the single-line
-/// `@alias` parser which consumes the whole remainder as the type — without
-/// stripping, the description glues onto the type body, makes it fail to
-/// resolve, and silently drops the alias from the registry.
+/// `match_at = true` (`find_inline_description`): used by [`leading_type`],
+/// which cuts a `@type`/`@alias`/`@class`/`@cast` body at its marked
+/// description before taking the type at its start.
 fn find_description_marker(s: &str, match_at: bool) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
@@ -949,13 +948,23 @@ pub(super) fn find_inline_description(s: &str) -> Option<usize> {
     find_description_marker(s, true)
 }
 
-/// Parse a `@type` annotation body, dropping an optional trailing LuaCATS
-/// `# description` (unquoted `#`) before parsing the type. The bare `@type`
-/// sites otherwise pass the description into `parse_type`, which then fails to
-/// parse the type at all (e.g. `@type table<K,V> # note` resolved to nothing).
+/// The complete type an annotation body starts with. Whatever follows it is a
+/// description, as on `@param`/`@field`/`@return`, whether it starts with `#`,
+/// `@`, `--` or nothing: `number FileID`, `number? the time …`,
+/// `fun(): table[] -- https://…` and `string # note` all yield their type alone.
+/// Empty when the body is only a description (`-- text`, `# text`).
+pub fn leading_type(body: &str) -> &str {
+    let body = find_inline_description(body).map_or(body, |i| &body[..i]).trim();
+    if body.starts_with("--") {
+        return "";
+    }
+    extract_type_prefix(body).trim()
+}
+
+/// Parse a `@type` annotation body: its [`leading_type`], without the
+/// description after it.
 pub fn parse_type_annotation(body: &str) -> AnnotationType {
-    let body = find_hash_comment(body).map_or(body, |i| &body[..i]);
-    parse_type(body.trim())
+    parse_type(leading_type(body))
 }
 
 /// Parse a `@type` body into one type per assignment target: the LuaLS
@@ -963,14 +972,14 @@ pub fn parse_type_annotation(body: &str) -> AnnotationType {
 /// `parse_multi_return_line`, the list continues only while a type is
 /// immediately followed by a top-level comma, so a single type whose
 /// description contains a comma stays one (`parse_type_annotation`). Empty for
-/// an empty body.
+/// a body with no type (empty, or only a description).
 pub fn parse_type_annotation_list(body: &str) -> Vec<AnnotationType> {
-    if body.trim().is_empty() { return Vec::new(); }
+    if leading_type(body).is_empty() { return Vec::new(); }
     let mut types = Vec::new();
-    let mut rem = find_hash_comment(body).map_or(body, |i| &body[..i]).trim();
+    let mut rem = find_inline_description(body).map_or(body, |i| &body[..i]).trim();
     loop {
         let ty = extract_type_prefix(rem);
-        if ty.trim().is_empty() { break; }
+        if ty.trim().is_empty() || rem.starts_with("--") { break; }
         types.push(parse_type(ty.trim()));
         match rem[ty.len()..].trim_start().strip_prefix(',') {
             Some(next) => rem = next.trim_start(),
@@ -1001,7 +1010,9 @@ pub fn extract_type_prefix(s: &str) -> &str {
                 if !in_single_quote { after_colon = false; after_comma = false; after_pipe = false; after_ampersand = false; }
             }
             _ if in_single_quote || in_double_quote => {}
-            '<' | '(' | '{' | '[' => { depth += 1; after_colon = false; in_fun_ret = false; after_comma = false; after_pipe = false; after_ampersand = false; }
+            // A bracket inside a `fun` return list (`fun(): string[], number`)
+            // doesn't end the list: `in_fun_ret` stays set for the commas after it.
+            '<' | '(' | '{' | '[' => { depth += 1; after_colon = false; after_comma = false; after_pipe = false; after_ampersand = false; }
             '>' | ')' | '}' | ']' => {
                 depth = depth.saturating_sub(1);
                 after_colon = false;
@@ -1026,21 +1037,26 @@ pub fn extract_type_prefix(s: &str) -> &str {
             ',' if depth == 0 => { return &s[..i]; }
             ':' if depth == 0 => { after_colon = true; after_pipe = false; after_ampersand = false; }
             c if c.is_whitespace() && depth == 0 && !after_colon && !after_comma && !after_pipe && !after_ampersand => {
-                // `keyof <target>` is a two-word type: don't terminate on the space
-                // after the `keyof` keyword — the target token is part of the type.
-                let last_word = s[..i].trim_end()
+                // `keyof <target>` and `async fun(...)` are two-word types: don't
+                // terminate on the space after the keyword.
+                let before = s[..i].trim_end();
+                let last_word = before
                     .rsplit(|ch: char| ch.is_whitespace() || ch == '&' || ch == '|')
                     .next().unwrap_or("");
-                if last_word == "keyof" {
+                if last_word == "keyof" || (last_word == "async" && s[i..].trim_start().starts_with("fun(")) {
                     continue;
                 }
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j] == b' ' { j += 1; }
-                if j < bytes.len() && (bytes[j] == b'|' || bytes[j] == b'&') {
-                } else {
+                // `fun(...) : R` — a space before the return colon keeps the return type.
+                let fun_return = in_fun_ret && before.ends_with(')') && bytes.get(j) == Some(&b':');
+                if !(fun_return || matches!(bytes.get(j), Some(b'|' | b'&'))) {
                     return &s[..i];
                 }
             }
+            // Any run of spaces after `|`, `&`, `:` or a return-list `,` still
+            // leads to the type that follows (`string |  number`).
+            c if c.is_whitespace() => {}
             _ => { after_colon = false; after_comma = false; after_pipe = false; after_ampersand = false; }
         }
     }
@@ -1190,6 +1206,46 @@ mod tests {
             other => panic!("{other:?}"),
         }).collect();
         assert_eq!(descs, [Some("Found"), Some("Missing")]);
+    }
+
+    #[test]
+    fn leading_type_drops_the_description() {
+        for (body, ty) in [
+            ("number FileID", "number"),
+            ("number 1=IPv4, 2=IPv6", "number"),
+            ("number [0.0 - 1.0]", "number"),
+            ("string unique id of a unit (GUID)", "string"),
+            ("number? the time at which it played", "number?"),
+            ("number -- the count", "number"),
+            ("number # the count", "number"),
+            ("number#the count", "number"),
+            ("number @ the count", "number"),
+            ("fun(): table[] -- https://example.com", "fun(): table[]"),
+            ("fun(x: number) : boolean whether it matched", "fun(x: number) : boolean"),
+            ("fun(x: number) : boolean, string both", "fun(x: number) : boolean, string"),
+            ("async fun(x: number): boolean the callback", "async fun(x: number): boolean"),
+            ("keyof Foo the keys", "keyof Foo"),
+            ("\"a b\" | \"c\" the choices", "\"a b\" | \"c\""),
+            ("table<string, number> by name", "table<string, number>"),
+            ("A & B -- both", "A & B"),
+            // Extra spaces after `|`, `&`, a return colon or a return-list comma
+            ("string |  number the key", "string |  number"),
+            ("A &  B both", "A &  B"),
+            ("fun(x: number):  string the text", "fun(x: number):  string"),
+            ("fun(): string,  number both", "fun(): string,  number"),
+            // A bracketed return doesn't end the return list
+            ("fun(q: string): string[], number rows and count", "fun(q: string): string[], number"),
+            ("fun(): table<string, number>, number by name", "fun(): table<string, number>, number"),
+            ("-1 the sentinel", "-1"),
+            ("-- only a description", ""),
+            ("# only a description", ""),
+            ("", ""),
+        ] {
+            assert_eq!(leading_type(body), ty, "{body:?}");
+        }
+        // The space before a `fun` return colon keeps the return type.
+        let AnnotationType::Fun(_, returns, _) = parse_type_annotation("fun(x: number) : boolean the predicate") else { panic!() };
+        assert_eq!(returns, [AnnotationType::Simple("boolean".to_string())]);
     }
 
     #[test]

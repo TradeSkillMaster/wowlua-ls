@@ -26,7 +26,7 @@ The hover renders as:
 
 Doc comments are rendered as Markdown, so you can also use `**bold**`, lists, inline `` `code` ``, and links. The doc block must sit directly above the declaration — a truly blank line (one with no `---`) between them detaches it.
 
-Text after the type of a `@param`, `@return`, or `@field` is that item's description, with or without a leading `#`. A doc comment above `@class` describes the class:
+Text after the type of a `@param`, `@return`, or `@field` is that item's description, with or without a leading `#`. On `@type`, `@alias`, `@cast`, and `@class` (after its name and parents), the rest of the line after a complete type is likewise a comment, whether it starts with `#`, `--`, or nothing: `---@alias ModelAsset number FileID` is a `number`, and `---@type number? -- last update` is a `number?`. Right after a `@class` name with no parents, start the comment with `--` or `#`: a single word there (`---@class Player Character`) reads as a parent missing its `:`, and is reported as `malformed-annotation`. A doc comment above `@class` describes the class:
 
 ```lua
 ---A saved character profile.

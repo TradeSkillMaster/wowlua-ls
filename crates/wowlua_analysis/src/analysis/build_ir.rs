@@ -4648,9 +4648,9 @@ impl<'a> Analysis<'a> {
                         let text = t.text();
                         let content = text.trim_start_matches('-').trim();
                         if let Some(rest) = content.strip_prefix("@type") {
-                            let rest = rest.trim();
-                            if !rest.is_empty() {
-                                return Some(crate::annotations::parse_type(rest));
+                            let ty = crate::annotations::leading_type(rest);
+                            if !ty.is_empty() {
+                                return Some(crate::annotations::parse_type(ty));
                             }
                         }
                         return None;

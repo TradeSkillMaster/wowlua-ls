@@ -3,7 +3,7 @@ use crate::ast::AstNode;
 use crate::syntax::SyntaxKind;
 use crate::syntax::{SyntaxNode, NodeOrToken};
 use crate::types::{ResolvedOverload, ValueType};
-use annotation_types::{find_hash_comment, find_inline_description, trailing_description};
+use annotation_types::{find_hash_comment, trailing_description};
 use crate::syntax::stack::ensure_sufficient_stack;
 
 // The annotation type *data model* (`AnnotationType`, `TuplePosition`,
@@ -446,13 +446,16 @@ pub fn parse_cast_comment(text: &str) -> Option<(&str, CastMode, &str)> {
     let content = after.trim_end_matches("]]").trim();
     let (var_name, type_str) = content.split_once(char::is_whitespace)?;
     let type_str = type_str.trim();
+    // A `--` here starts the description, not a `-` remove.
     let (mode, type_str) = if let Some(s) = type_str.strip_prefix('+') {
-        (CastMode::Add, s.trim())
-    } else if let Some(s) = type_str.strip_prefix('-') {
-        (CastMode::Remove, s.trim())
+        (CastMode::Add, s)
+    } else if let Some(s) = type_str.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+        (CastMode::Remove, s)
     } else {
         (CastMode::Replace, type_str)
     };
+    // The text after the type is a description (`@cast x Foo -- note`).
+    let type_str = leading_type(type_str);
     if type_str.is_empty() {
         return None;
     }
@@ -1923,6 +1926,33 @@ fn parse_field_header(after_field: &str) -> Option<(Visibility, &str, bool, &str
     Some((vis, name, is_optional, type_str))
 }
 
+/// The parents an `@class Name : …` line lists after its colon: comma-separated
+/// types, each of which may be an intersection (`Bar & Baz`). The list ends at
+/// the first type not followed by a comma; the rest of the line is the class's
+/// description (`@class Child : Base the child`, `@class Child : Base -- note`).
+fn class_parent_names(parents_str: &str) -> Vec<String> {
+    let mut parents = Vec::new();
+    let mut rem = parents_str.trim();
+    loop {
+        let ty = leading_type(rem);
+        if ty.is_empty() { break; }
+        // Support intersection syntax: @class Foo : Bar & Baz
+        for parent in annotation_types::split_at_top_level(ty, '&') {
+            let parent = parent.trim();
+            if !parent.is_empty() {
+                parents.push(parent.to_string());
+            }
+        }
+        // `ty` is a slice of `rem`, so what follows it starts at its end.
+        let after = &rem[ty.as_ptr() as usize - rem.as_ptr() as usize + ty.len()..];
+        match after.trim_start().strip_prefix(',') {
+            Some(next) => rem = next.trim_start(),
+            None => break,
+        }
+    }
+    parents
+}
+
 // ── Line parsing ─────────────────────────────────────────────────────────────
 
 fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
@@ -1997,15 +2027,7 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
                     let parents_str = parents_str.trim();
                     // Skip inline table type syntax: { [K]: V, ... }
                     if !parents_str.starts_with('{') {
-                        for comma_part in annotation_types::split_at_top_level(parents_str, ',') {
-                            // Support intersection syntax: @class Foo : Bar & Baz
-                            for parent in annotation_types::split_at_top_level(comma_part.trim(), '&') {
-                                let parent = parent.trim();
-                                if !parent.is_empty() {
-                                    block.class_parents.push(parent.to_string());
-                                }
-                            }
-                        }
+                        block.class_parents = class_parent_names(parents_str);
                     }
                 }
             }
@@ -2050,16 +2072,11 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             let after_name = rest[alias_name_end..].trim();
             // Strip leading colon from type portion (for `@alias Foo<K,V>: TYPE` syntax)
             let type_str = after_name.strip_prefix(':').unwrap_or(after_name).trim();
-            // Strip a trailing `# ...` / `@ ...` description (LuaCATS allows a
-            // per-alias doc comment, e.g. `@alias T table<string, V> # Frame
-            // name`). Without this the comment is glued onto the type body and
-            // the whole thing fails to resolve, silently dropping the alias from
-            // the registry.
-            let type_str = if let Some(desc_pos) = find_inline_description(type_str) {
-                type_str[..desc_pos].trim()
-            } else {
-                type_str
-            };
+            // The text after the type is the alias's description
+            // (`@alias ModelAsset number FileID`, `@alias T table<string, V> # Frame
+            // name`). Glued onto the type body, it fails to resolve and silently
+            // drops the alias from the registry.
+            let type_str = leading_type(type_str);
             if !name_raw.is_empty() {
                 // Parse type params: @alias Foo<K, V> TYPE → name="Foo", type_params=["K","V"]
                 // Constraints are supported too: @alias Foo<T: Animal> → params=["T"], constraints=[Some("Animal")]
@@ -2526,7 +2543,8 @@ pub use annotation_types::{
     format_annotation_type, substitute_alias_type_params, Instantiations, match_projection, is_generic_projection,
     union_drops_projections,
     detect_event_params, detect_event_params_from_generic, parse_type, parse_return_line,
-    strip_return_description, extract_type_prefix, type_exceeds_depth_limit, MAX_TYPE_DEPTH,
+    strip_return_description, extract_type_prefix, leading_type,
+    type_exceeds_depth_limit, MAX_TYPE_DEPTH,
 };
 pub use annotation_types::OverloadSig;
 pub use annotation_types::parse_overload;
@@ -2764,5 +2782,45 @@ mod tests {
         assert_eq!(parse_cast_comment("--- @cast x -nil"), Some(("x", CastMode::Remove, "nil")));
         // The tag boundary rules out `@casting`.
         assert!(!is_cast_comment("---@casting x Foo"));
+    }
+
+    #[test]
+    fn cast_comment_description_is_not_the_type() {
+        for (form, expected) in [
+            ("---@cast x Foo -- note", Some(("x", CastMode::Replace, "Foo"))),
+            ("---@cast x Foo # note", Some(("x", CastMode::Replace, "Foo"))),
+            ("---@cast x Foo the note", Some(("x", CastMode::Replace, "Foo"))),
+            ("---@cast x fun(): table[] -- https://example.com", Some(("x", CastMode::Replace, "fun(): table[]"))),
+            ("---@cast x +Foo -- note", Some(("x", CastMode::Add, "Foo"))),
+            ("---@cast x -nil -- note", Some(("x", CastMode::Remove, "nil"))),
+            ("---@cast x - nil", Some(("x", CastMode::Remove, "nil"))),
+            ("--[[@cast x Foo -- note]]", Some(("x", CastMode::Replace, "Foo"))),
+            // A description alone is no type, not a `-` remove.
+            ("---@cast x -- note", None),
+            ("---@cast x # note", None),
+        ] {
+            assert_eq!(parse_cast_comment(form), expected, "{form:?}");
+        }
+    }
+
+    #[test]
+    fn class_parents_end_at_the_description() {
+        for (line, parents) in [
+            ("---@class C : Base -- note", &["Base"][..]),
+            ("---@class C : Base the child", &["Base"]),
+            ("---@class C : Base # note", &["Base"]),
+            ("---@class C : A, B -- note", &["A", "B"]),
+            ("---@class C : A & B both", &["A", "B"]),
+            ("---@class C : A, B & D, E", &["A", "B", "D", "E"]),
+            ("---@class C : table<string, number> by name", &["table<string, number>"]),
+            ("---@class C : Box<A, B> the box", &["Box<A, B>"]),
+            ("---@class C : 1 | 2 | 3  -- note", &["1 | 2 | 3"]),
+            ("---@class C -- note : NotAParent", &[]),
+            ("---@class C the class : NotAParent", &[]),
+        ] {
+            let block = parse(&[line]);
+            assert_eq!(block.class.as_deref(), Some("C"), "{line:?}");
+            assert_eq!(block.class_parents, parents, "{line:?}");
+        }
     }
 }

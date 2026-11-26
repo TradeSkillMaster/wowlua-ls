@@ -4101,6 +4101,15 @@ fn luals_annotations() {
 }
 
 #[test]
+fn annotation_trailing_text() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/annotation-trailing-text.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn multi_return_inference() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/multi-return-inference.lua",
