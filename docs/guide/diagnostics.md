@@ -167,6 +167,24 @@ The same check applies to constrained parameterized aliases (`@alias Name<T: Con
 local w = {}
 ```
 
+### `param-constraint-mismatch` <Badge type="warning" text="Warning" />
+
+A method marked `@requires T: Constraint` is called on a receiver whose class type parameter `T` doesn't satisfy the constraint:
+
+```lua
+---@class Toggle<T>
+local Toggle = {}
+
+---@requires T: boolean
+function Toggle:Flip() end
+
+---@type Toggle<string>
+local label = {}
+label:Flip() -- param-constraint-mismatch: Flip() requires `T` to be `boolean`, but it is `string`
+```
+
+Call the method only on receivers whose type argument satisfies the constraint (a `Toggle<boolean>` here), or widen the `@requires` constraint if the method works for other types too.
+
 ### `need-check-nil` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
 
 Field/method access on a possibly-nil value:
@@ -181,6 +199,25 @@ end
 A possibly-nil argument for a parameter that doesn't accept nil is reported here too, rather than as `type-mismatch`.
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["need-check-nil"] }`
+
+### `nil-index` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+Bracket-indexing a table with a key that may be `nil`. Writing to `t[nil]` is a runtime error (`table index is nil`):
+
+```lua
+local seen = {}
+
+---@param name string?
+local function markSeen(name)
+    seen[name] = true -- nil-index: possibly-nil table key of type `string?`
+end
+
+markSeen("Thrall")
+```
+
+Check the key first (`if name then seen[name] = true end`), or declare the parameter non-optional if it never receives `nil`.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["nil-index"] }`
 
 ### `grouped-return-mismatch` <Badge type="warning" text="Warning" />
 
@@ -291,6 +328,33 @@ function getName()
 end
 ```
 
+### `multi-return-projection` <Badge type="warning" text="Warning" />
+
+A call whose return type is `returns<F>` isn't assigned to one variable per return value, while the function given as `F` has more than one. Only `F`'s first return value carries through the projection, so when the call's values are passed on, as in a `return`, the others lose their types:
+
+```lua
+---@generic F
+---@param fn F
+---@return returns<F>
+local function run(fn)
+    return fn()
+end
+
+---@return boolean, string
+local function tryLoad()
+    return false, "not ready"
+end
+
+local function load()
+    return run(tryLoad) -- multi-return-projection
+end
+
+local ok, err = load() -- err: unknown type
+print(ok, err)
+```
+
+Assigning the call to one variable per return value types each of them, so `local ok, err = run(tryLoad)` followed by `return ok, err` fixes it, as does annotating the wrapper (`---@return boolean, string` on `load`).
+
 ### `implicit-nil-return` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
 
 Bare `return` in a function with all-optional `@return` types:
@@ -383,6 +447,30 @@ local p = {}
 p.level = 10 -- inject-field
 ```
 
+### `duplicate-set-field` <Badge type="warning" text="Warning" />
+
+A `@class` field is overwritten before anything reads its previous value, so the first value is thrown away. Usually a copy-paste slip where the second line meant another field:
+
+```lua
+---@class Point
+---@field x number
+---@field y number
+
+---@param px number
+---@param py number
+---@return Point
+local function makePoint(px, py)
+    local p = { x = 0, y = 0 } --[[@as Point]]
+    p.x = px
+    p.x = py -- duplicate-set-field: field 'x' already set on 'Point'
+    return p
+end
+
+print(makePoint(1, 2).y)
+```
+
+Fix the field name, or delete the assignment that's overwritten. Only writes separated by nothing but assignments to other tables' fields are reported, and not when one of those assignments, or the second write itself, reads the field (`q.z = p.x`, `p.x = p.x + 1`) or uses the table (`q.z = p`).
+
 ### `create-global` <Badge type="warning" text="Warning" />
 
 Creating a global variable (assignment or function definition without `local`):
@@ -406,6 +494,22 @@ Missing required fields when constructing a `@class` table:
 ---@type Config
 local cfg = { name = "test" } -- missing-fields: debug
 ```
+
+### `duplicate-index` <Badge type="warning" text="Warning" />
+
+The same key appears twice in one table constructor. Only the last value is kept:
+
+```lua
+local defaults = {
+    width = 100,
+    height = 50,
+    width = 200, -- duplicate-index: duplicate field 'width'
+}
+
+print(defaults.width, defaults.height)
+```
+
+Named keys (`width = …`) and string keys in brackets (`["width"] = …`) are both checked. Remove the entry you don't want.
 
 ## Annotation diagnostics
 
@@ -477,6 +581,187 @@ Unknown or incomplete `---@` annotation, or a type nested more than 64 levels de
 
 Unknown code in `@diagnostic` directives.
 
+### `doc-field-no-class` <Badge type="warning" text="Warning" />
+
+A `@field` that isn't in the same comment block as a `@class` (or `@enum`), so it belongs to no class and is ignored. The `---@field` line is reported:
+
+```lua
+---@field name string
+local settings = { name = "default" }
+
+print(settings.name)
+```
+
+Put the `@class` line at the top of the block. A blank line ends a comment block, so a `@field` separated from its `@class` by one is reported too.
+
+### `doc-func-no-function` <Badge type="warning" text="Warning" />
+
+A function annotation (`@param`, `@return`, `@overload`, `@generic`, `@nodiscard`, `@deprecated`, …) that isn't attached to a function, so it has no effect. Typically the annotation was left behind when code moved. Here the `---@param` line is reported, since it sits above a variable rather than above `log`:
+
+```lua
+---@param msg string
+local prefix = "[MyAddon] "
+
+local function log(msg)
+    print(prefix .. msg)
+end
+
+log("loaded")
+```
+
+Move the annotation to the comment block directly above the function it describes (`local function`, `function M.name`, `M.name = function`, or a function passed as a call argument). `@overload`, `@deprecated`, and `@constructor` are also allowed in a `@class` block, and `@param` in an `@event` block.
+
+### `nil-table-key` <Badge type="warning" text="Warning" />
+
+A `table<K, V>` type whose key type includes `nil`. A Lua table can't have a `nil` key, so the annotation describes a table that can't exist. The annotation line is reported:
+
+```lua
+---@type table<string?, number>
+local scores = {}
+
+scores.Thrall = 10
+```
+
+Drop the `?` from the key type (`table<string, number>`). If lookups may use a missing key, guard the key where you index instead. Checked in `@type`, `@param`, `@return`, `@overload`, `@field`, `@alias`, and `@class Name : table<K, V>`.
+
+### `mixed-enum-values` <Badge type="warning" text="Warning" />
+
+An `@enum` whose values aren't all numbers or all strings. An enum is compatible with `number` or with `string`, depending on its values, and can't be both. The `---@enum` line is reported:
+
+```lua
+---@enum Quality
+local Quality = {
+    Common = 1,
+    Rare = "rare",
+}
+
+print(Quality.Common)
+```
+
+Make the values all one type. If what you need is the set of keys and the values are data, use [`@enum (key)`](/guide/classes#key-based-enums-enum-key), which this check doesn't apply to.
+
+### `redundant-class-generic` <Badge type="warning" text="Warning" />
+
+A method on a generic class redeclares the class's type parameter with `@generic`, or declares `@param self` with it. Both are redundant: the class's `T` is already in scope in its methods' annotations. Here the `---@generic T` line is reported:
+
+```lua
+---@class Stack<T>
+local Stack = {}
+
+---@generic T
+---@param value T
+function Stack:Push(value) end
+```
+
+Delete the `@generic` line (and any `@param self Stack<T>`).
+
+### `duplicate-constructor` <Badge type="warning" text="Warning" />
+
+A `@class` block names more than one constructor. Each `@constructor` line after the first is reported:
+
+```lua
+---@class Widget
+---@constructor New
+---@constructor Create
+local Widget = {}
+
+function Widget:New() end
+function Widget:Create() end
+```
+
+A class has one constructor. Keep the `@constructor` line for the method that initializes instances.
+
+### `constructor-return` <Badge type="warning" text="Warning" />
+
+A constructor has a `@return` annotation other than `@return self`. A `@constructor` method initializes `self`, and calling the class (`Widget(...)`) produces an instance of the class, so a declared return type contradicts it:
+
+```lua
+---@class Widget
+---@field name string
+local Widget = {}
+
+---@constructor
+---@param name string
+---@return boolean
+function Widget:Init(name) -- constructor-return
+    self.name = name
+    return true
+end
+```
+
+Remove the `@return` line, or write `@return self` for a constructor that returns the instance. A subclass method that overrides an inherited constructor is checked too.
+
+### `builds-field-not-self` <Badge type="warning" text="Warning" />
+
+A [`@builds-field`](/guide/builder-pattern) method declares `@return ClassName` instead of `@return self`. The builder pattern carries the fields added so far through `self`, so returning the plain class type loses them:
+
+```lua
+---@class QueryBuilder
+local QueryBuilder = {}
+
+---@param name string
+---@builds-field 1 string
+---@return QueryBuilder
+function QueryBuilder:AddColumn(name) -- builds-field-not-self
+    return self
+end
+```
+
+Change the return annotation to `@return self`.
+
+### `return-self-class-name` <Badge type="tip" text="Hint" />
+
+A method returns `self` but its annotation names the class (`@return ClassName`) instead of `@return self`:
+
+```lua
+---@class TextBuffer
+local TextBuffer = {}
+
+---@param text string
+---@return TextBuffer
+function TextBuffer:Append(text) -- return-self-class-name
+    print(text)
+    return self
+end
+```
+
+With `@return self`, a call on a subclass instance returns the subclass type, so chained calls keep its fields and methods. It's only reported when the method actually returns bare `self` somewhere; a method returning another instance of the class (`return self.parent`) is left alone.
+
+### `incomplete-signature-doc` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
+
+A function has some `@param`/`@return` annotations but not all of them: a parameter without `@param`, or a function that returns a value without `@return`:
+
+```lua
+---@param name string
+local function greet(name, greeting) -- incomplete-signature-doc (on `greeting`)
+    print(greeting .. ", " .. name)
+end
+
+greet("Jaina", "Hello")
+```
+
+Functions with no annotations at all aren't reported (see `missing-param-annotation` for those). The quick fix generates the missing annotations.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["incomplete-signature-doc"] }`
+
+### `missing-param-annotation` / `missing-return-annotation` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
+
+A function other files can call has a parameter without `@param` (`missing-param-annotation`, on the parameter), or returns a value without `@return` (`missing-return-annotation`, on the `function` keyword). Unlike `incomplete-signature-doc`, these fire on functions with no annotations at all:
+
+```lua
+---@class Inventory
+---@field items table<number, number>
+local Inventory = { items = {} }
+
+function Inventory:Count(itemID) -- missing-param-annotation, missing-return-annotation
+    return self.items[itemID] or 0
+end
+```
+
+Only functions reachable from other files are checked: globals, and functions on a global table, a `@class`, or the addon namespace. `local function`s, anonymous functions, and functions on a table that never leaves its file are skipped. See the [reference](/reference/diagnostics#missing-param-annotation-missing-return-annotation) for the full rules.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["missing-param-annotation", "missing-return-annotation"] }`
+
 ## Code quality diagnostics
 
 ### `unused-local` <Badge type="tip" text="Hint" />
@@ -487,6 +772,22 @@ Unreferenced local variable. An unused local function (`local function f()` or `
 
 A function (global, method, or local) that nothing in the workspace references. Enable with `"diagnostics": { "enable": ["unused-function"] }` in `.wowluarc.json`. See the [reference](/reference/diagnostics#unused-function) for what counts as a reference.
 
+### `unused-vararg` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
+
+A function declares `...` but its body never uses it:
+
+```lua
+local function log(msg, ...) -- unused-vararg
+    print(msg)
+end
+
+log("loaded", 1, 2)
+```
+
+Remove the `...`: Lua drops extra arguments to a function without one, so callers don't need to change. A `...` inside a nested function belongs to that function, so it doesn't count as a use.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["unused-vararg"] }`
+
 ### `redefined-local` <Badge type="warning" text="Warning" />
 
 Same-scope local variable redefinition.
@@ -494,6 +795,79 @@ Same-scope local variable redefinition.
 ### `shadowed-local` <Badge type="tip" text="Hint" />
 
 Local variable shadows a variable from an outer scope. Fires for `local` declarations, for-loop variables, and function parameters. Suppressed for `_`-prefixed names.
+
+### `redundant-value` <Badge type="warning" text="Warning" />
+
+An assignment has more values than variables. The extra values are evaluated and dropped:
+
+```lua
+local width, height = 100, 50, 25 -- redundant-value: 3 value(s) assigned to 2 variable(s)
+
+print(width, height)
+```
+
+Remove the extra value, or add the variable it was meant for. The quick fix removes the surplus values.
+
+### `unbalanced-assignments` <Badge type="warning" text="Warning" />
+
+An assignment has more variables than values, so the last variables get `nil`. Also reported when the last value is a call that returns fewer values than the variables it fills:
+
+```lua
+local x, y, z = 1, 2 -- unbalanced-assignments: 3 variable(s) but only 2 value(s)
+
+---@return number, number
+local function cursorPosition()
+    return 0, 0
+end
+
+local cx, cy, scale = cursorPosition() -- unbalanced-assignments
+
+print(x, y, z, cx, cy, scale)
+```
+
+Supply the missing value, writing `nil` if that's intended (`local x, y, z = 1, 2, nil`), or drop the extra variable. `local a, b` with no values at all isn't reported.
+
+### `redundant-or` / `redundant-and` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
+
+An `or` whose left side is never falsy, so its right side never runs (`redundant-or`), or an `and` whose left side is never truthy (its right side never runs) or never falsy (the `and` does nothing) (`redundant-and`):
+
+```lua
+---@param options table
+---@param count number
+local function configure(options, count)
+    options = options or {} -- redundant-or: left side is always truthy (`table`)
+    return count and count > 0 -- redundant-and: left side is always truthy (`number`)
+end
+
+print(configure({}, 1))
+```
+
+Either the fallback is dead code, or the annotation is wrong: if callers may pass `nil`, declare the parameter optional (`table?`). The `x and y or z` idiom isn't reported for its `or`.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["redundant-or", "redundant-and"] }`
+
+### `redundant-condition` <Badge type="tip" text="Hint" /> <Badge type="info" text="Off by default" />
+
+An `if`, `elseif`, `while`, or `repeat … until` condition that is always true or always false:
+
+```lua
+---@param frame Frame
+---@param level number
+local function refresh(frame, level)
+    if frame then -- redundant-condition: condition is always truthy (`Frame`)
+        frame:Show()
+    end
+    if level == "max" then -- redundant-condition: a number never equals a string
+        frame:Hide()
+    end
+end
+
+refresh(UIParent, 1)
+```
+
+As with `redundant-or`, the condition is either dead code or a sign the annotation is wrong. `while true do` and `repeat … until false` aren't reported. See the [reference](/reference/diagnostics#redundant-condition) for every pattern it detects.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["redundant-condition"] }`
 
 ### `unreachable-code` / `code-after-break` <Badge type="tip" text="Hint" />
 
@@ -548,6 +922,44 @@ Retail 12.x only. Flags operations that error when a value is secret: arithmetic
 ### `access-private` / `access-protected` <Badge type="warning" text="Warning" />
 
 Accessing a private or protected field from outside its visibility scope.
+
+### `unknown-callback-event` <Badge type="warning" text="Warning" /> <Badge type="info" text="Off by default" />
+
+An event name passed to a callback registry's `RegisterCallback`, `TriggerEvent`, or similar method that the registry never declared with `GenerateCallbackEvents`. Usually a typo in the event name:
+
+```lua
+local _, ns = ...
+
+ns.Events = CreateFromMixins(CallbackRegistryMixin)
+ns.Events:OnLoad()
+ns.Events:GenerateCallbackEvents({ "ItemAdded", "ItemRemoved" })
+
+ns.Events:RegisterCallback("ItemAded", function() end) -- unknown-callback-event
+```
+
+Correct the name, or add it to the `GenerateCallbackEvents` list. Event names complete inside the string, so picking from the completion list avoids the typo. Only string literals are checked, and a registry whose event list can't be fully resolved isn't checked at all. See [`@callback-event-arg`](/reference/annotations#callback-event-arg-n) for which registries are recognized.
+
+Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["unknown-callback-event"] }`
+
+### `class-shadows-builtin` <Badge type="warning" text="Warning" />
+
+A workspace `@class` with its own `@field`s uses the name of a built-in WoW API class. Its fields are merged into the built-in class, so every value of that type appears to have them: with this declaration, `CreateFrame("Button").label` reads as a `string` anywhere in the workspace, though no real button has one. The `---@class` line is reported:
+
+```lua
+---@class Button
+---@field label string
+---@field onClick fun()
+```
+
+Rename the class (`MyAddonButton`). Declaring a built-in name with no `@field`s, as mixins and frame-typing idioms do, isn't reported. If you mean to extend the built-in type, suppress it on the `@class` line with `---@diagnostic disable-line: class-shadows-builtin`.
+
+## Analysis limits
+
+### `safety-limit` <Badge type="danger" text="Error" />
+
+Analysis of the file stopped early because it hit an internal limit, so some types and diagnostics in the file may be missing. It's reported at the top of the file, except for an expression chained about 10,000 operations long (`a + b + c …`, `t.a.b.c…`) or code nested several hundred levels deep, which is reported where it's cut off and isn't analyzed past that point. These limits are far beyond hand-written code, so there's no short example; generated files are what reach them.
+
+Split the long expression or deep nesting into smaller pieces. For generated data you don't need checked, move the file into a [`library`](/guide/configuration#library) directory, or disable the code for the file with `---@diagnostic disable: safety-limit` at the top.
 
 ## Strict typing diagnostics <Badge type="tip" text="Hint" />
 
