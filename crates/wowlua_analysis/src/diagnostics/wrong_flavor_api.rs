@@ -41,7 +41,7 @@ impl DiagnosticPass for WrongFlavorApi {
             {
                 continue;
             }
-            let active = analysis.active_flavors_for_expr(*callee, scope_idx);
+            let active = analysis.active_flavors_for_expr(*callee, scope_idx, call_range.0);
             let missing_mask = crate::flavor::unsupported_flavors(active, call_mask);
             if missing_mask == 0 { continue; }
             let name = analysis.function_name(func_idx).unwrap_or_else(|| {

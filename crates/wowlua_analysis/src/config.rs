@@ -1050,10 +1050,23 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
                 continue;
             }
 
-            // Accumulate per-file flavors (union across TOCs that list the file)
+            // Accumulate per-file flavors (union across TOCs that list the file).
+            // A listed `.xml` loads its `<Script>`s and `<Include>`s on the same
+            // flavors, so those files get the line's mask too.
             for (path, line_flavor) in file_lines {
                 let effective = effective_toc_flavor & line_flavor;
-                if effective != 0 {
+                if effective == 0 {
+                    continue;
+                }
+                let mut loaded = vec![path];
+                let mut seen = HashSet::default();
+                while let Some(path) = loaded.pop() {
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    if is_xml_path(&path) {
+                        loaded.extend(xml_included_paths(&path));
+                    }
                     *file_flavors.entry(path).or_insert(0) |= effective;
                 }
             }
@@ -1064,6 +1077,26 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
     file_flavors.retain(|_, v| *v != crate::flavor::FLAVOR_ALL);
 
     TocParseResult { saved_variables, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor }
+}
+
+fn is_xml_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+}
+
+/// The files `xml` loads (`<Script file>` and `<Include file>`), resolved
+/// against its directory. Empty when it can't be read.
+fn xml_included_paths(xml: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(xml) else { return Vec::new() };
+    let dir = xml.parent().unwrap_or(Path::new(""));
+    crate::xml_scan::xml_loaded_files(&text).into_iter()
+        .map(|file| {
+            let file = PathBuf::from(file.replace('\\', "/"));
+            // Collapse a `..` the include climbs with, leaving the directory's
+            // own spelling (the one the TOC-listed paths have) alone otherwise.
+            let climbs = file.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+            if climbs { normalize_lexically(&dir.join(file)) } else { dir.join(file) }
+        })
+        .collect()
 }
 
 /// Expand `[Family]` and `[Game]` variables in a TOC file path. Each expansion
@@ -2816,6 +2849,74 @@ UI\\Panel.lua
                    crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_toc_xml_includes_carry_flavor() {
+        use crate::flavor::{FLAVOR_CLASSIC, FLAVOR_CLASSIC_ERA, FLAVOR_FOREVER, FLAVOR_RETAIL};
+        let dir = std::env::temp_dir().join("wowlua_ls_test_toc_xml_includes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Core")).unwrap();
+        std::fs::create_dir_all(dir.join("Plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("Shared")).unwrap();
+
+        // The retail TOC and the Classic ones each list their own XML; both
+        // include the plugins' XML.
+        std::fs::write(dir.join("MyAddon.toc"), "## Interface: 120001\nInit.lua\nmodules.xml\n").unwrap();
+        std::fs::write(dir.join("MyAddon_Vanilla.toc"), "## Interface: 11508\nmodules_Classic.xml\n").unwrap();
+        std::fs::write(dir.join("MyAddon_Mists.toc"), "## Interface: 50503\nmodules_Classic.xml\n").unwrap();
+        std::fs::write(dir.join("modules.xml"), r#"<Ui>
+<!--@do-not-package@-->
+<Include file="Core\modules.xml"/>
+<Include file="Plugins\modules.xml"/>
+<!--@end-do-not-package@-->
+<!-- <Script file="Commented.lua"/> -->
+</Ui>"#).unwrap();
+        std::fs::write(dir.join("modules_Classic.xml"), r#"<Ui>
+<Include file="Core\modules_Classic.xml"/>
+<Include file="Plugins\modules.xml"/>
+</Ui>"#).unwrap();
+        std::fs::write(dir.join("Core/modules.xml"), r#"<Ui><Script file="Prototype.lua"/><Script file="Core.lua"/></Ui>"#).unwrap();
+        std::fs::write(dir.join("Core/modules_Classic.xml"), r#"<Ui><Script file="Prototype_Classic.lua"/><Script file="Core.lua"/></Ui>"#).unwrap();
+        // A `..` path, a `<Script>` with an element body, and an include cycle.
+        std::fs::write(dir.join("Plugins/modules.xml"), r#"<Ui>
+<Script file="Bars.lua"></Script>
+<Include file="..\Shared\shared.xml"/>
+</Ui>"#).unwrap();
+        std::fs::write(dir.join("Shared/shared.xml"), r#"<Ui><Script file="Util.lua"/><Include file="..\Plugins\modules.xml"/></Ui>"#).unwrap();
+
+        let result = parse_toc_files(&dir);
+        let flavor = |p: &str| result.file_flavors.get(&dir.join(p)).copied();
+        let classic = FLAVOR_CLASSIC | FLAVOR_CLASSIC_ERA;
+        // The unsuffixed TOC loads on the retail client: Retail and Forever.
+        let mainline = FLAVOR_RETAIL | FLAVOR_FOREVER;
+        assert_eq!(flavor("Init.lua"), Some(mainline), "listed by the retail TOC");
+        assert_eq!(flavor("Core/Prototype.lua"), Some(mainline), "through the retail XML");
+        assert_eq!(flavor("Core/Prototype_Classic.lua"), Some(classic), "through the Classic XML");
+        // Loaded by every TOC (through both XMLs): no restriction, so no entry.
+        assert_eq!(flavor("Core/Core.lua"), None);
+        assert_eq!(flavor("Plugins/Bars.lua"), None);
+        assert_eq!(flavor("Shared/Util.lua"), None);
+        assert_eq!(flavor("Commented.lua"), None, "a commented-out element loads nothing");
+
+        let mut configs = ProjectConfigs::default();
+        configs.try_load_toc(&dir);
+        assert_eq!(configs.flavors_for(&dir.join("Core/Prototype_Classic.lua")), classic);
+        assert_eq!(configs.addon_flavors_for(&dir.join("Core/Prototype.lua")), FLAVOR_RETAIL);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_xml_loaded_files() {
+        let files = crate::xml_scan::xml_loaded_files(r#"<Ui xmlns="http://www.blizzard.com/wow/ui/">
+<Script file="A.lua"/>
+<Include file=" Sub\b.xml "/>
+<Script>print("inline")</Script>
+<Frame name="F"><Scripts><OnLoad>self:Hide()</OnLoad></Scripts></Frame>
+<!-- <Include file="Off.xml"/> -->
+</Ui>"#);
+        assert_eq!(files, ["A.lua", "Sub\\b.xml"]);
     }
 
     #[test]

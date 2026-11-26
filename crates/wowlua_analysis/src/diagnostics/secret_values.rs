@@ -4,10 +4,11 @@
 //! guards is already reflected in the resolved operand types.
 
 use crate::analysis::{AccessKind, AnalysisResult};
+use crate::analysis::secret_context::SecretArgKey;
 use crate::ast::Operator;
 use crate::secrets::{SecretArgsPolicy, SecretRule};
 use crate::syntax::tree::SyntaxTree;
-use crate::syntax::{SyntaxNode, TextSize};
+use crate::syntax::{SyntaxKind, SyntaxNode, TextSize};
 use crate::types::{Expr, ExprId, ScopeIndex, SymbolIdentifier, SymbolIndex, ValueType};
 use super::{unwrap_to_inner_expr, DiagnosticDef, DiagnosticPass, WowDiagnostic};
 
@@ -30,8 +31,14 @@ pub struct SecretReport {
     pub culprit: ExprId,
 }
 
-/// Every `secret-*` report for this file, in the order the checks produce them.
+/// Every `secret-*` report for this file, in the order the checks produce them,
+/// with the later uses of a value folded into its first ([`one_report_per_value`]).
 pub fn secret_reports(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<SecretReport> {
+    one_report_per_value(analysis, tree, every_secret_report(analysis, tree))
+}
+
+/// Every `secret-*` report for this file, none folded.
+fn every_secret_report(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<SecretReport> {
     let mut reports = Vec::new();
     if !analysis.secrets_enabled() {
         return reports;
@@ -45,6 +52,91 @@ pub fn secret_reports(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<Secre
     reports
 }
 
+/// Fold each report into an earlier one of the same code blaming the same
+/// variable, or field chain on one, when that earlier use always runs first:
+/// its error stops the code before the later use, and one guard where the value
+/// is fetched covers both. The kept report counts the uses it stands for. A use
+/// the earlier one doesn't always precede — after a loop or branch it sits in,
+/// or after the right side of an `and`/`or` — keeps its own report, as does one
+/// of another code (which a config or `@diagnostic` directive may leave shown
+/// when it hides the first). A reassignment (a new value, so a new key) or a
+/// write to the field chain in between starts over.
+fn one_report_per_value(analysis: &AnalysisResult, tree: &SyntaxTree, reports: Vec<SecretReport>) -> Vec<SecretReport> {
+    struct Kept {
+        key: SecretArgKey,
+        code: &'static str,
+        report: usize,
+        /// The source the kept use always runs before (when it runs at all).
+        dominates: (u32, u32),
+        /// The start of the last use folded into it.
+        last: u32,
+    }
+    let root = SyntaxNode::new_root(tree);
+    let mut order: Vec<usize> = (0..reports.len()).collect();
+    order.sort_by_key(|&i| reports[i].range);
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut folded = vec![0usize; reports.len()];
+    let mut dropped = vec![false; reports.len()];
+    for i in order {
+        let Some(key) = analysis.ir.secret_arg_key(reports[i].culprit)
+            .filter(|key| matches!(key, SecretArgKey::Symbol(..) | SecretArgKey::Field(..)))
+        else { continue };
+        let (code, start) = (reports[i].def.code, reports[i].range.0);
+        let into = kept.iter_mut().rev().find(|k| {
+            k.key == key
+                && k.code == code
+                && (k.dominates.0..k.dominates.1).contains(&start)
+                && !analysis.ir.field_written_before(&key, (k.last, start), start)
+        });
+        match into {
+            Some(k) => {
+                folded[k.report] += 1;
+                dropped[i] = true;
+                k.last = start;
+            }
+            None => kept.push(Kept { key, code, report: i, dominates: dominated_after(root, start), last: start }),
+        }
+    }
+    reports.into_iter().enumerate()
+        .filter(|(i, _)| !dropped[*i])
+        .map(|(i, mut report)| {
+            match folded[i] {
+                0 => {}
+                1 => report.message.push_str(" (and 1 more use below)"),
+                n => report.message.push_str(&format!(" (and {n} more uses below)")),
+            }
+            report
+        })
+        .collect()
+}
+
+/// The source that code at `offset` always runs before: the rest of its block
+/// — or, inside the right side of an `and`/`or`, only that operand, which
+/// runs only when the left side lets it.
+fn dominated_after(root: SyntaxNode<'_>, offset: u32) -> (u32, u32) {
+    let Some(token) = root.token_at_offset(TextSize::from(offset)).right_biased() else { return (offset, offset) };
+    // The innermost node or token on the path up, which the next node contains.
+    let mut inner = token.text_range();
+    let mut node = token.parent();
+    while let Some(current) = node {
+        match current.kind() {
+            SyntaxKind::Block => return (offset, u32::from(current.text_range().end())),
+            SyntaxKind::BinaryExpression => {
+                let right_of_and_or = current.children_with_tokens().any(|t| {
+                    matches!(t.kind(), SyntaxKind::AndKeyword | SyntaxKind::OrKeyword)
+                        && t.text_range().end() <= inner.start()
+                });
+                if right_of_and_or {
+                    return (offset, u32::from(inner.end()));
+                }
+            }
+            _ => {}
+        }
+        inner = current.text_range();
+        node = current.parent();
+    }
+    (offset, u32::from(inner.end()))
+}
 /// The values a guard placed at `start` would have to name to silence every
 /// `secret-*` report in `[start, end)`: each written as the name or field chain
 /// it has in the source, in report order and without repeats.
@@ -56,7 +148,8 @@ pub fn secret_reports(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<Secre
 pub fn secret_guard_operands(analysis: &AnalysisResult, tree: &SyntaxTree, (start, end): (u32, u32)) -> Option<Vec<String>> {
     let scope = analysis.scope_at_offset(start).unwrap_or(ScopeIndex(0));
     let mut names: Vec<String> = Vec::new();
-    for report in secret_reports(analysis, tree) {
+    // Every report, folded ones included: the guard wraps this statement alone.
+    for report in every_secret_report(analysis, tree) {
         if report.range.0 < start || report.range.1 > end {
             continue;
         }
@@ -103,7 +196,7 @@ fn operand_name(analysis: &AnalysisResult, expr: ExprId) -> Option<(SymbolIndex,
 /// `HasSecretRestrictions` is false.
 fn active_at(analysis: &AnalysisResult, expr: ExprId, offset: u32) -> bool {
     let scope = analysis.scope_at_offset(offset).unwrap_or(ScopeIndex(0));
-    analysis.active_flavors_for_expr(expr, scope) & crate::flavor::SECRET_VALUE_FLAVORS != 0
+    analysis.active_flavors_for_expr(expr, scope, offset) & crate::flavor::SECRET_VALUE_FLAVORS != 0
         && !analysis.ir.secret_context_at(offset).is_some_and(|context| context.all)
 }
 

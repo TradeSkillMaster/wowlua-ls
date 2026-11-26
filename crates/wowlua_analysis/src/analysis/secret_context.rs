@@ -61,6 +61,17 @@ pub struct SecretSatisfied {
     pub region: (u32, u32),
 }
 
+/// A value whose field `field` a value guard (`canaccessvalue(aura.name)`)
+/// proved non-secret: where that field's secrecy is its class's, so is every
+/// other such field of the value (`crate::secrets::STRUCT_FIELDS_SECRET_TOGETHER`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccessibleReceiver {
+    pub key: SecretArgKey,
+    pub field: String,
+    /// The guarded code, which a write to the receiver's field chain inside cancels.
+    pub region: (u32, u32),
+}
+
 /// What the guards around some code prove.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SecretContext {
@@ -71,6 +82,8 @@ pub struct SecretContext {
     pub inactive: u8,
     /// Preconditions proven to hold (`@secret-satisfies`).
     pub satisfied: Vec<SecretSatisfied>,
+    /// Values a field of which was proven non-secret.
+    pub accessible: Vec<AccessibleReceiver>,
 }
 
 /// Source `[start, end)` in `scope` (and its non-function descendants) guarded by `context`.
@@ -111,7 +124,7 @@ impl GuardResult<'_> {
 
 impl SecretContext {
     pub fn is_empty(&self) -> bool {
-        !self.all && self.clears.is_empty() && self.inactive == 0 && self.satisfied.is_empty()
+        !self.all && self.clears.is_empty() && self.inactive == 0 && self.satisfied.is_empty() && self.accessible.is_empty()
     }
 
     fn merge(&mut self, other: &SecretContext) {
@@ -119,6 +132,7 @@ impl SecretContext {
         self.inactive |= other.inactive;
         self.clears.extend(other.clears.iter().cloned());
         self.satisfied.extend(other.satisfied.iter().cloned());
+        self.accessible.extend(other.accessible.iter().cloned());
     }
 
     /// Whether `predicate` yields no secrets here.
@@ -243,7 +257,7 @@ impl Ir {
     /// about before the read at `offset`: an assignment to any link of the bound
     /// chain (`self.data = other` for `self.data.unit`) that precedes the read,
     /// or sits in the same loop, whose next iteration reads it again.
-    fn field_written_before(&self, key: &SecretArgKey, region: (u32, u32), offset: u32) -> bool {
+    pub fn field_written_before(&self, key: &SecretArgKey, region: (u32, u32), offset: u32) -> bool {
         let SecretArgKey::Field(sym, _, chain) = key else { return false };
         let loop_range = self.enclosing_loop_range(offset);
         self.field_assignments.iter().any(|fa| {
@@ -279,7 +293,7 @@ impl Ir {
         None
     }
 
-    fn unwrap_narrowing(&self, mut expr: ExprId) -> ExprId {
+    pub(super) fn unwrap_narrowing(&self, mut expr: ExprId) -> ExprId {
         for _ in 0..16 {
             match self.expr(expr) {
                 Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
@@ -346,13 +360,53 @@ impl Ir {
         ClearArgs::Call { func, args, offset, is_method }
     }
 
-    /// Whether the guards at `offset` clear the `@secret-when` predicates of
-    /// every class `receiver` may be (with none, only `*` clears).
-    pub fn field_secrecy_cleared(&self, receiver: &ValueType, offset: u32) -> bool {
+    /// Whether the guards at `offset` make the class-secret fields read off
+    /// `table` (of type `receiver`) ordinary: they clear the `@secret-when`
+    /// predicates of every class `receiver` may be (with none, only `*`
+    /// clears), or proved another such field of the same value non-secret.
+    pub fn field_secrecy_cleared(&self, receiver: &ValueType, table: ExprId, offset: u32) -> bool {
         self.secret_context_at(offset).is_some_and(|context| {
-            context.all || self.class_secret_predicates(receiver)
-                .is_some_and(|preds| context.predicates_cleared(self, preds.iter().map(String::as_str), ClearArgs::Any))
+            if context.all {
+                return true;
+            }
+            let Some(predicates) = self.class_secret_predicates(receiver) else { return false };
+            if context.predicates_cleared(self, predicates.iter().map(String::as_str), ClearArgs::Any) {
+                return true;
+            }
+            // Only a class whose secrecy hangs on predicates has fields that are
+            // secret together; one poisoned by an always-secret source has none.
+            crate::secrets::STRUCT_FIELDS_SECRET_TOGETHER
+                && !predicates.is_empty()
+                && !context.accessible.is_empty()
+                && self.secret_arg_key(table).is_some_and(|key| context.accessible.iter().any(|a| {
+                    a.key == key
+                        && self.class_field_may_be_secret(receiver, &a.field)
+                        && !self.field_written_before(&a.key, a.region, offset)
+                }))
         })
+    }
+
+    /// Whether `field` is declared `secret<T>` on a class `receiver` may be.
+    fn class_field_may_be_secret(&self, receiver: &ValueType, field: &str) -> bool {
+        let mut tables = Vec::new();
+        if collect_receiver_tables(receiver, &mut tables).is_none() {
+            return false;
+        }
+        let mut seen = crate::collections::HashSet::default();
+        while let Some(table_idx) = tables.pop() {
+            if !seen.insert(table_idx) {
+                continue;
+            }
+            if let Some(info) = self.get_field(table_idx, field) {
+                let declared = info.annotation.clone().or_else(|| match self.expr(info.expr) {
+                    Expr::Literal(ty) => Some(ty.clone()),
+                    _ => None,
+                });
+                return declared.is_some_and(|ty| ty.has_secret());
+            }
+            tables.extend(self.table(table_idx).parent_classes.iter().copied());
+        }
+        false
     }
 
     /// The `@secret-when` predicates of the classes a value may be, parents
@@ -455,7 +509,10 @@ impl<'a> Analysis<'a> {
                     _ => {}
                 }
             }
-            Expression::FunctionCall(call) => self.collect_guard_call(call, scope, GuardResult::of(truthy), out),
+            Expression::FunctionCall(call) => {
+                self.collect_guard_call(call, scope, GuardResult::of(truthy), out);
+                self.collect_accessible_receivers(call, scope, truthy, out);
+            }
             // A boolean holding a guard's result (`local secret = C_Secrets.ShouldAurasBeSecret()`).
             Expression::Identifier(ident) => {
                 if let Some(context) = self.stored_secret_context(ident, scope, truthy) {
@@ -568,6 +625,23 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The values whose fields a value-guard call (`canaccessvalue(aura.name)`)
+    /// returning `truthy` proves non-secret: the receiver of each guarded field
+    /// read, for [`AccessibleReceiver`].
+    fn collect_accessible_receivers(&self, call: &FunctionCall<'_>, scope: ScopeIndex, truthy: bool, out: &mut SecretContext) {
+        let Some((kind, guarded)) = self.secret_guard_args(call, scope) else { return };
+        if kind.implies_accessible(truthy, guarded.len()) != Some(true) {
+            return;
+        }
+        for arg in guarded {
+            if let Expr::FieldAccess { table, field, .. } = self.ir.expr(self.ir.unwrap_narrowing(arg))
+                && let Some(key) = self.ir.secret_arg_key(*table)
+            {
+                out.accessible.push(AccessibleReceiver { key, field: field.clone(), region: (0, 0) });
+            }
+        }
+    }
+
     /// The restriction type an argument names: `Enum.AddOnRestrictionType.<Type>`
     /// (also through a local alias of the enum) or its number.
     fn restriction_bit_of(&self, arg: ExprId) -> Option<u8> {
@@ -617,6 +691,9 @@ impl<'a> Analysis<'a> {
         }
         for satisfied in &mut context.satisfied {
             satisfied.region = (start, end);
+        }
+        for accessible in &mut context.accessible {
+            accessible.region = (start, end);
         }
         // An `elseif` condition is lowered in its branch's scope but sits outside
         // that block, so the region belongs to the nearest scope containing it.

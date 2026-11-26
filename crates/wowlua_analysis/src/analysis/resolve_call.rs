@@ -338,7 +338,8 @@ impl<'a> Analysis<'a> {
             }
         }
         let Some(policy) = self.func(func_idx).secret.as_ref().and_then(|m| m.args.clone()) else { return result };
-        if crate::secrets::argument_rule(Some(policy.policy)) != crate::secrets::SecretRule::Propagate {
+        let rule = crate::secrets::argument_rule(Some(policy.policy));
+        if rule == crate::secrets::SecretRule::Allowed {
             return result;
         }
         // Only an argument the policy covers carries its secrecy into the result.
@@ -346,7 +347,16 @@ impl<'a> Analysis<'a> {
             self.ir.param_name_at(func_idx, i, is_method_call).is_some_and(|p| policy.covers(p))
                 && self.resolve_expr(arg).is_some_and(|t| t.has_secret())
         });
-        if tainted { ValueType::secret_of(result) } else { result }
+        match rule {
+            _ if !tainted => result,
+            crate::secrets::SecretRule::Propagate => ValueType::secret_of(result),
+            // The call errors on the argument (reported there), so like an
+            // erroring operator it leaves no secret of the argument's: what a
+            // generic parameter passed through (`math.min(secret, 5)`) is no new
+            // report. A return the callee declares secret stays so.
+            _ if self.func(func_idx).return_annotations.iter().any(ValueType::has_secret) => result,
+            _ => result.strip_secret(),
+        }
     }
 
     /// Whether a call to `func_idx` passes a `@secret-unless` value for its

@@ -118,6 +118,15 @@ pub fn truth_test_rule(t: &ValueType) -> SecretRule {
     if has_secret_boolean(t) { SecretRule::Error } else { SecretRule::Allowed }
 }
 
+/// Whether proving one field of a returned structure non-secret proves its
+/// other secret-capable fields non-secret too, for a structure whose secrecy is
+/// its class's `@secret-when` predicates (`canaccessvalue(aura.name)` before
+/// reading `aura.spellId`). ASSUMED: the predicates decide per returned value —
+/// a restriction covers the aura or cooldown the structure describes, and
+/// "individual spells may be flagged as never or always secret" — so one
+/// structure's fields are secret together.
+pub const STRUCT_FIELDS_SECRET_TOGETHER: bool = true;
+
 /// Using a secret as a table key. VERIFIED error when storing (`t[secret] = v`,
 /// "not allowed to store secret values as keys in tables"). VERIFIED in-game
 /// (12.1.0: `t[secretwrap("k")]` errors) when reading.
@@ -618,6 +627,17 @@ impl SecretGuardKind {
         }
     }
 
+    /// The kind of `not guard(...)`: `not issecretvalue(x)` is `accessible`,
+    /// and `not canaccessvalue(x)` reads like `any-secret` (with one argument,
+    /// `is-secret`), whose false result clears every argument as `accessible`'s
+    /// true one does.
+    pub fn negated(self) -> Self {
+        match self {
+            Self::IsSecret | Self::AnySecret => Self::Accessible,
+            Self::Accessible => Self::AnySecret,
+        }
+    }
+
     /// Does a call returning `truthy` prove its arguments non-secret?
     /// `Some(true)` = every argument is non-secret, `Some(false)` = the (single)
     /// argument is secret, `None` = nothing is known.
@@ -718,6 +738,23 @@ mod tests {
         // A mode in the wrong case is a typo, not a description.
         assert!(SecretPrecondition::parse(" RequiresY returnnothing Needs access.").is_none());
         assert!(SecretPrecondition::parse(" RequiresY ERROR").is_none());
+    }
+
+    #[test]
+    fn negated_guard_reads_the_opposite_result() {
+        // `not guard(...)` returning `truthy` proves what `guard(...)` returning
+        // `!truthy` does, for one argument and several.
+        for kind in [SecretGuardKind::IsSecret, SecretGuardKind::Accessible, SecretGuardKind::AnySecret] {
+            for truthy in [true, false] {
+                for args in [1, 2] {
+                    assert_eq!(
+                        kind.negated().implies_accessible(truthy, args),
+                        kind.implies_accessible(!truthy, args),
+                        "{kind:?} negated, {truthy}, {args} argument(s)",
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -292,7 +292,7 @@ pub(crate) fn resolve_expr_type_impl(
         }
         Expr::FieldAccess { table, field_range: Some((start, _)), .. } if has_secret => {
             resolve_expr_type_impl(ir, resolved_expr_cache, *table, &mut HashSet::default(), depth + 1)
-                .is_some_and(|receiver| ir.field_secrecy_cleared(&receiver, *start))
+                .is_some_and(|receiver| ir.field_secrecy_cleared(&receiver, *table, *start))
         }
         _ => false,
     };

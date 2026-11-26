@@ -4,12 +4,12 @@
 
 local hp = UnitHealth("target")
 --    ^ hover: (local) hp: secret<number>
-if hp > 0 then end
+if UnitHealth("target") > 0 then end
 -- ^ diag: secret-comparison
 if WOW_PROJECT_ID == WOW_PROJECT_CLASSIC then
     if hp > 0 then end
 end
 if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE then
-    if hp > 0 then end
+    if UnitHealth("target") > 0 then end
     -- ^ diag: secret-comparison
 end

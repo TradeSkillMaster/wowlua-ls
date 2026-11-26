@@ -216,3 +216,30 @@ if GetCVarBool("forceSeasonUI") then annotatedFlag2 = true end
 if annotatedFlag2 then
     PlayerGetTimerunningSeasonID()
 end
+
+-- However many plain writes follow.
+---@flavor-narrows retail
+local annotatedFlag3 = false
+annotatedFlag3 = select(4, GetBuildInfo()) >= 100000
+annotatedFlag3 = false
+if annotatedFlag3 then
+    PlayerGetTimerunningSeasonID()
+end
+if not annotatedFlag3 then
+    AbandonQuest()
+end
+
+-- A flag holding a `@flavor-narrows` function's result is that guard, until a
+-- plain write.
+---@flavor-narrows retail
+---@return boolean
+local function IsRetailClient() return WOW_PROJECT_ID == WOW_PROJECT_MAINLINE end
+local calledFlag = IsRetailClient()
+if calledFlag then
+    PlayerGetTimerunningSeasonID()
+end
+calledFlag = select(4, GetBuildInfo()) >= 100000
+if calledFlag then
+    PlayerGetTimerunningSeasonID()
+    -- ^ diag: wrong-flavor-api
+end

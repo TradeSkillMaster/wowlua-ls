@@ -243,6 +243,32 @@ fn parse_attr_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The files an XML file makes the client load: the `file` of each
+/// `<Script file="…"/>` and `<Include file="…"/>`, in document order and as
+/// written (relative to the XML file's directory, possibly with `\`
+/// separators). Commented-out elements don't count, as in the client.
+pub fn xml_loaded_files(text: &str) -> Vec<String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(text);
+    let mut files = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e) | Event::Empty(ref e))
+                if matches!(e.local_name().as_ref(), b"Script" | b"Include") =>
+            {
+                if let Some(file) = get_attr(e, b"file").filter(|f| !f.trim().is_empty()) {
+                    files.push(file.trim().to_string());
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    files
+}
+
 /// Scan an XML file for frame/template declarations.
 pub fn scan_xml_file(path: &Path) -> Option<XmlScanResult> {
     let text = std::fs::read_to_string(path).ok()?;

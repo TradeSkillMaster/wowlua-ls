@@ -172,6 +172,37 @@ pub fn ancestor_scopes(scopes: &[Scope], start: ScopeIndex) -> impl Iterator<Ite
     })
 }
 
+/// The flavor narrowings of each scope, each in effect from an offset on: a
+/// branch's guard narrows the branch from its condition, an early exit or an
+/// `assert` only the code after it — the code before it runs on every flavor
+/// the enclosing scope does.
+#[derive(Clone, Debug, Default)]
+pub struct ScopeFlavors(HashMap<ScopeIndex, Vec<(u32, u8)>>);
+
+impl ScopeFlavors {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The mask in effect at `offset` in `scope` or the nearest ancestor scope
+    /// narrowed there; `None` when no narrowing covers it.
+    pub fn active_at(&self, scopes: &[Scope], scope: ScopeIndex, offset: u32) -> Option<u8> {
+        ancestor_scopes(scopes, scope).find_map(|si| {
+            self.0.get(&si)?.iter().rev().find(|&&(from, _)| from <= offset).map(|&(_, mask)| mask)
+        })
+    }
+
+    /// Record `mask` as the flavors of `scope` from `from` on, replacing a
+    /// narrowing from the same offset (which it was composed with).
+    pub fn insert(&mut self, scope: ScopeIndex, from: u32, mask: u8) {
+        let entries = self.0.entry(scope).or_default();
+        match entries.binary_search_by_key(&from, |&(f, _)| f) {
+            Ok(i) => entries[i].1 = mask,
+            Err(i) => entries.insert(i, (from, mask)),
+        }
+    }
+}
+
 /// Enrichment rule for a class-annotated self-field. When the field's own LOCAL
 /// (non-external) assignments `writes` ([`local_class_field_writes`]) agree on a
 /// richer view of the class annotation `ann` ([`refined_class_view`]) — each but a
@@ -4384,7 +4415,7 @@ pub struct AnalysisResult {
     pub defclass_vars: HashMap<String, TableIndex>,
     pub safety_limit_hit: Option<String>,
     pub explicit_globals: HashSet<String>,
-    pub scope_flavors: HashMap<ScopeIndex, u8>,
+    pub scope_flavors: ScopeFlavors,
     pub project_flavors: u8,
     /// The addon's full *declared* flavor breadth (`config.addon_flavors_for`):
     /// `project_flavors` when set, else the nearest `.toc` `## Interface:`
@@ -4594,18 +4625,19 @@ impl AnalysisResult {
         }
     }
 
-    pub fn active_flavors_at(&self, scope_idx: ScopeIndex) -> u8 {
-        ancestor_scopes(&self.ir.scopes, scope_idx)
-            .find_map(|si| self.scope_flavors.get(&si).copied())
+    /// The flavors code at `offset` in `scope_idx` runs under: the innermost
+    /// flavor guard in effect there, else `flavor::guard_base`.
+    pub fn active_flavors_at(&self, scope_idx: ScopeIndex, offset: u32) -> u8 {
+        self.scope_flavors.active_at(&self.ir.scopes, scope_idx, offset)
             .unwrap_or(crate::flavor::guard_base(self.project_flavors, self.addon_flavors))
     }
 
-    /// `active_flavors_at` for one expression: the mask of an enclosing guarded
-    /// `and` chain when it sits in one (`Ir::and_guarded_flavor_exprs`), else the
-    /// scope's.
-    pub fn active_flavors_for_expr(&self, expr: ExprId, scope_idx: ScopeIndex) -> u8 {
+    /// `active_flavors_at` for one expression at `offset`: the mask of an
+    /// enclosing guarded `and` chain when it sits in one
+    /// (`Ir::and_guarded_flavor_exprs`), else the scope's.
+    pub fn active_flavors_for_expr(&self, expr: ExprId, scope_idx: ScopeIndex, offset: u32) -> u8 {
         self.ir.and_guarded_flavor_exprs.get(&expr).copied()
-            .unwrap_or_else(|| self.active_flavors_at(scope_idx))
+            .unwrap_or_else(|| self.active_flavors_at(scope_idx, offset))
     }
 
     /// Whether secret values apply to this file (the addon targets the retail
@@ -4619,7 +4651,7 @@ impl AnalysisResult {
     /// narrowed by any guarded `and` chain whose right operand contains it.
     pub fn active_flavors_at_offset(&self, offset: u32) -> u8 {
         let scoped = match self.scope_at_offset(offset) {
-            Some(scope) => self.active_flavors_at(scope),
+            Some(scope) => self.active_flavors_at(scope, offset),
             None => crate::flavor::guard_base(self.project_flavors, self.addon_flavors),
         };
         self.ir.and_guarded_flavor_ranges.iter()
@@ -4780,6 +4812,10 @@ pub struct Analysis<'a> {
     pub multi_return_siblings: HashMap<SymbolIndex, Vec<(usize, SymbolIndex)>>,
     /// The last answer of each `and`/`or` chain guard collector (`narrowing::ChainPrefixCaches`).
     chain_prefixes: narrowing::ChainPrefixCaches,
+    /// The `function a.b:m(...)` definitions in this file, found on first use:
+    /// a call above a secret-guard wrapper runs before the build reaches it
+    /// (`secret_narrowing.rs`).
+    secret_wrapper_defs: std::cell::OnceCell<Vec<(Vec<String>, crate::ast::FunctionDefinition<'a>)>>,
     /// Deferred sibling narrowings for cross-file FieldAccess calls where the function
     /// can't be resolved at build time.
     /// Processed during the resolve fixpoint loop once the function type is available.
@@ -4896,9 +4932,13 @@ pub struct Analysis<'a> {
     pub project_flavors: u8,
     /// The addon's full declared flavor breadth (see `AnalysisResult::addon_flavors`).
     pub addon_flavors: u8,
-    /// Per-scope override of the active flavor set. Scopes without an entry
-    /// inherit from their parent (walked at lookup time).
-    pub scope_flavors: HashMap<ScopeIndex, u8>,
+    /// Per-scope narrowings of the active flavor set. Scopes without one in
+    /// effect inherit from their parent (walked at lookup time).
+    pub scope_flavors: ScopeFlavors,
+    /// Where the flavor narrowing being recorded takes effect when it narrows
+    /// the guard's own scope: past the `if` of an early exit, or the `assert`.
+    /// `None` while narrowing a branch, which takes effect at its condition.
+    pub(super) flavor_exit_from: Option<u32>,
     /// Build-time: which variable/field flavor guards were inferred, so a later
     /// non-guard write can clear them.
     pub(super) inferred_flavor_guards: narrowing::InferredFlavorGuards,
@@ -5185,6 +5225,7 @@ impl<'a> Analysis<'a> {
             method_decl_subs: HashMap::default(),
             multi_return_siblings: HashMap::default(),
             chain_prefixes: narrowing::ChainPrefixCaches::default(),
+            secret_wrapper_defs: std::cell::OnceCell::new(),
             deferred_sibling_narrowings: Vec::new(),
             passthrough_candidates: None,
             table_call_args: HashMap::default(),
@@ -5224,7 +5265,8 @@ impl<'a> Analysis<'a> {
             allow_binding_globals,
             project_flavors,
             addon_flavors,
-            scope_flavors: HashMap::default(),
+            scope_flavors: ScopeFlavors::default(),
+            flavor_exit_from: None,
             inferred_flavor_guards: Default::default(),
             stored_secret_guards: Default::default(),
             backward_param_types,
@@ -5405,26 +5447,26 @@ impl<'a> Analysis<'a> {
     /// scopes for the first explicit override; falls back to
     /// `flavor::guard_base` (declared flavors, else the `.toc` breadth, else
     /// `IMPLICIT_FLAVORS`, every flavor but Forever).
-    pub fn active_flavors_at(&self, scope_idx: ScopeIndex) -> u8 {
-        ancestor_scopes(&self.ir.scopes, scope_idx)
-            .find_map(|si| self.scope_flavors.get(&si).copied())
+    pub fn active_flavors_at(&self, scope_idx: ScopeIndex, offset: u32) -> u8 {
+        self.scope_flavors.active_at(&self.ir.scopes, scope_idx, offset)
             .unwrap_or(crate::flavor::guard_base(self.project_flavors, self.addon_flavors))
     }
 
-    /// Narrow the active flavor set in `scope_idx` to the intersection of
-    /// `new_mask` with whatever is already active. Used by flavor guards; the
-    /// guards applied to one scope (an `and` chain's operands, successive early
-    /// exits) compose.
-    pub fn narrow_scope_flavors(&mut self, scope_idx: ScopeIndex, new_mask: u8) {
-        let effective = self.active_flavors_at(scope_idx) & new_mask;
-        self.scope_flavors.insert(scope_idx, effective);
+    /// Narrow the active flavor set in `scope_idx` from offset `from` on to the
+    /// intersection of `new_mask` with whatever is already active there. Used by
+    /// flavor guards; the guards applied to one scope (an `and` chain's
+    /// operands, successive early exits) compose.
+    pub fn narrow_scope_flavors(&mut self, scope_idx: ScopeIndex, from: u32, new_mask: u8) {
+        let effective = self.active_flavors_at(scope_idx, from) & new_mask;
+        self.scope_flavors.insert(scope_idx, from, effective);
     }
 
-    /// Remove `exclude_mask` from the active flavor set in `scope_idx` — used
-    /// for else-branches of flavor comparisons and early exits.
-    pub fn exclude_scope_flavors(&mut self, scope_idx: ScopeIndex, exclude_mask: u8) {
-        let effective = self.active_flavors_at(scope_idx) & !exclude_mask;
-        self.scope_flavors.insert(scope_idx, effective);
+    /// Remove `exclude_mask` from the active flavor set in `scope_idx` from
+    /// offset `from` on — used for else-branches of flavor comparisons and
+    /// early exits.
+    pub fn exclude_scope_flavors(&mut self, scope_idx: ScopeIndex, from: u32, exclude_mask: u8) {
+        let effective = self.active_flavors_at(scope_idx, from) & !exclude_mask;
+        self.scope_flavors.insert(scope_idx, from, effective);
     }
 
     pub fn into_result(self) -> AnalysisResult {

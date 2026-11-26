@@ -482,7 +482,7 @@ impl<'a> Analysis<'a> {
                     if and_flavor_mask != 0 {
                         let r = rhs.syntax().text_range();
                         self.ir.and_guarded_flavor_ranges.push((u32::from(r.start()), u32::from(r.end()), and_flavor_mask));
-                        let effective = self.active_flavors_at(scope_idx) & and_flavor_mask;
+                        let effective = self.active_flavors_at(scope_idx, u32::from(r.start())) & and_flavor_mask;
                         for eid in expr_start..self.ir.exprs.len() {
                             self.ir.and_guarded_flavor_exprs.entry(ExprId(eid))
                                 .and_modify(|mask| *mask &= effective)

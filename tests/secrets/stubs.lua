@@ -139,9 +139,9 @@ local lockdown = InCombatLockdown()
 -- ── Diagnostics on stub-derived values ─────────────────────────────────────────
 
 local maxHp = UnitHealthMax("target")
-local pct = hp / maxHp
+local pct = UnitHealth("target") / maxHp
 --          ^ diag: secret-arithmetic ~value from `UnitHealth` may be secret
-if hp < maxHp then end
+if UnitHealth("target") < maxHp then end
 -- ^ diag: secret-comparison
 local roleColors = {}
 local role = UnitGroupRolesAssigned("target")
@@ -173,6 +173,39 @@ end
 -- Narrowing `aura` leaves its fields secret.
 if aura and aura.duration > 5 then end
 --          ^ diag: secret-comparison ~value from `AuraData.duration` may be secret
+
+-- A structure's fields are secret together: one proven readable proves the
+-- others of the same value readable (`secrets::STRUCT_FIELDS_SECRET_TOGETHER`).
+---@param spellId number
+local function SiblingFields(unit, spellId)
+    local checked = C_UnitAuras.GetAuraDataByIndex(unit, 1, "HELPFUL")
+    local other = C_UnitAuras.GetAuraDataByIndex(unit, 2, "HELPFUL")
+    if checked and canaccessvalue(checked.name) then
+        if checked.spellId == spellId then end
+        --         ^ hover: (field) spellId: number
+        local checkedId = checked.spellId
+        --    ^ hover: (local) checkedId: number
+        if other and other.spellId == spellId then end
+        --           ^ diag: secret-comparison ~value from `AuraData.spellId` may be secret
+        --                 ^ hover: (field) spellId: secret<number>
+    end
+    if not checked or issecretvalue(checked.name) then return end
+    local stacks = checked.applications + 1
+    --                     ^ hover: (field) applications: number
+    local onClosure = function() return checked.duration > 1 end
+    --                                  ^ diag: secret-comparison
+    checked = other
+    if checked and checked.duration > 2 then end
+    --             ^ diag: secret-comparison
+end
+-- A field that is never secret proves nothing about the others.
+local function NeverSecretSibling(unit)
+    local instance = C_UnitAuras.GetAuraDataByIndex(unit, 1, "HELPFUL")
+    if instance and canaccessvalue(instance.auraInstanceID) then
+        if instance.duration > 1 then end
+        -- ^ diag: secret-comparison
+    end
+end
 
 -- A guard's true branch still reports what errors there.
 local function SecretBranch()
@@ -223,7 +256,8 @@ local _ = colorsByClass[playerClass]
 -- ── Untainted APIs: addon code may not pass secrets ────────────────────────────
 
 local targetGuid = UnitGUID("target")
-local targetExists = UnitExists(targetGuid)
+local otherGuid = UnitGUID("target")
+local targetExists = UnitExists(otherGuid)
 --                   ^ doc: !**Secrecy**
 --                              ^ diag: secret-argument ~`UnitExists` does not accept secret values from addon code
 local playerExists = UnitExists("player")
@@ -234,7 +268,7 @@ end
 -- `math.*`: secure code may do arithmetic on a secret, addon code may not. (`hp`
 -- is narrowed to a plain number by the guard above, so fetch a fresh one.)
 local focusHp = UnitHealth("focus")
-local floored = math.floor(focusHp)
+local floored = math.floor(UnitHealth("focus"))
 --                         ^ diag: secret-argument ~`math.floor` does not accept secret values from addon code
 local plainFloored = math.floor(1.5)
 
@@ -265,13 +299,17 @@ local plainName = secretunwrap(UnitName("target"))
 
 local libHp = UnitHealth("focus")
 local libName = UnitName("focus")
-local repeated = string.rep("ab", libHp)
+local repHp = UnitHealth("focus")
+local repeated = string.rep("ab", repHp)
 --                                ^ diag: secret-argument ~`string.rep` does not accept secret values from addon code
-local sliced = string.sub("abc", libHp)
+local subHp = UnitHealth("focus")
+local sliced = string.sub("abc", subHp)
 --                               ^ diag: secret-argument ~`string.sub` does not accept secret values from addon code
-local picked = select(libHp, "a", "b")
+local pickHp = UnitHealth("focus")
+local picked = select(pickHp, "a", "b")
 --                    ^ diag: secret-argument ~`select` does not accept secret values from addon code
-local removed = table.remove({}, libHp)
+local removeHp = UnitHealth("focus")
+local removed = table.remove({}, removeHp)
 --                               ^ diag: secret-argument ~`table.remove` does not accept secret values from addon code
 -- A string parameter of the same function takes a different conversion.
 local repeatedName = string.rep(libName, 2)

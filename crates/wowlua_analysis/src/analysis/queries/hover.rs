@@ -115,7 +115,7 @@ impl AnalysisResult {
                 }
 
             if let Some(field_info) = self.get_field(table_idx, &field_name) {
-                let _field_secrecy = self.secrecy_display_for_tables(&receiver_tables);
+                let _field_secrecy = self.secrecy_display_for_tables(&receiver_tables, Some(offset));
                 let bound = field_info.annotation.as_ref().and_then(|ann| self.bound_class_param_field_at(offset, ann));
                 let (formatted, effective_type, has_annotation) = {
                     if let Some(bound) = bound {

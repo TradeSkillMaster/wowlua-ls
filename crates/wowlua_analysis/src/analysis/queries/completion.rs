@@ -1150,7 +1150,8 @@ impl AnalysisResult {
         let resolved = self.resolve_expr_type(fi.expr)?;
         let _secrecy = match &resolved {
             ValueType::Function(Some(func_idx)) => self.secrecy_display_for_function(*func_idx, None),
-            _ => self.secrecy_display_for_tables(&[table_idx]),
+            // A member being typed after the receiver reads like it.
+            _ => self.secrecy_display_for_tables(&[table_idx], Some(offset + 1)),
         };
         Some(self.format_type(&resolved))
     }

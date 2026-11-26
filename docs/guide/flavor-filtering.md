@@ -53,6 +53,8 @@ MyAddon/
 
 A file listed in `MyAddon_Mainline.toc` is treated as retail-only. A file listed in both `_Mainline.toc` and `_Vanilla.toc` is available on retail and classic era. A file in the base `MyAddon.toc` covers whichever flavors don't have a suffixed TOC.
 
+**XML includes:** a `.xml` file a TOC lists loads its `<Script file="…"/>` and `<Include file="…"/>` files on the same flavors, through any depth of nested includes. A file only `modules_Classic.xml` reaches, listed only by the Classic TOCs, is Classic-only, just as if those TOCs listed it directly.
+
 **`AllowLoadGameType` / `ExcludeLoadGameType` restrictions:**
 
 The LS also respects `## AllowLoadGameType:` / `## ExcludeLoadGameType:` headers and their per-line directive forms:
@@ -171,10 +173,14 @@ if IsRetail() then
     C_WeeklyRewards.HasAvailableRewards() -- no warning (narrowed to retail)
 end
 
+-- Above the exit, the code runs on every flavor
+C_WeeklyRewards.HasAvailableRewards() -- warning
 if not IsRetail() then return end
 -- Rest of file is retail-only
 C_WeeklyRewards.HasAvailableRewards() -- no warning
 ```
+
+An early exit (or an `assert`) narrows only the code after it; the code above it, and the exit branch itself, run on every flavor the enclosing block does.
 
 #### Boolean flavor guards
 
@@ -202,6 +208,8 @@ if ns.isRetail then
 end
 ```
 
+So is a variable holding the result of a `@flavor-narrows` function (`local isRetail = IsRetail()`).
+
 A boolean computed any other way, or later reassigned something other than a comparison (`flag = flag or cond`), needs `@flavor-narrows`, which also takes precedence over an inferred guard:
 
 ```lua
@@ -211,6 +219,14 @@ local isRetail = select(4, GetBuildInfo()) >= 100000
 ```
 
 Flavor guards work with all narrowing patterns: if/else, early exit, `not`, and `and`.
+
+A flag that reaches other files through something the LS doesn't follow — a local table exposed as a global through a metatable `__index`, for instance — isn't a guard there. Annotate a local copy where you test it:
+
+```lua
+---@flavor-narrows retail
+local isRetail = MyAddonLoader.isRetail
+if isRetail then return end
+```
 
 Flavor guards also scope the retail-only [secret-value](/guide/secrets) diagnostics, and for those no `flavors` declaration is needed.
 

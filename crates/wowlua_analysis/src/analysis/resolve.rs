@@ -5051,7 +5051,7 @@ impl<'a> Analysis<'a> {
                 // A guard clearing the struct's predicates unwraps the field (`secret_context.rs`).
                 let cleared = match field_range {
                     Some((start, _)) if result.has_secret() && !self.ir.secret_context_regions.is_empty() => {
-                        self.resolve_expr(*table).is_some_and(|receiver| self.ir.field_secrecy_cleared(&receiver, *start))
+                        self.resolve_expr(*table).is_some_and(|receiver| self.ir.field_secrecy_cleared(&receiver, *table, *start))
                     }
                     _ => false,
                 };

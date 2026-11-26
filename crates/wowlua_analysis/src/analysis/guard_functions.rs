@@ -229,7 +229,7 @@ impl<'a> Analysis<'a> {
     /// each field's in turn, keeping every class of a union and dropping
     /// `nil`. `None` when the path doesn't resolve to classes that way and
     /// never passed a union of several; empty when it did.
-    fn path_tables(&self, path: &[String], scope: ScopeIndex) -> Option<Vec<TableIndex>> {
+    pub(super) fn path_tables(&self, path: &[String], scope: ScopeIndex) -> Option<Vec<TableIndex>> {
         let sym = self.get_symbol(&SymbolIdentifier::Name(path.first()?.clone()), scope)?;
         let mut tables = match self.sym(sym).versions.get(self.ir.version_for_scope(sym, scope))?.type_source {
             Some(source) => self.resolve_expr_to_tables(source),

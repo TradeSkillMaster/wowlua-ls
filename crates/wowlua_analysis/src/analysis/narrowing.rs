@@ -244,8 +244,15 @@ pub struct InferredFlavorGuards {
 
 impl InferredFlavorGuards {
     /// Flavor guard of `sym` after a write, given its `current` guard.
-    pub fn symbol_write(&mut self, sym: SymbolIndex, current: u8, annotated: u8, rhs: Option<&Expression<'_>>) -> u8 {
-        let (guard, inferred) = guard_after_write(current, self.symbols.contains(&sym), annotated, rhs);
+    /// `called` is the guard of the `@flavor-narrows` function the write stores
+    /// the result of (`local isRetail = IsRetailClient()`), else 0.
+    pub fn symbol_write(&mut self, sym: SymbolIndex, current: u8, annotated: u8, rhs: Option<&Expression<'_>>, called: u8) -> u8 {
+        let annotated_or_called = if annotated != 0 { annotated } else { called };
+        let (guard, inferred) = guard_after_write(current, self.symbols.contains(&sym), annotated_or_called, rhs);
+        // A stored call result is inferred like a comparison: a later plain
+        // write may stop the variable tracking it. (A plain write keeping an
+        // annotated guard stays annotated.)
+        let inferred = inferred || (called != 0 && annotated == 0);
         if inferred { self.symbols.insert(sym); } else { self.symbols.remove(&sym); }
         guard
     }
@@ -279,59 +286,45 @@ impl<'a> Analysis<'a> {
     ///   or inferred from a `WOW_PROJECT_ID` comparison).
     /// Returns whether anything was narrowed.
     fn try_flavor_narrow(&mut self, cond: &Expression<'_>, parent_scope: ScopeIndex, target_scope: ScopeIndex, is_then_branch: bool) -> bool {
-        match cond {
-            Expression::BinaryExpression(_) => {
-                // `WOW_PROJECT_ID ==/~= WOW_PROJECT_<const>` in either order.
-                let Some(mask) = wow_project_guard_mask(cond) else { return false };
-                if is_then_branch {
-                    self.narrow_scope_flavors(target_scope, mask);
-                } else {
-                    self.exclude_scope_flavors(target_scope, mask);
-                }
-                true
-            }
+        let mask = match cond {
+            // `WOW_PROJECT_ID ==/~= WOW_PROJECT_<const>` in either order.
+            Expression::BinaryExpression(_) => wow_project_guard_mask(cond),
             // Call to a flavor-guard function — narrow in then-branch, exclude in else-branch.
-            Expression::FunctionCall(call) => {
-                let Some(mask) = self.flavor_guard_mask_for_call(call, parent_scope) else { return false };
-                if is_then_branch {
-                    self.narrow_scope_flavors(target_scope, mask);
-                } else {
-                    self.exclude_scope_flavors(target_scope, mask);
-                }
-                true
-            }
+            Expression::FunctionCall(call) => self.flavor_guard_mask_for_call(call, parent_scope),
             // Boolean variable/field carrying a flavor guard (`@flavor-narrows`
             // or inferred from a `WOW_PROJECT_ID` comparison).
-            Expression::Identifier(ident) => {
-                let Some(mask) = self.flavor_guard_mask_for_ident(ident, parent_scope) else { return false };
-                if is_then_branch {
-                    self.narrow_scope_flavors(target_scope, mask);
-                } else {
-                    self.exclude_scope_flavors(target_scope, mask);
-                }
-                true
-            }
+            Expression::Identifier(ident) => self.flavor_guard_mask_for_ident(ident, parent_scope),
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
                     return ensure_sufficient_stack(|| self.try_flavor_narrow(&inner, parent_scope, target_scope, is_then_branch));
                 }
-                false
+                return false;
             }
             Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
                 if let Some(inner) = u.get_terms().into_iter().next() {
                     return ensure_sufficient_stack(|| self.try_flavor_narrow(&inner, parent_scope, target_scope, !is_then_branch));
                 }
-                false
+                return false;
             }
-            _ => false,
+            _ => None,
+        };
+        let Some(mask) = mask else { return false };
+        // A branch is narrowed from its condition on; an early exit or `assert`
+        // narrows its own scope only past itself.
+        let from = self.flavor_exit_from.unwrap_or_else(|| u32::from(cond.syntax().text_range().start()));
+        if is_then_branch {
+            self.narrow_scope_flavors(target_scope, from, mask);
+        } else {
+            self.exclude_scope_flavors(target_scope, from, mask);
         }
+        true
     }
 
     /// If `call` resolves to a function annotated with `@flavor-narrows`,
     /// return the guard mask. During build_ir, symbol `resolved_type` is not
     /// yet populated for local symbols, so walk `type_source` to find the
     /// FunctionDef / Table referenced by each name in the dotted chain.
-    fn flavor_guard_mask_for_call(&self, call: &crate::ast::FunctionCall<'_>, parent_scope: ScopeIndex) -> Option<u8> {
+    pub(super) fn flavor_guard_mask_for_call(&self, call: &crate::ast::FunctionCall<'_>, parent_scope: ScopeIndex) -> Option<u8> {
         let ident = call.identifier()?;
         let names = ident.names();
         if names.is_empty() { return None; }
@@ -375,7 +368,7 @@ impl<'a> Analysis<'a> {
 
     /// If `ident` resolves to a symbol or field annotated with `@flavor-narrows`,
     /// return the guard mask.
-    fn flavor_guard_mask_for_ident(&self, ident: &crate::ast::Identifier<'_>, parent_scope: ScopeIndex) -> Option<u8> {
+    pub(super) fn flavor_guard_mask_for_ident(&self, ident: &crate::ast::Identifier<'_>, parent_scope: ScopeIndex) -> Option<u8> {
         let names = ident.names();
         if names.is_empty() { return None; }
 

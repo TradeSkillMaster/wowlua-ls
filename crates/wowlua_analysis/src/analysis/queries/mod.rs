@@ -145,13 +145,23 @@ impl AnalysisResult {
     }
 
     /// Narrow the current secrecy display to fields of the classes `tables`:
-    /// hidden when the context guards clear their `@secret-when` predicates.
-    pub fn secrecy_display_for_tables(&self, tables: &[TableIndex]) -> SecrecyDisplayGuard {
+    /// hidden when the context guards clear their `@secret-when` predicates,
+    /// or — for the field read whose name covers `read_at` — when a guard
+    /// proved another field of the same value non-secret, as resolving the
+    /// read does (`Ir::field_secrecy_cleared`).
+    pub fn secrecy_display_for_tables(&self, tables: &[TableIndex], read_at: Option<u32>) -> SecrecyDisplayGuard {
         let mut display = SECRET_DISPLAY.with(|d| d.borrow().clone());
         if let Some(context) = &display.context {
             let receiver = ValueType::make_union(tables.iter().map(|&t| ValueType::Table(Some(t))).collect());
             display.hidden |= self.ir.class_secret_predicates(&receiver).is_some_and(|preds| {
                 context.predicates_cleared(&self.ir, preds.iter().map(String::as_str), crate::analysis::secret_context::ClearArgs::Any)
+            });
+            display.hidden |= !context.accessible.is_empty() && read_at.is_some_and(|offset| {
+                self.ir.field_access_exprs_at(offset).any(|(_, read)| match read {
+                    Expr::FieldAccess { table, field_range: Some((start, _)), .. } => self.resolve_expr_type(*table)
+                        .is_some_and(|receiver| self.ir.field_secrecy_cleared(&receiver, *table, *start)),
+                    _ => false,
+                })
             });
         }
         replace_secret_display(display)

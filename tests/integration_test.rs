@@ -3771,6 +3771,16 @@ fn flavor_filter_wow_project_guard() {
 }
 
 #[test]
+fn flavor_filter_early_exit() {
+    // An early exit or `assert` narrows the code after it, never the code above.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/flavor-filter/early-exit/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn flavor_filter_annotation_guard() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/flavor-filter/annotation-guard/test.lua",
@@ -7764,6 +7774,21 @@ fn quick_fix_secret_guards_every_flagged_operand() {
 }
 
 #[test]
+fn quick_fix_secret_guards_an_operand_whose_report_was_folded() {
+    // `mp * 2` is folded into the report on `mp + 1` above it, but the guard
+    // around its own statement still has to cover it.
+    let src = "---@type secret<number>\nlocal hp\n---@type secret<number>\nlocal mp\nprint(mp + 1)\nprint(hp > 0, mp * 2)\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let diag = find_lsp_diagnostic(src, &tree, &analysis, "secret-comparison")
+        .expect("expected a secret-comparison diagnostic");
+    let uri: lsp_types::Uri = "file:///test.lua".parse().unwrap();
+    let actions = lsp::compute_quick_fixes(&uri, src, &diag, Some((&tree, &analysis)), None);
+    let edit = find_action_edit(&actions, "Guard with `canaccessallvalues`").expect("expected a secret guard fix");
+    assert!(apply_text_edit(src, edit).contains("if canaccessallvalues(hp, mp) then\n    print(hp > 0, mp * 2)\nend"),
+        "unexpected fix: {}", apply_text_edit(src, edit));
+}
+
+#[test]
 fn quick_fix_secret_guards_field_chain_with_file_indent() {
     // The operand is a field chain, and the file indents with two spaces.
     let src = "---@class Card\n---@field total secret<number>\nlocal card\nlocal function f()\n  card.total = card.total\n  if card.total > 0 then end\nend\n";
@@ -9720,6 +9745,36 @@ fn secrets_toc_suffix() {
         lua_file: "tests/secrets/toc-suffix/test.lua",
         with_stubs: true,
         scan_dir: None,
+    });
+}
+
+#[test]
+fn secrets_toc_xml_include_classic() {
+    // A file only the Classic TOCs load, through an XML `<Include>` chain → secrets off.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/secrets/toc-xml-include/Core/Prototype_Classic.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/secrets/toc-xml-include"),
+    });
+}
+
+#[test]
+fn secrets_toc_xml_include_retail() {
+    // A file only the retail TOC loads, through its XML → secrets on.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/secrets/toc-xml-include/Core/Prototype.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/secrets/toc-xml-include"),
+    });
+}
+
+#[test]
+fn secrets_toc_xml_include_shared() {
+    // A file every TOC loads through XML → every flavor, secrets on, guard-scoped.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/secrets/toc-xml-include/Plugins/Shared.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/secrets/toc-xml-include"),
     });
 }
 

@@ -572,8 +572,12 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 let current_guard = self.ir.symbols[symbol_idx.val()].flavor_guard;
+                let called_guard = match expression {
+                    Some(Expression::FunctionCall(call)) => self.flavor_guard_mask_for_call(call, scope_idx).unwrap_or(0),
+                    _ => 0,
+                };
                 self.ir.symbols[symbol_idx.val()].flavor_guard = self.inferred_flavor_guards
-                    .symbol_write(symbol_idx, current_guard, annotated_flavor_guard, expression);
+                    .symbol_write(symbol_idx, current_guard, annotated_flavor_guard, expression, called_guard);
                 // A `local` binds a fresh symbol whose scope is exactly the block
                 // the write runs in, so a reader of it always ran the write —
                 // conditional frames need no special case here (a later write to
@@ -918,6 +922,7 @@ impl<'a> Analysis<'a> {
             // E.g. `if not x and c then return elseif not x then return end`
             // narrows x as non-nil after the chain since both conditions were false.
             let (if_start, if_end) = node_range(exit.if_chain.syntax());
+            self.flavor_exit_from = Some(if_end);
             for branch in exiting {
                 if let Some(cond) = branch.expression() {
                     self.analyze_early_exit_guard(&cond, scope_idx);
@@ -926,6 +931,7 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            self.flavor_exit_from = None;
             // Detect complementary early-exit guard pairs:
             // `if a and not b then return` + `if not a and b then return`
             // → a and b have correlated truthiness (both nil or both non-nil).
@@ -2892,8 +2898,12 @@ impl<'a> Analysis<'a> {
             };
             let symbol_idx = self.ir.insert_or_version_global(SymbolIdentifier::Name(root_name.clone()), scope_idx, node, func_id.is_some());
             let current_guard = self.ir.symbols[symbol_idx.val()].flavor_guard;
+            let called_guard = match expression {
+                Some(Expression::FunctionCall(call)) => self.flavor_guard_mask_for_call(call, scope_idx).unwrap_or(0),
+                _ => 0,
+            };
             self.ir.symbols[symbol_idx.val()].flavor_guard = self.inferred_flavor_guards
-                .symbol_write(symbol_idx, current_guard, annotated_flavor_guard, expression);
+                .symbol_write(symbol_idx, current_guard, annotated_flavor_guard, expression, called_guard);
             // A conditional write leaves the variable holding whichever branch
             // ran, so a guard written in one of them proves nothing afterwards —
             // and it must drop what an earlier write recorded, since the sibling
@@ -3234,8 +3244,10 @@ impl<'a> Analysis<'a> {
                 && let Some(args) = call.arguments() {
                     let exprs = args.expressions();
                     if let Some(first_arg) = exprs.first() {
-                        self.narrow_assert_expr(first_arg, scope_idx);
                         let (call_start, call_end) = node_range(call.syntax());
+                        self.flavor_exit_from = Some(call_end);
+                        self.narrow_assert_expr(first_arg, scope_idx);
+                        self.flavor_exit_from = None;
                         if let Some((_, block_end)) = self.block_range_containing(scope_idx, call_start) {
                             self.record_secret_guard(first_arg, scope_idx, scope_idx, true, (call_end, block_end));
                         }
@@ -3773,7 +3785,10 @@ impl<'a> Analysis<'a> {
             type_narrows_class: None,
             returns_class_name: false,
             returns_enum: false,
-            secret: None,
+            // A wrapper around a guard (`return issecretvalue(v)`) is one; an
+            // `@secret-*` annotation replaces this below.
+            secret: self.infer_secret_guard(func, inject_self, scope_idx)
+                .map(|guard| Box::new(crate::secrets::SecretMeta { guard: Some(guard), ..Default::default() })),
             has_vararg_return: false,
             see: Vec::new(),
             flavors: 0,
@@ -4194,8 +4209,13 @@ impl<'a> Analysis<'a> {
         }
 
         // Apply @secret-* annotations (retail secret values).
-        if let Some(meta) = annotations.secret_meta() {
-            self.ir.functions[func_idx.val()].secret = Some(meta);
+        if let Some(mut meta) = annotations.secret_meta() {
+            // Annotations that don't name a guard keep the one the body is.
+            let secret = &mut self.ir.functions[func_idx.val()].secret;
+            if meta.guard.is_none() {
+                meta.guard = secret.take().and_then(|inferred| inferred.guard);
+            }
+            *secret = Some(meta);
         }
 
         // Apply @narrows-arg annotation

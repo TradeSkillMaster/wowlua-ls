@@ -4,12 +4,12 @@
 
 local hp = UnitHealth("target")
 local maxHp = UnitHealthMax("target")
-if hp > 0 then end
+if UnitHealth("target") > 0 then end
 -- ^ diag: secret-comparison
 
 -- `WOW_PROJECT_ID` comparisons, both senses, and their else-branches.
 if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE then
-    if hp > 0 then end
+    if UnitHealth("target") > 0 then end
     -- ^ diag: secret-comparison
 else
     local pct = hp / maxHp
@@ -32,7 +32,7 @@ end
 if WOW_PROJECT_ID ~= WOW_PROJECT_MAINLINE then
     if hp > 0 then end
 else
-    if hp > 0 then end
+    if UnitHealth("target") > 0 then end
     -- ^ diag: secret-comparison
 end
 if not (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE) then
@@ -46,7 +46,7 @@ local function ClassicOnly()
 end
 local function RetailOnly()
     if WOW_PROJECT_ID ~= WOW_PROJECT_MAINLINE then return end
-    return hp > 0
+    return UnitHealth("target") > 0
     --     ^ diag: secret-comparison
 end
 
@@ -58,7 +58,7 @@ if not IsRetail() then
     if hp > 0 then end
 end
 if IsRetail() then
-    if hp > 0 then end
+    if UnitHealth("target") > 0 then end
     -- ^ diag: secret-comparison
 end
 
@@ -84,7 +84,7 @@ if isEra and #UnitName("target") > 0 then end
 local lateral = isEra and hp > 5
 local eraHealth = isEra and hp
 --                          ^ hover: (local) hp: number
-if IsRetail() and hp > 6 then end
+if IsRetail() and UnitHealth("target") > 6 then end
 --                ^ diag: secret-comparison
 if IsRetail() and UnitName("target"):upper() == "BOSS" then end
 --                ^ diag: secret-access
@@ -100,6 +100,44 @@ if not isRetailInferred then
     if hp > 9 then end
 end
 if isRetailInferred then
-    if hp > 10 then end
+    if UnitHealth("target") > 10 then end
+    -- ^ diag: secret-comparison
+end
+
+-- A flag holding a `@flavor-narrows` function's result is that guard.
+local isRetailCalled = IsRetail()
+if not isRetailCalled then
+    if hp > 11 then end
+end
+if isRetailCalled then
+    if UnitHealth("target") > 12 then end
+    -- ^ diag: secret-comparison
+end
+
+-- An early exit narrows only the code after it: the code above runs on retail.
+local function CheckThenExit()
+    if UnitHealth("target") > 13 then end
+    -- ^ diag: secret-comparison
+    if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE then return end
+    if hp > 14 then end
+end
+
+-- A secret guard behind a flavor guard that holds wherever secrets exist (the
+-- retail client) decides alone there: past `if retail and secret then return`,
+-- the value is readable on every flavor.
+local function GuardedByFlavor()
+    local mine = UnitHealth("target")
+    if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE and issecretvalue(mine) then return end
+    if mine > 15 then end
+    local theirs = UnitHealth("target")
+    if isRetailInferred and not canaccessvalue(theirs) then return end
+    if theirs > 16 then end
+    local ours = UnitHealth("target")
+    if isEra or issecretvalue(ours) then return end
+    if ours > 17 then end
+    -- A guard that holds only off the retail client decides nothing there.
+    local yours = UnitHealth("target")
+    if isEra and issecretvalue(yours) then return end
+    if yours > 18 then end
     -- ^ diag: secret-comparison
 end

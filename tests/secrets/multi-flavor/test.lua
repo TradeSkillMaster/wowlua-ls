@@ -3,11 +3,11 @@
 -- flavor guard restricts to Classic.
 
 local hp = UnitHealth("target")
-if hp > 0 then end
+if UnitHealth("target") > 0 then end
 -- ^ diag: secret-comparison
 
 local targetName = UnitName("target")
-local shortName = targetName:sub(1, 3)
+local shortName = UnitName("target"):sub(1, 3)
 --                ^ diag: secret-access
 
 if WOW_PROJECT_ID == WOW_PROJECT_CLASSIC then

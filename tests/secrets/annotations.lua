@@ -148,20 +148,94 @@ if not polyfillGuard(c) then
     local _ = -c
 end
 
+-- A function whose body is `return <guard>(param)` is that guard: an addon's own
+-- wrapper narrows its argument like the builtin, in every form above.
+local mod = {}
+local function IsReadable(value) return not IsSecret(value) end
+--             ^ doc: Guard: `true` means `value` can be inspected (not secret)
+local function Hidden(value) return CanAccess(value) == false end
+local function AnyHidden(...) return HasAnySecret(...) end
+local wrapped = GetHealth()
+if IsReadable(wrapped) then
+    local _ = wrapped > 0
+else
+    local _ = wrapped > 1
+    --        ^ diag: secret-comparison
+end
+local viaVarargs = GetHealth()
+if not AnyHidden(viaVarargs) then
+    local _ = viaVarargs > 0
+end
+-- Only a bare call (possibly negated) is a wrapper.
+local compared = GetHealth()
+if not Hidden(compared) then
+    local _ = compared > 0
+    --        ^ diag: secret-comparison
+end
+-- A wrapper the build hasn't reached yet — a method defined below its caller —
+-- narrows too.
+function mod:Check()
+    local early = GetHealth()
+    if self:IsSecretValue(early) then return end
+    return early > 0
+end
+function mod:CheckShadowed()
+    local early = GetHealth()
+    if self:Shadowed(early) then return end
+    return early > 0
+    --     ^ diag: secret-comparison
+end
+do
+    -- The `x = x or fallback` polyfill of a builtin is still the builtin.
+    local issecretvalue = issecretvalue or function() return false end
+    function mod:IsSecretValue(value)
+        return issecretvalue(value)
+    end
+end
+do
+    -- Rebound to anything else, the name isn't the builtin any more.
+    local issecretvalue = function(_) return true end
+    function mod:Shadowed(value)
+        return issecretvalue(value)
+    end
+end
+-- The last definition under the name is the one the call runs.
+function mod:CheckRedefined()
+    local early = GetHealth()
+    if self:Redefined(early) then return end
+    return early > 0
+    --     ^ diag: secret-comparison
+end
+function mod:Redefined(value) return IsSecret(value) end
+function mod:Redefined(value)
+    print(value)
+    return false
+end
+-- A plain function has to be defined above its callers.
+local function CheckLaterGlobal()
+    local early = GetHealth()
+    if LaterGlobalIsSecret(early) then return end
+    return early > 0
+    --     ^ diag: secret-comparison
+end
+function LaterGlobalIsSecret(value) return IsSecret(value) end
+-- ^ diag: create-global
+
 -- Checking that a guard exists (older clients lack it) doesn't hide the guard.
 local function ExistenceChecked()
     local raw = GetHealth()
     if IsSecret and IsSecret(raw) then return end
     return raw > 0
 end
-if IsSecret and IsSecret(hp) then
-    local _ = hp > 0
+local probed = GetHealth()
+if IsSecret and IsSecret(probed) then
+    local _ = probed > 0
     --        ^ diag: secret-comparison
 else
-    local _ = hp > 1
+    local _ = probed > 1
 end
-if not IsSecret or not IsSecret(hp) then
-    local _ = hp > 2
+if not IsSecret or not IsSecret(probed) then
+    local _ = probed > 2
 end
 
 -- An `or` applies every field its guard proves.
@@ -170,19 +244,21 @@ local ordered = HasAnySecret(pair.first, pair.second) or (pair.first < 1 and pai
 
 -- ── Diagnostics ────────────────────────────────────────────────────────────────
 
-if hp > 0 then end
+-- Each check reads a value of its own: only the first erroring use of a
+-- variable is reported (see "One report per value" below).
+if GetHealth() > 0 then end
 -- ^ diag: secret-comparison ~value from `GetHealth` may be secret
-if hp == 0 then end
+if GetHealth() == 0 then end
 -- ^ diag: secret-comparison
 -- Equality against nil (different types) doesn't error.
 if hp == nil then end
 -- Every relational operator errors, even against another secret.
-if definite <= hp then end
+if definite <= GetHealth() then end
 -- ^ diag: secret-comparison ~value from `definite` may be secret
 
-local sum = hp + 1
+local sum = GetHealth() + 1
 --          ^ diag: secret-arithmetic
-local neg = -hp
+local neg = -GetHealth()
 --          ^ diag: secret-arithmetic
 
 -- Truth tests error only for secret booleans.
@@ -224,7 +300,7 @@ local optional = GetOptional()
 local cache = {}
 cache[GetLabel()] = true
 --    ^ diag: secret-table-key ~value from `GetLabel` may be secret
-local cached = cache[hp]
+local cached = cache[GetHealth()]
 --                   ^ diag: secret-table-key
 local built = { [GetLabel()] = 1 }
 --               ^ diag: secret-table-key
@@ -232,23 +308,27 @@ local built = { [GetLabel()] = 1 }
 -- Indexing a secret (string methods included), calling it, and taking its length
 -- error; each reports at the secret value, and the result is an ordinary value.
 local secretText = GetLabel()
-local shouted = secretText:upper()
+local shouted = GetLabel():upper()
 --              ^ diag: secret-access ~value from `GetLabel` may be secret; calling a method on it errors in addon code
 --    ^ hover: (local) shouted: string
-local firstByte = secretText[1]
+local indexedText = GetLabel()
+local firstByte = indexedText[1]
 --                ^ diag: secret-access ~value from `GetLabel` may be secret; indexing it errors in addon code
-local lenField = secretText.len
+local fieldText = GetLabel()
+local lenField = fieldText.len
 --               ^ diag: secret-access ~indexing it
-local textLength = #secretText
+local measuredText = GetLabel()
+local textLength = #measuredText
 --                 ^ diag: secret-access ~value from `GetLabel` may be secret; taking its length errors in addon code
 --    ^ hover: (local) textLength: number
-local called = hp()
+local calledHp = GetHealth()
+local called = calledHp()
 --             ^ diag: secret-access ~value from `GetHealth` may be secret; calling it errors in addon code
 --             ^ diag: cannot-call
 local chained = GetLabel():lower():upper()
 --              ^ diag: secret-access ~calling a method on it
 --    ^ hover: (local) chained: string
-local suffixed = (secretText .. "!"):len()
+local suffixed = (GetLabel() .. "!"):len()
 --               ^ diag: secret-access ~value from `GetLabel` may be secret
 local lengthBound = #GetLabel() + 1
 --                  ^ diag: secret-access ~taking its length
@@ -260,19 +340,90 @@ local guardedLower = CanAccess(secretText) and secretText:lower()
 local plainUpper = ("plain"):upper()
 
 -- A numeric `for` loop compares its counter with the limit on every iteration.
-for i = 1, hp do end
+local limit = GetHealth()
+for i = 1, limit do end
 --         ^ diag: secret-comparison ~value from `GetHealth` may be secret; using it as a `for` loop bound errors in addon code
-for i = definite, 10 do end
---      ^ diag: secret-comparison ~value from `definite` may be secret
+---@type secret<number>
+local start = 1
+for i = start, 10 do end
+--      ^ diag: secret-comparison ~value from `start` may be secret
 for i = 1, 10, GetHealth() do end
 --             ^ diag: secret-comparison
-for i = 1, -hp do end
+for i = 1, -GetHealth() do end
 --         ^ diag: secret-arithmetic
-for i = 1, #secretText do end
+for i = 1, #GetLabel() do end
 --         ^ diag: secret-access
 if CanAccess(hp) then
     for i = hp, 1, -1 do end
 end
+
+-- One report per value: a use of a variable (or of a field chain on one) that
+-- an earlier use with the same report always runs before is folded into it,
+-- since the earlier one's error stops the code first.
+local function FoldedUses(cond)
+    local roster = GetLabel()
+    if roster == "a" then end
+    -- ^ diag: secret-comparison ~guard with `canaccessvalue` (and 3 more uses below)
+    if cond then
+        if roster == "b" then end
+    end
+    for _ = 1, 2 do
+        if roster == "c" then end
+    end
+    local tested = cond and roster == "d"
+    -- Another code keeps its own report: a directive or the config may hide
+    -- one code and not the other.
+    local rosterLength = #roster
+    --                   ^ diag: secret-access ~taking its length
+    -- A new value starts over.
+    roster = GetLabel()
+    if roster == "e" then end
+    -- ^ diag: secret-comparison
+end
+-- A use the earlier one doesn't always precede keeps its own report: after the
+-- branch the earlier one sits in, or after the right side of an `and`/`or`.
+local function ConditionalFirst(cond)
+    local guarded = GetHealth()
+    if cond then
+        if guarded > 0 then end
+        -- ^ diag: secret-comparison
+    end
+    local maybe = cond and guarded > 1
+    --                     ^ diag: secret-comparison
+    if guarded > 2 then end
+    -- ^ diag: secret-comparison ~(and 1 more use below)
+    if guarded > 3 then end
+end
+-- Nor does a use in another function.
+local shared = GetHealth()
+local function UsesShared() return shared > 0 end
+--                                 ^ diag: secret-comparison
+local function UsesSharedToo() return shared > 1 end
+--                                    ^ diag: secret-comparison
+-- A write to the field chain starts over.
+local function FieldChain()
+    local entry = { name = GetLabel() }
+    if entry.name == "a" then end
+    -- ^ diag: secret-comparison ~(and 1 more use below)
+    if entry.name == "b" then end
+    entry.name = GetLabel()
+    if entry.name == "c" then end
+    -- ^ diag: secret-comparison
+end
+-- Different variables are different values.
+local minHp, maxHpSeen = GetHealth(), GetHealth()
+if minHp > maxHpSeen then end
+-- ^ diag: secret-comparison
+if maxHpSeen > 1 then end
+-- ^ diag: secret-comparison
+
+-- A call that rejects a secret argument errors there, leaving an ordinary value
+-- (like an erroring operator), so what it returns is no second report.
+local lowered = math.min(GetHealth(), 5)
+--                       ^ diag: secret-argument
+--    ^ hover: (local) lowered: number
+for i = 1, math.min(GetHealth(), 5) do end
+--                  ^ diag: secret-argument
 
 ---@secret-args none
 ---@param text string

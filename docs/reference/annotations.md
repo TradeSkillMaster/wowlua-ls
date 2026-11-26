@@ -84,7 +84,7 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 
 | Annotation | Description |
 |---|---|
-| `@secret-guard param kind` | Guard function: its boolean result proves `param` (`...` for varargs) secret or not. `kind` is `is-secret`, `accessible`, or `any-secret`. |
+| `@secret-guard param kind` | Guard function: its boolean result proves `param` (`...` for varargs) secret or not. `kind` is `is-secret`, `accessible`, or `any-secret`. A function whose body is a single `return` of a guard call on its parameter (`return issecretvalue(value)`) is one without it, for callers in the same file. |
 | `@secret-args none\|tainted\|untainted [param...]` | Secret arguments: `none` never accepted, `untainted` accepted only from Blizzard code — both reported in addon code ([`secret-argument`](/reference/diagnostics)); `tainted` accepted from addon code, and the results carry the arguments' secrecy. With parameter names (`...` for the varargs), the policy applies to those parameters only; the Lua library uses this for its number-typed parameters. Leave the annotation off a function that accepts secrets and returns ordinary values. |
 | `@secret-unless param value...` | A call passing one of these string literals for `param` returns ordinary values (`@secret-unless unit player pet`). |
 | `@secret-when Predicate [description]` | The restriction under which results (or an `@event`'s payload) may be secret. Shown in hover; secret results are still typed in `@return`. On a `@class`, the restriction under which its `secret<T>` fields hold secrets. A [context guard](/guide/secrets#guarding-by-context) that clears every predicate of a call or class makes its results or fields ordinary. |
