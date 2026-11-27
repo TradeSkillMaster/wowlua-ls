@@ -16,7 +16,7 @@ exclude = ["fuzz"]
 version = "0.0.0"
 edition = "2024"
 license = "GPL-3.0"
-repository = "https://github.com/TradeSkillMaster/wowlua_ls"
+repository = "https://github.com/TradeSkillMaster/wowlua-ls"
 
 [workspace.dependencies]
 # Deterministic hasher for the workspace-wide `collections::{HashMap, HashSet}`

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+<defs>
+<linearGradient id="o" x1="0" y1="-367" x2="0" y2="367" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#2a508f"/><stop offset="1" stop-color="#081839"/></linearGradient>
+<linearGradient id="c" x1="-150" y1="-260" x2="150" y2="290" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#90ccf8"/><stop offset=".45" stop-color="#3a8ad9"/><stop offset="1" stop-color="#0e2b57"/></linearGradient>
+</defs>
+<g transform="matrix(0.048064 0 0 0.048064 20 20)">
+<path d="M0 -366.6L317.5 -183.3L317.5 183.3L0 366.6L-317.5 183.3L-317.5 -183.3Z" fill="url(#o)" stroke="#04102a" stroke-width="13" stroke-linejoin="round"/>
+<path d="M0 -275.5L225 -137.8L225 137.8L0 275.5L-225 137.8L-225 -137.8Z" fill="url(#c)" stroke="#0a1a3d" stroke-width="5" stroke-linejoin="round"/>
+<path d="M0 -275.5V275.5M-225 -137.75L225 137.75M225 -137.75L-225 137.75" stroke="#102a5a" stroke-opacity=".5" stroke-width="4"/>
+<g transform="rotate(-20 -113 -154)"><ellipse cx="-113" cy="-154" rx="48" ry="27" fill="#fff" fill-opacity=".6"/><ellipse cx="-113" cy="-154" rx="29" ry="15" fill="#f8fcfe"/></g>
+<path d="M-132.2 71.5Q-138.7 71.5 -142.6 67.6Q-146.5 63.7 -146.5 57.4Q-146.5 51.1 -142.6 47.2Q-138.7 43.2 -132.2 43.2Q-125.8 43.2 -121.9 47.2Q-118 51.1 -118 57.4Q-118 63.7 -121.9 67.6Q-125.8 71.5 -132.2 71.5ZM-26.7 70Q-39.3 70 -46.9 62.5Q-54.5 55 -54.5 42.7V-24.5H-82.2V-41.8H-35.3V42.3Q-35.3 47 -32.6 49.8Q-30 52.7 -25.4 52.7H-0.7V70ZM51.5 71.5Q35.4 71.5 26.2 62.5Q17.1 53.6 17.1 38.1V-14.2H36.2V38Q36.2 45.9 40.2 50.4Q44.2 54.8 51.5 54.8Q58.7 54.8 62.8 50.4Q66.8 45.9 66.8 38V-14.2H86V38.1Q86 53.6 76.6 62.5Q67.3 71.5 51.5 71.5ZM134 71.5Q121.2 71.5 113.8 64.2Q106.3 57 106.3 45.2Q106.3 32.9 114.7 25.6Q123.2 18.4 137.9 18.4H158.4V12.4Q158.4 -0.3 143.5 -0.3Q136.8 -0.3 132.8 2.3Q128.8 4.9 128.4 9.6H110Q110.6 -1.7 119.6 -8.7Q128.5 -15.8 143.7 -15.8Q159.8 -15.8 168.6 -8.3Q177.5 -0.8 177.5 12.9V70H158.8V54.2Q157.8 62.3 151.2 66.9Q144.6 71.5 134 71.5ZM140.2 55.9Q148.6 55.9 153.5 51.8Q158.4 47.6 158.4 40.7V30.8H138.8Q132.5 30.8 128.8 34.3Q125.2 37.8 125.2 43.3Q125.2 49 129.1 52.4Q133 55.9 140.2 55.9Z" fill="#f5f2c9"/>
+</g>
+</svg>
