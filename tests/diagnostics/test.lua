@@ -392,6 +392,12 @@ _consume(t1)
 local t2 = { a = 1, b = 2 }
 _consume(t2)
 
+-- A file saved as Latin-1 is read with U+FFFD for each byte that isn't UTF-8, so
+-- its accent-folding table's keys all read `"�"` (as in the editor): they
+-- are different keys to the game, not duplicates.
+local fold = { ["�"] = "e", ["�"] = "e", ["Caf�"] = 1, ["Caf�"] = 2 }
+_consume(fold)
+
 -- ── Unused local ───────────────────────────────────────────────────────────
 ---@diagnostic enable: unused-local
 
@@ -1302,6 +1308,14 @@ dsobj.x = 1
 dsobj.x = 2
 -- ^ diag: duplicate-set-field
 dsobj.y = "a"
+
+-- Keys a Latin-1 file's text reads as U+FFFD (see the duplicate-index case) are
+-- different fields to the game.
+---@class DupSetAccents
+local dsAccents = {}
+dsAccents["�"] = "a"
+dsAccents["�"] = "e"
+_consume(dsAccents)
 
 -- Bracket pattern: set flag, do other work on same table, unset flag
 ---@class BracketState

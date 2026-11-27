@@ -1,6 +1,17 @@
 use super::*;
 
 /// Run the full stubs regeneration pipeline.
+/// A stub source the scan couldn't read would be missing from the blob: each is a
+/// source error, so the run stops before writing.
+fn note_unreadable_stubs(unreadable: &[crate::syntax::UnreadableFile], source_errors: &mut Vec<String>) {
+    for file in unreadable {
+        let error = format!("{}: unreadable ({})", file.path.display(), file.reason);
+        if !source_errors.contains(&error) {
+            source_errors.push(error);
+        }
+    }
+}
+
 pub fn regenerate_stubs() {
     // FrameXML analysis can recurse deeply; 16 MB avoids stack overflow on
     // default 2 MB threads.
@@ -766,6 +777,7 @@ pub fn regenerate_stubs() {
 
     phase!("write generated stubs + enum/constants merge");
     let scan_result = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &[], &[], &crate::annotations::CreatesGlobalMap::default());
+    note_unreadable_stubs(&scan_result.unreadable, &mut source_errors);
     let (mut classes, mut aliases, mut globals, stub_events) =
         (scan_result.classes, scan_result.aliases, scan_result.globals, scan_result.events);
     // Retype mixin-object parameters (colorRGB, ItemLocation, …) to their data type
@@ -846,6 +858,7 @@ pub fn regenerate_stubs() {
         paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
 
         let scan_result2 = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &[], &[], &crate::annotations::CreatesGlobalMap::default());
+        note_unreadable_stubs(&scan_result2.unreadable, &mut source_errors);
         let (classes2, aliases2, globals2, stub_events2) =
             (scan_result2.classes, scan_result2.aliases, scan_result2.globals, scan_result2.events);
         phase!("scan_paths_with_overrides (pass 2)");

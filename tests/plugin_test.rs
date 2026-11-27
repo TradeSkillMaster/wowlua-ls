@@ -536,6 +536,17 @@ fn plugin_bytecode_is_rejected() {
 }
 
 #[test]
+fn plugin_with_a_byte_order_mark_loads() {
+    // Windows editors save one; it is never part of the code.
+    let dir = scratch_dir("bom");
+    let plugin = dir.join("bom.lua");
+    std::fs::write(&plugin, b"\xEF\xBB\xBFreturn { code = 'bom', run = function() end }\n").unwrap();
+    let engine = PluginEngine::new(std::slice::from_ref(&plugin));
+    assert_eq!(engine.plugin_codes(), ["bom"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn plugin_objects_only_work_during_their_run() {
     // Kept objects would otherwise pin a file's whole analysis snapshot (and
     // emit diagnostics into a finished run) for as long as the plugin likes.

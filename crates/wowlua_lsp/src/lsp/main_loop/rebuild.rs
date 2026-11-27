@@ -672,10 +672,23 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
 /// `path`'s text on disk as the workspace scan sees it: empty when the file is
 /// gone or unreadable, or has a shebang (the scan skips both).
 pub(super) fn saved_text(path: &Path) -> String {
-    crate::syntax::read_source_file(path)
-        .ok()
-        .filter(|text| !crate::has_shebang(text))
-        .unwrap_or_default()
+    scanned_text(crate::syntax::read_source_file(path))
+}
+
+/// [`saved_text`], for the cross-file state to take the closed file from: whether
+/// it could be read is noted in `unreadable` (`WorkspaceState::unreadable`), which
+/// the user is told about.
+pub(super) fn saved_text_noting(path: &Path, unreadable: &mut HashMap<PathBuf, String>) -> String {
+    let read = crate::syntax::read_source_file(path);
+    match read.as_ref().err().and_then(|e| crate::syntax::UnreadableFile::from_error(path, e)) {
+        Some(file) => unreadable.insert(file.path, file.reason),
+        None => unreadable.remove(path),
+    };
+    scanned_text(read)
+}
+
+fn scanned_text(read: std::io::Result<String>) -> String {
+    read.ok().filter(|text| !crate::has_shebang(text)).unwrap_or_default()
 }
 
 /// Line-ending-insensitive hash of a file's text. An editor buffer may hold a CRLF

@@ -269,9 +269,10 @@ pub fn xml_loaded_files(text: &str) -> Vec<String> {
     files
 }
 
-/// Scan an XML file for frame/template declarations.
+/// Scan an XML file for frame/template declarations. `None` when it can't be read
+/// (see [`crate::syntax::read_source_file`]).
 pub fn scan_xml_file(path: &Path) -> Option<XmlScanResult> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::syntax::read_source_file(path).ok()?;
     Some(scan_xml_content(&text, path))
 }
 

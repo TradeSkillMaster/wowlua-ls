@@ -216,6 +216,9 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
         true, false, true,
     );
     let pre_globals = ws.pre_globals;
+    // Files the scan couldn't read (each logged as it was found): not checked, and
+    // missing from every other file, so the check fails.
+    let unreadable = ws.scan.unreadable.len();
 
     // Discover all .lua files (reuses configs from scan)
     let mut lua_files = Vec::new();
@@ -374,11 +377,14 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
         } else {
             eprintln!("  {}", main);
         }
-    } else {
+    } else if unreadable == 0 {
         eprintln!("  No issues found");
     }
+    if unreadable > 0 {
+        eprintln!("  {unreadable} {} couldn't be read: see the warnings above", if unreadable == 1 { "file" } else { "files" });
+    }
 
-    if has_issues {
+    if has_issues || unreadable > 0 {
         std::process::exit(1);
     }
     Ok(())

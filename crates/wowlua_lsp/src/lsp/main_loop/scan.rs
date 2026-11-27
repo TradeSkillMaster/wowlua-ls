@@ -442,10 +442,9 @@ pub(super) fn mark_meta_globals(globals: &mut [ExternalGlobal], has_meta: bool) 
     }
 }
 
-pub(super) fn scan_lua_file(path: &Path, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix, creates_global_specs: &crate::annotations::CreatesGlobalMap) -> Option<LuaFileScanResult> {
-    let text = crate::syntax::read_source_file(path).ok()?;
-    if crate::has_shebang(&text) { return None; }
-    let tree = crate::syntax::parser::parse(&text);
+pub(super) fn scan_lua_file(path: &Path, text: &str, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix, creates_global_specs: &crate::annotations::CreatesGlobalMap) -> Option<LuaFileScanResult> {
+    if crate::has_shebang(text) { return None; }
+    let tree = crate::syntax::parser::parse(text);
     let root = crate::syntax::SyntaxNode::new_root(&tree);
     let mut scan = scan_all_annotations(root);
     for class in &mut scan.classes {
@@ -479,21 +478,27 @@ pub fn scan_paths_with_overrides(
 ) -> WorkspaceScanResult {
     use rayon::prelude::*;
 
-    let results: Vec<_> = paths.par_iter()
+    let reads: Vec<_> = paths.par_iter()
         .filter_map(|p| {
+            let text = match read_scanned(p)? {
+                Ok(text) => text,
+                Err(file) => return Some(Err(file)),
+            };
             let is_override = override_paths.contains(p);
             let synth = CorrelatedReturns::from_enabled(configs.map(|c| c.correlated_return_overloads_for(p)).unwrap_or(true));
             let ipp = ProtectedPrefix::from_enabled(configs.map(|c| c.implicit_protected_prefix_for(p)).unwrap_or(false));
-            scan_lua_file(p, synth, ipp, creates_global_specs).map(|mut r| {
+            scan_lua_file(p, &text, synth, ipp, creates_global_specs).map(|mut r| {
                 if is_override {
                     for g in &mut r.file_globals {
                         g.is_override = true;
                     }
                 }
-                (p.clone(), r)
+                Ok((p.clone(), r))
             })
         })
         .collect();
+    let mut unreadable = Vec::new();
+    let results = split_reads(reads, &mut unreadable);
 
     let mut classes = Vec::new();
     let mut aliases = Vec::new();
@@ -723,7 +728,28 @@ pub fn scan_paths_with_overrides(
         }
     };
 
-    WorkspaceScanResult { classes, aliases, globals, addon_ns_class_files, events, callable_classes, dynamic_global_prefixes, callback_registries, string_consts, xml_bound_names: HashSet::default() }
+    WorkspaceScanResult { classes, aliases, globals, addon_ns_class_files, events, callable_classes, dynamic_global_prefixes, callback_registries, string_consts, xml_bound_names: HashSet::default(), unreadable }
+}
+
+/// What `reads` found; the files they couldn't read are added to `unreadable`.
+fn split_reads<T>(reads: Vec<Result<T, UnreadableFile>>, unreadable: &mut Vec<UnreadableFile>) -> Vec<T> {
+    let mut read = Vec::with_capacity(reads.len());
+    for result in reads {
+        match result {
+            Ok(found) => read.push(found),
+            Err(file) => unreadable.push(file),
+        }
+    }
+    read
+}
+
+/// The text of the file a scan found at `path`, or the file if it can't be read;
+/// `None` when it is gone.
+fn read_scanned(path: &Path) -> Option<Result<String, UnreadableFile>> {
+    match crate::syntax::read_source_file(path) {
+        Ok(text) => Some(Ok(text)),
+        Err(e) => UnreadableFile::from_error(path, &e).map(Err),
+    }
 }
 
 /// Partition XML classes into direct classes and overlay classes based on whether
@@ -780,9 +806,10 @@ pub(super) fn partition_xml_overlay_classes(
 /// override XML-inferred field types with more specific `@field` annotations.
 pub(super) fn scan_xml_paths_into(xml_paths: &[PathBuf], result: &mut WorkspaceScanResult) {
     use rayon::prelude::*;
-    let xml_results: Vec<_> = xml_paths.par_iter()
-        .filter_map(|p| crate::xml_scan::scan_xml_file(p))
+    let xml_reads: Vec<_> = xml_paths.par_iter()
+        .filter_map(|p| Some(read_scanned(p)?.map(|text| crate::xml_scan::scan_xml_content(&text, p))))
         .collect();
+    let xml_results = split_reads(xml_reads, &mut result.unreadable);
     let lua_class_names: HashSet<String> = result.classes.iter().map(|c| c.name.clone()).collect();
     let mut all_xml_classes = Vec::new();
     let mut all_overlays: Vec<ClassDecl> = Vec::new();
@@ -835,6 +862,7 @@ pub fn scan_workspace_with_stubs(
     dedup_paths_in_place(&mut xml_paths);
     let mut result = scan_paths_with_overrides(&paths, &crate::collections::HashSet::default(), Some(configs), stub_globals, stub_classes, creates_global_specs);
     scan_xml_paths_into(&xml_paths, &mut result);
+    result.unreadable.splice(0..0, configs.unreadable_files().iter().cloned());
     // Apply detected dynamic global prefixes to configs so that reads of
     // PREFIX<anything> across the workspace don't false-positive.
     if !result.dynamic_global_prefixes.is_empty() {
@@ -915,26 +943,37 @@ pub(super) fn scan_directory_pass1(
     // Every file's scan in this pass and the next is contained: a file whose scan
     // panics contributes nothing to the workspace until it changes.
 
+    // The configs and TOCs the walk couldn't read, then the files below.
+    let mut unreadable = configs.unreadable_files().to_vec();
+
     // XML pass: scan XML files for frame/template declarations
-    let xml_results: Vec<_> = xml_paths.par_iter()
-        .filter_map(|p| contain(Some(p), Task::Scan, || crate::xml_scan::scan_xml_file(p)).flatten().map(|r| (p.clone(), r)))
+    let xml_reads: Vec<_> = xml_paths.par_iter()
+        .filter_map(|p| match read_scanned(p)? {
+            Ok(text) => contain(Some(p), Task::Scan, || crate::xml_scan::scan_xml_content(&text, p)).map(|r| Ok((p.clone(), r))),
+            Err(file) => Some(Err(file)),
+        })
         .collect();
+    let xml_results = split_reads(xml_reads, &mut unreadable);
 
     // Pass 1: parse + scan all files, keeping source text and trees for reuse
     let configs_ref: &crate::config::ProjectConfigs = configs;
-    let results: Vec<_> = paths.par_iter()
+    let reads: Vec<_> = paths.par_iter()
         .filter_map(|p| {
             let text: std::borrow::Cow<str> = match open_buffers.get(p) {
                 Some(text) => text.into(),
-                None => crate::syntax::read_source_file(p).ok()?.into(),
+                None => match read_scanned(p)? {
+                    Ok(text) => text.into(),
+                    Err(file) => return Some(Err(file)),
+                },
             };
             let synth = CorrelatedReturns::from_enabled(configs_ref.correlated_return_overloads_for(p));
             let ipp = ProtectedPrefix::from_enabled(configs_ref.implicit_protected_prefix_for(p));
-            contain(Some(p), Task::Scan, || scan_lua_file_cached(p, &text, synth, ipp)).flatten().map(|r| (p.clone(), r))
+            contain(Some(p), Task::Scan, || scan_lua_file_cached(p, &text, synth, ipp)).flatten().map(|r| Ok((p.clone(), r)))
         })
         .collect();
+    let results = split_reads(reads, &mut unreadable);
 
-    ScanPass1Result { results, xml_results }
+    ScanPass1Result { results, xml_results, unreadable }
 }
 
 /// Complete workspace scanning: process Pass 1 results and run Pass 2 (defclass/built-name).
@@ -947,7 +986,7 @@ pub(super) fn complete_directory_scan(
 ) -> DirectoryScanResult {
     use rayon::prelude::*;
 
-    let mut out = DirectoryScanResult::default();
+    let mut out = DirectoryScanResult { unreadable: pass1.unreadable, ..DirectoryScanResult::default() };
     for (path, cached) in &pass1.results {
         out.file_classes.insert(path.clone(), cached.scan.classes.clone());
         out.file_aliases.insert(path.clone(), cached.scan.aliases.clone());

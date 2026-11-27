@@ -196,6 +196,8 @@ Open a WoW addon folder in your editor. wowlua-ls will automatically:
 
 No configuration file is required to get started. The defaults are sensible for most addons.
 
+Files are analyzed whatever encoding they were saved in, as the game loads them: a byte order mark is ignored, and a file with a few bytes that aren't UTF-8 (a `©` or an accented name saved as Windows-1252, say) is read like any other, those characters shown as `�`, as your editor shows them. A file that can't be read at all, such as one saved as UTF-16 (save it as UTF-8) or one you aren't allowed to open, is named in a warning that says why, and the rest of the workspace is analyzed without it. A `.wowluarc.json` may be saved as UTF-16.
+
 ## Adding a configuration file
 
 For project-specific settings, create a `.wowluarc.json` in your addon's root directory:

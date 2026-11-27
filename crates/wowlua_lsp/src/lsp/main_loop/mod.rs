@@ -1,6 +1,7 @@
 
 pub(super) use std::collections::BTreeMap;
 use crate::collections::{HashMap, HashSet};
+use crate::syntax::UnreadableFile;
 pub(super) use std::error::Error;
 pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::str::FromStr;
@@ -68,6 +69,7 @@ mod selection_thread;
 mod semantic_token_encoding;
 mod state;
 mod stub_loading;
+mod unreadable;
 mod watchdog;
 
 use conversions::*;
@@ -475,6 +477,10 @@ struct WorkspaceState {
     /// of the same save (`didSave` and a watched-file change) doesn't rescan
     /// again. A full rescan reads every input from disk, so it clears them.
     rescanned_input_hashes: HashMap<PathBuf, u64>,
+    /// The workspace files that couldn't be read, and why — the ones the last full
+    /// scan found, and closed files taken from disk since — which the main loop
+    /// tells the user about (`unreadable.rs`).
+    unreadable: HashMap<PathBuf, String>,
 }
 
 /// Generation-scoped store backing [`WorkspaceState::xfile_ref_cache`]. Holds
@@ -577,6 +583,8 @@ pub struct WorkspaceScanResult {
     pub callback_registries: Vec<crate::annotations::CallbackRegistryDecl>,
     pub string_consts: Vec<crate::annotations::StringArrayConstDecl>,
     pub xml_bound_names: HashSet<String>,
+    /// The files the scan found but couldn't read: what they declare is missing.
+    pub unreadable: Vec<UnreadableFile>,
 }
 
 struct CachedFileScan {
@@ -607,12 +615,15 @@ struct DirectoryScanResult {
     file_string_consts: HashMap<PathBuf, Vec<crate::annotations::StringArrayConstDecl>>,
     /// Global names bound by XML (mixin table names, handler function names).
     xml_bound_names: HashSet<String>,
+    /// The files the scan found but couldn't read (see [`WorkspaceScanResult`]).
+    unreadable: Vec<UnreadableFile>,
 }
 
 /// Intermediate result from Pass 1 of workspace scanning (no stubs dependency).
 struct ScanPass1Result {
     results: Vec<(PathBuf, CachedFileScan)>,
     xml_results: Vec<(PathBuf, crate::xml_scan::XmlScanResult)>,
+    unreadable: Vec<UnreadableFile>,
 }
 
 fn send_progress(connection: &Connection, token: &NumberOrString, value: WorkDoneProgress) {
@@ -1040,6 +1051,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         changed_since_build: HashSet::default(),
         closed_file_hashes: HashMap::default(),
         rescanned_input_hashes: HashMap::default(),
+        unreadable: scan_result.unreadable.into_iter().map(|file| (file.path, file.reason)).collect(),
     };
     ws.set_stubs(stub_globals, stub_classes);
     let plugin_paths = ws.configs.all_plugins();
@@ -1265,13 +1277,17 @@ fn main_loop(
         begin_warm_progress(&connection, &mut progress_counter, client.progress, &mut warm_progress_token, file_count);
     }
 
-    // Caught panics reported to the user so far (`isolation.rs`).
+    // Caught panics reported to the user so far (`isolation.rs`), and the files
+    // that couldn't be read (`unreadable.rs`).
     let mut reported_panics = isolation::Reported::default();
+    let mut reported_unreadable = HashSet::default();
 
     loop {
         // Tell the user about the panics caught since the last iteration, here or
-        // in a background pass. Every iteration ends back here before blocking.
+        // in a background pass, and the files found unreadable. Every iteration
+        // ends back here before blocking.
         isolation::report_caught(&connection, &ws.roots, &mut reported_panics);
+        unreadable::report_unreadable(&connection, &ws, &mut reported_unreadable);
 
         // Drain any completed background warms. A result whose generation still
         // matches the live workspace is installed into the cache and triggers a

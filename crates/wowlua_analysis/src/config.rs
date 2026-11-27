@@ -1,4 +1,5 @@
 use crate::collections::{HashMap, HashSet};
+use crate::syntax::UnreadableFile;
 use std::path::{Component, Path, PathBuf};
 
 use lsp_types::DiagnosticSeverity;
@@ -313,6 +314,9 @@ pub struct ProjectConfigs {
     /// attributes and handler function names from `<On* function="...">` attributes.
     /// Merged into both `allowed_read_globals_for` and `allowed_write_globals_for`.
     xml_bound_globals: AllowedGlobals,
+    /// The `.wowluarc.json` and `.toc` files found but not read, whose settings
+    /// the rest is without.
+    unreadable: Vec<UnreadableFile>,
 }
 
 
@@ -320,12 +324,31 @@ impl ProjectConfigs {
     /// Try to load a `.wowluarc.json` from `dir` and add it to the collection.
     /// Returns true if a config was found and loaded.
     pub fn try_load(&mut self, dir: &Path) -> bool {
-        if let Some(config) = load_if_exists(dir) {
-            self.entries.push((dir.to_path_buf(), config));
-            true
-        } else {
-            false
+        match load_config(dir) {
+            Ok(Some(config)) => {
+                self.entries.push((dir.to_path_buf(), config));
+                true
+            }
+            Ok(None) => false,
+            Err(unreadable) => {
+                self.note_unreadable(unreadable);
+                false
+            }
         }
+    }
+
+    /// Record `file` as found but unreadable, once: a `library` directory inside a
+    /// workspace root is walked twice.
+    fn note_unreadable(&mut self, file: UnreadableFile) {
+        if !self.unreadable.contains(&file) {
+            self.unreadable.push(file);
+        }
+    }
+
+    /// The `.wowluarc.json` and `.toc` files [`Self::try_load`] and
+    /// [`Self::try_load_toc`] found but couldn't read.
+    pub fn unreadable_files(&self) -> &[UnreadableFile] {
+        &self.unreadable
     }
 
     /// Scan `.toc` files in `dir` for `SavedVariables` / `SavedVariablesPerCharacter`
@@ -346,6 +369,10 @@ impl ProjectConfigs {
         self.toc_saved_variables.extend_from_strings(toc_data.saved_variables);
 
         self.toc_file_flavors.extend(toc_data.file_flavors);
+
+        for file in toc_data.unreadable {
+            self.note_unreadable(file);
+        }
     }
 
     /// Register workspace-wide dynamic global prefix patterns detected from
@@ -871,6 +898,8 @@ struct TocParseResult {
     /// `FLAVOR_ALL` (a multi-version addon imposes no restriction for flavor
     /// filtering, but its breadth still matters for flavor-aware `deprecated`).
     interface_flavor: u8,
+    /// The dir's TOC files that couldn't be read.
+    unreadable: Vec<UnreadableFile>,
 }
 
 /// Extract the flavor suffix from a TOC filename stem. Returns `(base_name, suffix,
@@ -895,7 +924,7 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
 
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return TocParseResult { saved_variables, file_flavors: HashMap::default(), has_toc: false, interface_flavor: 0 },
+        Err(_) => return TocParseResult { saved_variables, file_flavors: HashMap::default(), has_toc: false, interface_flavor: 0, unreadable: Vec::new() },
     };
 
     // Collect all TOC files, classifying them by base addon name and suffix.
@@ -906,15 +935,21 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
         suffix: Option<(String, u8)>,
     }
     let mut toc_entries: Vec<TocEntry> = Vec::new();
+    let mut unreadable = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "toc") {
             continue;
         }
-        let text = match std::fs::read_to_string(&path) {
+        // As the game reads it: past a byte order mark, which would otherwise hide
+        // a header on the first line, and whatever its bytes.
+        let text = match crate::syntax::read_source_file(&path) {
             Ok(t) => t,
-            Err(_) => continue,
+            Err(e) => {
+                unreadable.extend(UnreadableFile::from_error(&path, &e));
+                continue;
+            }
         };
 
         let stem = match path.file_stem().and_then(|s| s.to_str()) {
@@ -1076,7 +1111,7 @@ fn parse_toc_files(dir: &Path) -> TocParseResult {
     // Don't store entries where the effective flavor is FLAVOR_ALL — no restriction
     file_flavors.retain(|_, v| *v != crate::flavor::FLAVOR_ALL);
 
-    TocParseResult { saved_variables, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor }
+    TocParseResult { saved_variables, file_flavors, has_toc: !toc_entries.is_empty(), interface_flavor, unreadable }
 }
 
 fn is_xml_path(path: &Path) -> bool {
@@ -1086,7 +1121,7 @@ fn is_xml_path(path: &Path) -> bool {
 /// The files `xml` loads (`<Script file>` and `<Include file>`), resolved
 /// against its directory. Empty when it can't be read.
 fn xml_included_paths(xml: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(xml) else { return Vec::new() };
+    let Ok(text) = crate::syntax::read_source_file(xml) else { return Vec::new() };
     let dir = xml.parent().unwrap_or(Path::new(""));
     crate::xml_scan::xml_loaded_files(&text).into_iter()
         .map(|file| {
@@ -1205,9 +1240,22 @@ pub fn parse_toc_saved_variables(dir: &Path) -> HashSet<String> {
 
 /// Try to load a `.wowluarc.json` from a directory. Returns None if not found.
 pub fn load_if_exists(dir: &Path) -> Option<ProjectConfig> {
+    load_config(dir).ok().flatten()
+}
+
+/// The `.wowluarc.json` in `dir`: `None` when there is none, or it isn't a valid
+/// config (which is logged); an error when it is there but can't be read.
+fn load_config(dir: &Path) -> Result<Option<ProjectConfig>, UnreadableFile> {
     let path = dir.join(".wowluarc.json");
-    let text = std::fs::read_to_string(&path).ok()?;
-    let raw: RawConfig = match serde_json::from_str(&text) {
+    match crate::syntax::read_text_file(&path) {
+        Ok(text) => Ok(parse_config(dir, &path, &text)),
+        Err(e) => UnreadableFile::from_error(&path, &e).map_or(Ok(None), Err),
+    }
+}
+
+/// The config `text`, read from `path` in `dir`.
+fn parse_config(dir: &Path, path: &Path, text: &str) -> Option<ProjectConfig> {
+    let raw: RawConfig = match serde_json::from_str(text) {
         Ok(r) => r,
         Err(e) => {
             log::warn!("failed to parse {}: {}", path.display(), e);
@@ -3275,5 +3323,93 @@ Real.lua
         assert!(!config.allowed_write_globals.contains("AddonXYDB"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh directory for a test's files.
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wowlua_ls_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `text` as UTF-16LE with its byte order mark, as Windows PowerShell writes it.
+    fn utf16le(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+
+    /// A TOC is read as the game reads it: a header on the first line, past a byte
+    /// order mark, counts, and a byte that isn't UTF-8 (a Latin-1 `é`) doesn't cost
+    /// the file.
+    #[test]
+    fn toc_is_read_past_a_bom_and_bytes_that_are_not_utf8() {
+        let dir = fresh_dir("toc_encodings");
+        std::fs::write(dir.join("MyAddon.toc"), b"\xEF\xBB\xBF## Interface: 11503\n## Title: Caf\xE9\n## SavedVariables: MyAddonDB\nShared.lua\n").unwrap();
+        std::fs::write(dir.join("MyAddon_Mainline.toc"), b"\xEF\xBB\xBF## SavedVariablesPerCharacter: CharDB\n## Author: Jos\xE9\nRetail.lua\n").unwrap();
+
+        let result = parse_toc_files(&dir);
+        assert_eq!(result.saved_variables, HashSet::from_iter(["MyAddonDB".to_string(), "CharDB".to_string()]));
+        assert_ne!(result.interface_flavor & crate::flavor::FLAVOR_CLASSIC_ERA, 0, "the first line's `## Interface:`");
+        assert_eq!(result.file_flavors.get(&dir.join("Retail.lua")), Some(&(crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER)));
+        assert_eq!(result.file_flavors.get(&dir.join("Shared.lua")), Some(&(crate::flavor::FLAVOR_CLASSIC | crate::flavor::FLAVOR_CLASSIC_ERA)));
+        assert!(result.unreadable.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A UTF-16 TOC isn't read as UTF-8 garbage: it is reported, with why.
+    #[test]
+    fn utf16_toc_is_reported_unreadable() {
+        let dir = fresh_dir("toc_utf16");
+        std::fs::write(dir.join("MyAddon.toc"), utf16le("## SavedVariables: MyAddonDB\nFile.lua\n")).unwrap();
+        std::fs::write(dir.join("Other.toc"), "## SavedVariables: OtherDB\n").unwrap();
+
+        let mut configs = ProjectConfigs::default();
+        configs.try_load_toc(&dir);
+        assert_eq!(configs.unreadable_files(), [crate::syntax::UnreadableFile {
+            path: dir.join("MyAddon.toc"),
+            reason: "it is saved as UTF-16; save it as UTF-8".to_string(),
+        }]);
+        assert!(configs.toc_saved_variables.contains("OtherDB"));
+        assert!(!configs.toc_saved_variables.contains("MyAddonDB"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A config with a byte order mark, in UTF-16, or with a byte that isn't UTF-8
+    /// is read; one that can't be read is reported.
+    #[test]
+    fn config_is_read_in_any_encoding_and_reported_when_it_cannot_be() {
+        let root = fresh_dir("config_encodings");
+        let cases: [(&str, Vec<u8>, &str); 3] = [
+            ("bom", b"\xEF\xBB\xBF{\"ignore\": [\"Vendor/\"]}".to_vec(), "Vendor/"),
+            ("utf16", utf16le("{\"ignore\": [\"Vendor/\"]}"), "Vendor/"),
+            ("latin1", b"{\"ignore\": [\"Vend\xE9r/\"]}".to_vec(), "Vend\u{FFFD}r/"),
+        ];
+        let mut configs = ProjectConfigs::default();
+        for (name, bytes, ignored) in &cases {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".wowluarc.json"), bytes).unwrap();
+            assert!(configs.try_load(&dir), "{name}");
+            assert_eq!(load(&dir).ignore, [ignored.to_string()], "{name}");
+        }
+        assert!(configs.unreadable_files().is_empty());
+
+        // No config is nothing to report; one that can't be read (here, a directory)
+        // is.
+        let none = root.join("none");
+        std::fs::create_dir_all(&none).unwrap();
+        assert!(!configs.try_load(&none));
+        assert!(configs.unreadable_files().is_empty());
+        let unreadable = root.join("unreadable");
+        std::fs::create_dir_all(unreadable.join(".wowluarc.json")).unwrap();
+        assert!(!configs.try_load(&unreadable));
+        let [reported] = configs.unreadable_files() else { panic!("one unreadable config") };
+        assert_eq!(reported.path, unreadable.join(".wowluarc.json"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

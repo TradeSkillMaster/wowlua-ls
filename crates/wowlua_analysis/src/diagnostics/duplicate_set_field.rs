@@ -164,6 +164,12 @@ impl DiagnosticPass for DuplicateSetField {
         let mut seen: HashMap<(TableIndex, &str, &str, ScopeIndex), usize> = HashMap::default();
         for (i, site) in sites.iter().enumerate() {
             let Some(class_name) = &analysis.table(site.table_idx).class_name else { continue };
+            // A field named with U+FFFD stands for bytes the file's text lost (it
+            // isn't UTF-8, see `read_source_file`): it isn't known to be the field
+            // another such write sets (`duplicate_index.rs`).
+            if site.field_name.contains(char::REPLACEMENT_CHARACTER) {
+                continue;
+            }
             let key = (site.table_idx, site.root_name.as_str(), site.field_name.as_str(), site.scope_idx);
             if let Some(&first_idx) = seen.get(&key) {
                 let has_intervening = sites[first_idx + 1..i].iter().any(|s| {

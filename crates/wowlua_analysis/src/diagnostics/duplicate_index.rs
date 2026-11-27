@@ -23,7 +23,11 @@ impl DiagnosticPass for DuplicateIndex {
                     None => extract_bracket_string_key(&field.syntax()),
                     _ => None,
                 };
-                let Some(name) = name else { continue };
+                // A key holding U+FFFD stands for bytes the file's text lost (it
+                // isn't UTF-8, see `read_source_file`), so it isn't known to be the
+                // same key as another: an accent-folding table saved as Latin-1
+                // reads `["\u{FFFD}"]` for each of its keys.
+                let Some(name) = name.filter(|name| !name.contains(char::REPLACEMENT_CHARACTER)) else { continue };
                 let r = field.syntax().text_range();
                 let start = u32::from(r.start()) as usize;
                 let end = u32::from(r.end()) as usize;

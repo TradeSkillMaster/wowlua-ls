@@ -480,7 +480,7 @@ fn build_config_edit_context(
     let config_uri = abs_path_to_uri(&config_path)?;
     let existing_text = documents.get(&config_uri.to_string())
         .map(|d| d.text.clone())
-        .or_else(|| std::fs::read_to_string(&config_path).ok())?;
+        .or_else(|| crate::syntax::read_text_file(&config_path).ok())?;
     Some(ConfigEditContext { uri: config_uri, existing_text })
 }
 
@@ -1652,7 +1652,7 @@ pub(super) fn handle_notification(
                 } else {
                     let changed: Vec<_> = closed_lua.into_iter()
                         .filter_map(|(uri, path)| {
-                            let saved = saved_text(&path);
+                            let saved = saved_text_noting(&path, &mut ws.unreadable);
                             let unchanged = ws.closed_file_hashes.get(&path) == Some(&content_hash(&saved))
                                 // A new file the scan would skip (or one already gone).
                                 || (saved.is_empty() && !ws.ws_file_globals.contains_key(&path));
@@ -1698,7 +1698,7 @@ pub(super) fn handle_notification(
                     (Some(doc), Some(path))
                         if !is_stub && (doc.analysis.is_some() || doc.failure.is_some()) && ws.ws_file_globals.contains_key(path) =>
                     {
-                        let saved = saved_text(path);
+                        let saved = saved_text_noting(path, &mut ws.unreadable);
                         let hash = content_hash(&saved);
                         let buffer = doc.pending_text.as_ref().unwrap_or(&doc.text);
                         if edited || content_hash(buffer) != hash {
@@ -1989,6 +1989,7 @@ pub(super) fn rescan_workspace_from_disk(
         file_callback_registries,
         file_string_consts,
         xml_bound_names: _,
+        unreadable,
     } = scan_directory_tracked(
         &ws.roots,
         &mut new_configs,
@@ -2010,6 +2011,7 @@ pub(super) fn rescan_workspace_from_disk(
     ws.ws_file_dynamic_prefixes = file_dynamic_prefixes;
     ws.ws_file_callback_registries = file_callback_registries;
     ws.ws_file_string_consts = file_string_consts;
+    ws.unreadable = unreadable.into_iter().map(|file| (file.path, file.reason)).collect();
     // The scan read the open files it scanned from their buffers.
     ws.ws_file_scanned_buffers = open_buffers.into_iter()
         .filter(|(path, _)| ws.ws_file_globals.contains_key(path))

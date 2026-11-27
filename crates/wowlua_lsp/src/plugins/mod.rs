@@ -237,8 +237,9 @@ impl PluginEngine {
     }
 }
 
-/// A plugin file's contents. The path comes from the workspace's config, so it
-/// may name anything: only a regular file of at most `MAX_SOURCE_BYTES` is read
+/// A plugin file's contents, past a byte order mark (never content, and a syntax
+/// error to the VM). The path comes from the workspace's config, so it may name
+/// anything: only a regular file of at most `MAX_SOURCE_BYTES` is read
 /// (`/dev/zero` would never end, and opening a FIFO blocks).
 fn read_source(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = std::fs::metadata(path).map_err(|e| format!("cannot read file: {e}"))?;
@@ -251,6 +252,9 @@ fn read_source(path: &Path) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("cannot read file: {e}"))?;
     if source.len() as u64 > MAX_SOURCE_BYTES {
         return Err(format!("larger than {} KiB", MAX_SOURCE_BYTES / 1024));
+    }
+    if source.starts_with(b"\xEF\xBB\xBF") {
+        source.drain(..3);
     }
     Ok(source)
 }

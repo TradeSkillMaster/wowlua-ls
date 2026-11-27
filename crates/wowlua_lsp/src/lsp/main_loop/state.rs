@@ -536,6 +536,7 @@ impl WorkspaceState {
             changed_since_build: HashSet::default(),
             closed_file_hashes: HashMap::default(),
             rescanned_input_hashes: HashMap::default(),
+            unreadable: HashMap::default(),
         }
     }
 }

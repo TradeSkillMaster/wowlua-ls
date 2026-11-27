@@ -281,6 +281,10 @@ pub(crate) fn load_workspace(
     } else {
         lsp::scan_workspace_with_stubs(scan_dirs, project_configs, stub_globals_ref, stub_classes_ref, &creates_global_specs)
     };
+    for file in &scan.unreadable {
+        let path = scan_dirs.iter().find_map(|dir| file.path.strip_prefix(dir).ok()).unwrap_or(&file.path);
+        log::warn!("Couldn't read {}, so the workspace is analyzed without it: {}", path.display(), file.reason);
+    }
     annotations::register_event_type_aliases(&mut scan.aliases, &scan.events);
 
     let ws_empty = scan.classes.is_empty() && scan.globals.is_empty() && scan.events.is_empty()

@@ -21,7 +21,7 @@ fn parse_file_location(s: &str) -> Option<(&str, u32, u32)> {
 pub fn run(location: &str, with_stubs: bool, scan_dir: Option<PathBuf>) -> CliResult {
     let (filename, line, col) = parse_file_location(location)
         .ok_or("Expected FILE:LINE:COL (1-based)")?;
-    let s = std::fs::read_to_string(filename)?;
+    let s = syntax::read_source_file(std::path::Path::new(filename))?;
     let offset = types::position_to_offset(&s, line - 1, col - 1);
 
     let mut project_configs = config::ProjectConfigs::default();

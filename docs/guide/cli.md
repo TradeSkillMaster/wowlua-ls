@@ -18,7 +18,7 @@ wowlua_ls check path/to/addon --severity hint
 
 The summary's type coverage line is the share of your variables, parameters, and return values whose type is known. To list the ones that aren't, enable the [strict typing diagnostics](/guide/diagnostics#strict-typing-diagnostics) and run with `--severity hint`.
 
-Exit code is `1` if any reported diagnostic is found (hidden hints don't count), making it suitable for CI:
+Exit code is `1` if any reported diagnostic is found (hidden hints don't count), or if a file couldn't be read (each is named in a warning, with why), making it suitable for CI:
 
 ```yaml
 # GitHub Actions example

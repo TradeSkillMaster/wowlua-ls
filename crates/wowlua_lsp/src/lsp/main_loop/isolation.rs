@@ -171,7 +171,7 @@ fn take_caught(roots: &[PathBuf]) -> Vec<CaughtPanic> {
 }
 
 /// `path` as the user is shown it: relative to the workspace root it is under.
-fn display_path(path: &Path, roots: &[PathBuf]) -> String {
+pub(super) fn display_path(path: &Path, roots: &[PathBuf]) -> String {
     roots.iter().find_map(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string()
 }
 
