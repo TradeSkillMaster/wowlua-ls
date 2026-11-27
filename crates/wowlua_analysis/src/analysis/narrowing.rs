@@ -2128,17 +2128,17 @@ impl<'a> Analysis<'a> {
     /// owns the narrowing of this group. Callers use this to avoid pushing a crude
     /// `StripNil` version on top, which would clobber the `OverloadNarrow` resolution.
     pub(super) fn narrow_siblings(&mut self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) -> bool {
-        let Some(siblings) = self.multi_return_siblings.get(&sym_idx).cloned() else { return false };
-        // Check that the function has return-only overloads by tracing from any sibling's
-        // type_source (a FunctionCall expr) → func expr → symbol → FunctionDef → overloads
-        let func_expr = match self.check_return_only_overloads_from_siblings(&siblings) {
+        let Some((call_func, MultiReturnGroup { call_range, members: siblings })) = self.live_multi_return_group(sym_idx, scope_idx) else { return false };
+        // Check that the function has return-only overloads: the call's func
+        // expr → symbol → FunctionDef → overloads
+        let func_expr = match self.check_return_only_overloads(call_func) {
             OverloadCheck::HasOverloads(fe) => fe,
             OverloadCheck::NoOverloads => return false,
             OverloadCheck::Deferred(func_expr) => {
                 // Can't resolve at build time (cross-file FieldAccess) — defer to resolve phase
                 let narrowed_info = self.collect_narrowed_sibling_info(&siblings, scope_idx);
                 self.deferred_sibling_narrowings.push(DeferredSiblingNarrowing {
-                    func_expr, siblings, scope: scope_idx, narrowed: narrowed_info,
+                    func_expr, call_range, siblings, scope: scope_idx, narrowed: narrowed_info,
                 });
                 return true;
             }
@@ -2153,10 +2153,6 @@ impl<'a> Analysis<'a> {
         // nil again, producing incorrect results.
         for &(ret_index, sibling_idx) in &siblings {
             if sibling_idx == sym_idx { continue; }
-            // Skip siblings that have been reassigned since the multi-return.
-            // If the sibling's current version type_source no longer points to a
-            // FunctionCall from the same underlying call, its type is independent.
-            if self.sibling_was_reassigned(sibling_idx, scope_idx, ret_index) { continue; }
             self.ir.push_overload_narrow_version(
                 sibling_idx, scope_idx, func_expr, ret_index, narrowed_info.clone(),
             );
@@ -2164,62 +2160,87 @@ impl<'a> Analysis<'a> {
         true
     }
 
+    /// The multi-return group a guard on `sym_idx` in `scope_idx` speaks for:
+    /// the call's func expr, and the group cut to the members still holding
+    /// that call's returns there (`sym_idx` among them). None when `sym_idx` is
+    /// in no group, or was reassigned since its group's call — what a guard on
+    /// its new value proves says nothing about the others'.
+    pub fn live_multi_return_group(&self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) -> Option<(ExprId, MultiReturnGroup)> {
+        let group = self.multi_return_siblings.get(&sym_idx)?;
+        let &(ret_index, _) = group.members.iter().find(|&&(_, s)| s == sym_idx)?;
+        let call = self.multi_return_call_at(sym_idx, scope_idx)?;
+        let Expr::FunctionCall { func, .. } = self.ir.expr(call) else { return None };
+        if !self.is_group_return(call, group.call_range, ret_index) { return None; }
+        let members = group.members.iter().copied()
+            .filter(|&(ret, sib)| sib == sym_idx || !self.sibling_was_reassigned(sib, scope_idx, ret, group.call_range))
+            .collect();
+        Some((*func, MultiReturnGroup { call_range: group.call_range, members }))
+    }
+
+    /// Whether `call` is the return at `ret_index` of the call at `call_range`.
+    fn is_group_return(&self, call: ExprId, call_range: (u32, u32), ret_index: usize) -> bool {
+        matches!(self.ir.expr(call), Expr::FunctionCall { ret_index: r, call_range: cr, .. }
+            if *r == ret_index && *cr == call_range)
+    }
+
     /// Check whether a sibling symbol has been reassigned since the multi-return
     /// assignment. Returns true if the sibling's current version's type_source is
-    /// not a FunctionCall with the expected ret_index (matching the multi-return
-    /// position). A reassignment like `b = tonumber(b)` produces a FunctionCall
-    /// with ret_index 0, which won't match the sibling's expected position > 0.
+    /// not the return at `expected_ret_index` (its multi-return position) of the
+    /// call at `call_range`: `b = tonumber(b)` and `b = Other()` both reassign it.
     ///
     /// Uses creation_order filtering so that reassignments textually AFTER the
     /// narrowing scope are ignored (their creation_order exceeds the scope's).
-    pub fn sibling_was_reassigned(&self, sibling_idx: SymbolIndex, scope_idx: ScopeIndex, expected_ret_index: usize) -> bool {
-        let ver_idx = self.ir.version_for_scope_ancestors_with_order(sibling_idx, scope_idx);
-        let ver = &self.ir.symbols[sibling_idx.val()].versions[ver_idx];
-        let Some(ts) = ver.type_source else { return true; };
+    pub fn sibling_was_reassigned(&self, sibling_idx: SymbolIndex, scope_idx: ScopeIndex, expected_ret_index: usize, call_range: (u32, u32)) -> bool {
+        !self.multi_return_call_at(sibling_idx, scope_idx)
+            .is_some_and(|call| self.is_group_return(call, call_range, expected_ret_index))
+    }
+
+    /// The FunctionCall expr whose return `sym_idx` holds in `scope_idx`, seen
+    /// through the versions guards and casts push on it. None when its value
+    /// there isn't a call's return.
+    fn multi_return_call_at(&self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) -> Option<ExprId> {
+        if sym_idx.is_external() { return None; }
+        let ver_idx = self.ir.version_for_scope_ancestors_with_order(sym_idx, scope_idx);
+        let mut id = self.ir.symbols[sym_idx.val()].versions[ver_idx].type_source?;
         // Follow SymbolRef chains (alias versions created by `and` expression
         // cleanup) back to the underlying type source. Without this, the alias
         // version looks like a reassignment and prevents sibling narrowing in
         // compound guards like `if x and x > 0 then`.
-        let mut expr = self.ir.expr(ts);
         // Max chain depth: CastRemove → SymbolRef → OverloadNarrow → SymbolRef →
         // StripNil → SymbolRef → StripFalsy → SymbolRef → FunctionCall. Each
         // narrowing layer adds at most 2 hops (the wrapper + its inner
         // SymbolRef). Bump if new arms are added to the match below.
         for _ in 0..8 {
-            match expr {
-                Expr::FunctionCall { ret_index, .. } => return *ret_index != expected_ret_index,
+            id = match self.ir.expr(id) {
+                Expr::FunctionCall { .. } => return Some(id),
                 Expr::SymbolRef(sym, ver_ref) => {
                     // External symbols don't exist in per-file ir.symbols — bail out.
-                    if sym.val() >= EXT_BASE { return true; }
-                    let ref_ver = &self.ir.symbols[sym.val()].versions[*ver_ref];
-                    match ref_ver.type_source {
-                        Some(inner_ts) => { expr = self.ir.expr(inner_ts); }
-                        None => return true,
-                    }
+                    if sym.is_external() { return None; }
+                    self.ir.symbols[sym.val()].versions[*ver_ref].type_source?
                 }
                 // An OverloadNarrow version is a prior tuple-union narrowing of
                 // this same multi-return value, not a reassignment. Follow its
                 // inner SymbolRef back to the underlying FunctionCall so a fuller
                 // deferred narrowing can re-narrow on top of a partial one.
-                Expr::OverloadNarrow { inner, .. } => { expr = self.ir.expr(*inner); }
+                Expr::OverloadNarrow { inner, .. } => *inner,
                 // StripNil/StripFalsy versions come from a nil/truthy guard on
                 // the sibling itself (e.g. `if errType == nil then return end`).
                 // These refine the same multi-return value rather than reassign
                 // it, so see through them too — otherwise a directly-guarded
                 // sibling can never get a correlated OverloadNarrow.
-                Expr::StripNil(inner) | Expr::StripFalsy(inner) => { expr = self.ir.expr(*inner); }
-                Expr::AssignNarrow { inner, .. } => { expr = self.ir.expr(*inner); }
+                Expr::StripNil(inner) | Expr::StripFalsy(inner) => *inner,
+                Expr::AssignNarrow { inner, .. } => *inner,
                 // Cast/type-filter versions come from a value-equality or type()
                 // guard on the sibling itself (e.g. `if name ~= "X" then`, which
                 // pushes a CastRemove). These refine the same multi-return value
                 // rather than reassign it, so see through them too — otherwise a
                 // sibling touched by such a guard never gets a correlated
                 // OverloadNarrow.
-                Expr::CastRemove(inner, _) | Expr::CastAdd(inner, _) | Expr::TypeFilter(inner, _) => { expr = self.ir.expr(*inner); }
-                _ => return true,
-            }
+                Expr::CastRemove(inner, _) | Expr::CastAdd(inner, _) | Expr::TypeFilter(inner, _) => *inner,
+                _ => return None,
+            };
         }
-        true
+        None
     }
 
     /// Collect (ret_index, NarrowKind) for every sibling in `siblings` that has a
@@ -2697,6 +2718,16 @@ impl<'a> Analysis<'a> {
     /// any FunctionRet's type_source is a FunctionCall (direct tail call) or a
     /// SymbolRef whose own type_source is a FunctionCall (pass-through pattern).
     fn has_forwardable_returns(&self, func_idx: FunctionIndex) -> bool {
+        // A local whose version at `ver` was assigned a FunctionCall. A global
+        // (`return _G.SomeFrame`) never is: the propagation this predicts
+        // (`trace_ret_to_callee_call`) bails out on external symbols, which
+        // aren't in the per-file `ir.symbols` either.
+        let is_call_local = |sym: SymbolIndex, ver: usize| {
+            !sym.is_external()
+                && self.ir.symbols[sym.val()].versions.get(ver)
+                    .and_then(|v| v.type_source)
+                    .is_some_and(|ts| matches!(self.ir.expr(ts), Expr::FunctionCall { .. }))
+        };
         let func = self.ir.func(func_idx);
         for &sym_idx in &func.rets {
             if sym_idx.is_external() { continue; }
@@ -2707,19 +2738,12 @@ impl<'a> Analysis<'a> {
                 Expr::FunctionCall { .. } => return true,
                 Expr::SymbolRef(ref_sym, ref_ver) => {
                     // Pass-through: local assigned from a FunctionCall then re-returned
-                    let ref_ver_data = &self.ir.symbols[ref_sym.val()].versions[*ref_ver];
-                    if let Some(inner_ts) = ref_ver_data.type_source
-                        && matches!(self.ir.expr(inner_ts), Expr::FunctionCall { .. }) {
-                            return true;
-                    }
+                    if is_call_local(*ref_sym, *ref_ver) { return true; }
                     // Also check original_type_source for @as cast positions
                     if let Some(ots) = ver.original_type_source
-                        && let Expr::SymbolRef(os, ov) = self.ir.expr(ots) {
-                            let ov_data = &self.ir.symbols[os.val()].versions[*ov];
-                            if let Some(inner_ts) = ov_data.type_source
-                                && matches!(self.ir.expr(inner_ts), Expr::FunctionCall { .. }) {
-                                    return true;
-                            }
+                        && let Expr::SymbolRef(os, ov) = self.ir.expr(ots)
+                        && is_call_local(*os, *ov) {
+                            return true;
                     }
                 }
                 _ => {}
@@ -2728,26 +2752,11 @@ impl<'a> Analysis<'a> {
         false
     }
 
-    /// Check if the function called in a multi-return group has return-only overloads.
+    /// Check if the function a multi-return group's call invokes (`func_expr`,
+    /// from `live_multi_return_group`) has return-only overloads.
     /// Returns the func_expr ExprId for deferred resolution when the callee is a
     /// FieldAccess that can't be resolved at build time (cross-file case).
-    pub fn check_return_only_overloads_from_siblings(&self, siblings: &[(usize, SymbolIndex)]) -> OverloadCheck {
-        // Get any sibling's type_source to find the FunctionCall expression
-        let (_, first_sym) = siblings[0];
-        // Find the version with a FunctionCall type_source (the original multi-return assignment).
-        // Search in REVERSE because the multi-return assignment is the most recent version,
-        // and an earlier version might be a FunctionCall to a different function (e.g. a prior
-        // reassignment like `a = max(...)` before `a, b = getData()`). StripNil/StripFalsy
-        // versions added by narrowing don't have FunctionCall type_sources, so they're skipped.
-        let func_expr = self.ir.symbols[first_sym.val()].versions.iter().rev()
-            .find_map(|v| {
-                let ts = v.type_source?;
-                match self.ir.expr(ts) {
-                    Expr::FunctionCall { func, .. } => Some(*func),
-                    _ => None,
-                }
-            });
-        let Some(func_expr) = func_expr else { return OverloadCheck::NoOverloads };
+    pub fn check_return_only_overloads(&self, func_expr: ExprId) -> OverloadCheck {
         // Resolve func expr → symbol → FunctionDef → overloads
         let func_idx = match self.ir.expr(func_expr) {
             Expr::SymbolRef(sym_idx, _) => {

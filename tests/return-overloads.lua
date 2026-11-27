@@ -226,6 +226,101 @@ if n1 then
     --        ^ hover: (local) n2: number?
 end
 
+-- ── Values of different calls are not siblings ──────────────────────────
+-- Regression: a call before the last expression gives one value, so in
+-- `local x, y = F(), G()` narrowing `x` must not narrow `y` as if it were
+-- F's second value (it took F's first-value type).
+
+---@return boolean
+local function flagValue() return true end
+_consume(flagValue)
+
+local dn1, dflag1 = allOrNothing(), flagValue()
+if dn1 then
+    local _ = dflag1
+    --        ^ hover: (local) dflag1: boolean
+end
+
+local function _assignDifferentCalls()
+    local dn2, dflag2
+    dn2, dflag2 = allOrNothing(), flagValue()
+    if not dn2 then return end
+    local _ = dflag2
+    --        ^ hover: (local) dflag2: boolean
+end
+_consume(_assignDifferentCalls)
+
+-- Nor does a guard on the later call's value narrow the earlier one's.
+local dn4, dflag4 = allOrNothing(), flagValue()
+if dflag4 then
+    local _ = dn4
+    --        ^ hover: (local) dn4: string?
+end
+
+-- The values the last call fills are still siblings.
+local dflag3, dn3, dlv3 = flagValue(), allOrNothing()
+if dn3 then
+    local _ = dlv3
+    --        ^ hover: (local) dlv3: number
+    local _ = dflag3
+    --        ^ hover: (local) dflag3: boolean
+end
+
+-- A sibling written another call's value since the group's call leaves the
+-- group: a guard on it says nothing about the others, nor theirs about it,
+-- even at the same return position.
+
+---@return (boolean ok, table data) | (nil, nil)
+local function okOrNothing()
+    if math.random() > 0.5 then return true, {} end
+end
+_consume(okOrNothing)
+
+local function _reassignedGuard()
+    local rn, rlv = allOrNothing()
+    rn = okOrNothing()
+    if rn then
+        local _ = rlv
+        --        ^ hover: (local) rlv: number?
+    end
+end
+_consume(_reassignedGuard)
+
+local function _reassignedSibling()
+    local rn, rlv = allOrNothing()
+    rn = okOrNothing()
+    if rlv then
+        local _ = rn
+        --        ^ hover: (local) rn: boolean?
+    end
+end
+_consume(_reassignedSibling)
+
+---@return boolean, boolean
+local function twoFlags() return true, false end
+_consume(twoFlags)
+
+local function _regroupedSibling()
+    local rn, rlv = allOrNothing()
+    local rflag
+    rn, rflag, rlv = allOrNothing(), twoFlags()
+    if rn then
+        local _ = rlv
+        --        ^ hover: (local) rlv: boolean
+    end
+end
+_consume(_regroupedSibling)
+
+local function _literalGuard()
+    local rn, rlv = allOrNothing()
+    rn = "fixed"
+    if rn then
+        local _ = rlv
+        --        ^ hover: (local) rlv: number?
+    end
+end
+_consume(_literalGuard)
+
 -- ── Check second return narrows first sibling ───────────────────────────
 
 local c1, c2 = allOrNothing()

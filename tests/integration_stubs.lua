@@ -2336,3 +2336,19 @@ local stubIpType = 1
 local stubRatio = 0.5
 local ipTypes = GetNetIpTypes()
 --    ^ hover: (local) ipTypes: number
+
+-- Regression: guarding a value destructured from a function that returns a
+-- stub global crashed the file's analysis (the global was looked up among
+-- the file's own symbols).
+local function StubGlobalAndCount() return UIParent, 1 end
+local function StubGlobalViaG() return _G.UIParent, 1 end
+local function UseStubGlobalReturns()
+    local frame, count = StubGlobalAndCount()
+    if not frame then return end
+    local _ = count
+    --        ^ hover: (local) count: number
+    local gFrame, gCount = StubGlobalViaG()
+    if not (gFrame and gCount) then return end
+    local _ = gCount
+    --        ^ hover: (local) gCount: number
+end

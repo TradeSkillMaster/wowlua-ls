@@ -1430,7 +1430,7 @@ impl<'a> Analysis<'a> {
                     // so a partial deferred entry (processed earlier by the
                     // narrowed.len() sort) doesn't block a fuller one from
                     // re-narrowing the same sibling with the complete guard set.
-                    if self.sibling_was_reassigned(sibling_idx, entry.scope, ret_index) {
+                    if self.sibling_was_reassigned(sibling_idx, entry.scope, ret_index, entry.call_range) {
                         continue;
                     }
                     // Do NOT add to narrowed_symbols — OverloadNarrow computes the correct type
@@ -2201,9 +2201,9 @@ impl<'a> Analysis<'a> {
             self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, trigger_ver);
 
             // Propagate to multi-return siblings.
-            let Some(siblings) = self.multi_return_siblings.get(&sym_idx).cloned() else { continue };
+            let Some((call_func, MultiReturnGroup { members: siblings, .. })) = self.live_multi_return_group(sym_idx, scope_idx) else { continue };
             // Only wire overload narrowing for functions with return-only overloads.
-            let overload_check = self.check_return_only_overloads_from_siblings(&siblings);
+            let overload_check = self.check_return_only_overloads(call_func);
             let func_expr = match overload_check {
                 OverloadCheck::HasOverloads(fe) => Some(fe),
                 OverloadCheck::Deferred(fe) => Some(fe),
@@ -2215,10 +2215,6 @@ impl<'a> Analysis<'a> {
                     for &(ret_index, sibling_idx) in &siblings {
                         if sibling_idx == sym_idx { continue; }
                         if self.narrow_kind_for(sibling_idx, scope_idx).is_some() { continue; }
-                        // Skip siblings reassigned (including via @cast) since
-                        // the multi-return assignment — a user-specified type
-                        // override takes precedence over inferred sibling narrowing.
-                        if self.sibling_was_reassigned(sibling_idx, scope_idx, ret_index) { continue; }
                         if let Some(new_ver) = self.ir.push_overload_narrow_version(
                             sibling_idx, scope_idx, func_expr, ret_index, narrowed_info.clone(),
                         ) {
@@ -2888,7 +2884,7 @@ impl<'a> Analysis<'a> {
         // with a CallResolution (only ret_index=0 stores one).
         let siblings = self.multi_return_siblings.get(&sym_idx);
         let candidates: Vec<SymbolIndex> = if let Some(sibs) = siblings {
-            sibs.iter().map(|(_, si)| *si).collect()
+            sibs.members.iter().map(|(_, si)| *si).collect()
         } else {
             vec![sym_idx]
         };

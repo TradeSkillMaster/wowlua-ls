@@ -346,7 +346,7 @@ impl<'a> Analysis<'a> {
         }
 
         // Collect multi-return siblings for return-only overload narrowing
-        let mut multi_return_group: Vec<(usize, SymbolIndex)> = Vec::new();
+        let mut multi_return_group = MultiReturnGroup::default();
         // The last expression as lowered, whose later return values fill any extra names
         let mut last_call: Option<ExprId> = None;
 
@@ -438,9 +438,13 @@ impl<'a> Analysis<'a> {
                         && self.is_field_chain_narrowed(root_sym, &chain, scope_idx) {
                             self.narrowing.narrowed.entry(scope_idx).or_default().insert(NarrowTarget::Symbol(symbol_idx));
                         }
-                    // Track multi-return siblings from function calls
-                    if let Expr::FunctionCall { ret_index, .. } = self.ir.expr(expr_id) {
-                        multi_return_group.push((*ret_index, symbol_idx));
+                    // Track multi-return siblings: the names the last
+                    // expression's call fills. A call before it gives one
+                    // value only, so `local a, b = F(), G()` has no siblings.
+                    if index + 1 >= expressions.len()
+                        && let Expr::FunctionCall { ret_index, call_range, .. } = self.ir.expr(expr_id) {
+                        multi_return_group.call_range = *call_range;
+                        multi_return_group.members.push((*ret_index, symbol_idx));
                     }
                 }
                 // Track `local t = type(x)` as a type-of alias
@@ -587,8 +591,8 @@ impl<'a> Analysis<'a> {
         }
 
         // Register multi-return sibling groups (2+ returns from same call)
-        if multi_return_group.len() >= 2 {
-            for &(_, sym_idx) in &multi_return_group {
+        if multi_return_group.members.len() >= 2 {
+            for &(_, sym_idx) in &multi_return_group.members {
                 self.multi_return_siblings.insert(sym_idx, multi_return_group.clone());
             }
         }
@@ -1603,7 +1607,7 @@ impl<'a> Analysis<'a> {
                 .map(|el| el.expressions())
                 .unwrap_or_default();
             // Collect multi-return siblings for return-only overload narrowing
-            let mut multi_return_group: Vec<(usize, SymbolIndex)> = Vec::new();
+            let mut multi_return_group = MultiReturnGroup::default();
 
             // Cache the FunctionCall expr from the last RHS expression so that
             // subsequent LHS identifiers (multi-return) can reuse its pre-lowered
@@ -1764,8 +1768,8 @@ impl<'a> Analysis<'a> {
             }
 
             // Register multi-return sibling groups (2+ returns from same call)
-            if multi_return_group.len() >= 2 {
-                for &(_, sym_idx) in &multi_return_group {
+            if multi_return_group.members.len() >= 2 {
+                for &(_, sym_idx) in &multi_return_group.members {
                     self.multi_return_siblings.insert(sym_idx, multi_return_group.clone());
                 }
             }
@@ -2822,7 +2826,7 @@ impl<'a> Analysis<'a> {
         ctx: AssignCtx<'a, '_>,
         target: AssignTarget<'a, '_>,
         stack: &mut Vec<Frame<'a>>,
-        multi_return_group: &mut Vec<(usize, SymbolIndex)>,
+        multi_return_group: &mut MultiReturnGroup,
         cached_multi_ret_call: &mut Option<ExprId>,
     ) {
         let AssignCtx {
@@ -2927,9 +2931,12 @@ impl<'a> Analysis<'a> {
             if let Some(expr_id) = type_source {
                 self.ir.set_type_source(symbol_idx, expr_id);
                 self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target));
-                // Track multi-return siblings from function calls
-                if let Expr::FunctionCall { ret_index, .. } = self.ir.expr(expr_id) {
-                    multi_return_group.push((*ret_index, symbol_idx));
+                // Track multi-return siblings: the names the last
+                // expression's call fills (`a, b = F(), G()` has none).
+                if index + 1 >= expressions.len()
+                    && let Expr::FunctionCall { ret_index, call_range, .. } = self.ir.expr(expr_id) {
+                    multi_return_group.call_range = *call_range;
+                    multi_return_group.members.push((*ret_index, symbol_idx));
                 }
                 // A global a file-level `@defclass` call creates (`MyAddon =
                 // LibStub("AceAddon-3.0"):NewAddon("MyAddon")`) is that class, as

@@ -2170,9 +2170,21 @@ pub enum NarrowKind {
     NumCompare { op: Operator, bound: String },
 }
 
+/// The names one multi-value call fills (`local a, b = F()`), each with its
+/// return position, and that call's range. A member whose value no longer
+/// comes from that call was reassigned: a guard on it says nothing about the
+/// others, nor theirs about it.
+#[derive(Debug, Clone, Default)]
+pub struct MultiReturnGroup {
+    pub call_range: (u32, u32),
+    pub members: Vec<(usize, SymbolIndex)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeferredSiblingNarrowing {
     pub func_expr: ExprId,
+    /// The range of the call the siblings' values come from.
+    pub call_range: (u32, u32),
     pub siblings: Vec<(usize, SymbolIndex)>,
     pub scope: ScopeIndex,
     pub narrowed: Vec<(usize, NarrowKind)>,

@@ -4846,8 +4846,9 @@ pub struct Analysis<'a> {
     /// signature instead of the bare class type variable.
     pub method_decl_subs: HashMap<(u32, u32), HashMap<String, ValueType>>,
     /// Multi-return sibling groups for return-only overload narrowing.
-    /// Maps each symbol to the full list of (ret_index, SymbolIndex) for all siblings (including itself).
-    pub multi_return_siblings: HashMap<SymbolIndex, Vec<(usize, SymbolIndex)>>,
+    /// Maps each symbol to the last group a statement assigned it in: the
+    /// call's range and every (ret_index, SymbolIndex) it filled (including itself).
+    pub multi_return_siblings: HashMap<SymbolIndex, MultiReturnGroup>,
     /// The last answer of each `and`/`or` chain guard collector (`narrowing::ChainPrefixCaches`).
     chain_prefixes: narrowing::ChainPrefixCaches,
     /// The `function a.b:m(...)` definitions in this file, found on first use:

@@ -329,7 +329,7 @@ impl<'a> Analysis<'a> {
                         // `.cloned()` releases the immutable borrow on `multi_return_siblings`
                         // so the inner body can take `&mut self` via `version_for_scope`.
                         if let Some(siblings) = self.multi_return_siblings.get(sym).cloned() {
-                            for &(_, sib) in &siblings {
+                            for &(_, sib) in &siblings.members {
                                 if sib != *sym && !sib.is_external() && sibling_seen.insert(sib) {
                                     let ver = self.ir.version_for_scope(sib, scope_idx);
                                     sibling_restore.push((sib, ver));
