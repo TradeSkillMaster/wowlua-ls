@@ -24,6 +24,7 @@ percent-encoding = "2"
 log = "0.4"
 mlua = { version = "0.10", features = ["lua51", "vendored", "send"] }
 file-id = "0.2.3"
+notify = "8.2"
 similar = "2.7"
 
 [dev-dependencies]

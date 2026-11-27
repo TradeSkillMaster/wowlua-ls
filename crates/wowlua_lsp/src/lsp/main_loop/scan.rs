@@ -952,8 +952,8 @@ pub(super) fn scan_directory_pass1(
             collect_lua_paths_filtered(&lib_dir, &mut paths, &mut xml_paths, configs);
         }
     }
-    // Workspace roots themselves no longer overlap (`resolve_workspace_roots`
-    // prunes nested roots), but a `library` config dir can sit inside a root and
+    // Workspace roots themselves no longer overlap (`prune_nested_roots` drops
+    // nested ones), but a `library` config dir can sit inside a root and
     // be collected by both walks. Dedup so such a file isn't *parsed* twice.
     // (This dedups only the path lists; the extra library-dir walk can still
     // push a duplicate `(dir, config)` entry via the non-idempotent

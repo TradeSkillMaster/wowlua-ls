@@ -334,6 +334,14 @@ OTHER_GLOBAL = false
 
 ## Auto-reload
 
-The server reloads a `.wowluarc.json` when it changes on disk, with no restart, in editors that let it watch files: it asks the editor to report changes to config files (`workspace/didChangeWatchedFiles`), which the VS Code extension and the JetBrains plugin do. In an editor that doesn't support that, restart the language server after editing a config.
+The server reloads a `.wowluarc.json` when it's saved, with no restart, in every editor. The same goes for `.toc` and `.xml` files, and for Lua files changed outside the editor, by a checkout for example. The editor reports those changes to the server where it can; where it can't, as in Neovim on Linux, the server watches the workspace itself. Folders added to the workspace while it's open are scanned too.
 
 Plugins are the exception everywhere: they load when the server starts, so adding a `plugins` entry or editing a plugin file needs a restart.
+
+## Mistakes in a config
+
+`.wowluarc.json` is plain JSON, so comments and trailing commas aren't allowed. A config that fails to load, because of one of those or a setting with a value of the wrong type, is reported as an error on the file itself, at the mistake, and the editor shows a message about it. None of its settings apply until it's fixed. If it loaded before, the settings it last loaded stay in effect; otherwise its folder uses the config above it, or the defaults. The message says which.
+
+Settings that do nothing are warnings on the file: an unknown key, and a diagnostic code, severity or flavor that doesn't exist. A code a [plugin](/guide/plugins) reports is known once the plugin has loaded.
+
+[`wowlua_ls check`](/guide/cli#check-lint-a-project) reports these too.

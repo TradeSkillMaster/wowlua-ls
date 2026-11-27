@@ -990,6 +990,14 @@ fn any_table_has_value_type(analysis: &AnalysisResult, ty: &ValueType) -> bool {
     }
 }
 
+/// Whether `code` is a built-in diagnostic's code: what a `.wowluarc.json`
+/// `diagnostics` list can name, besides plugins' codes (unlike `known_codes`,
+/// which a `@diagnostic` comment can name, the config doesn't take other
+/// language servers' codes).
+pub fn is_catalog_code(code: &str) -> bool {
+    CATALOG.iter().any(|def| def.code == code)
+}
+
 pub fn known_codes() -> Vec<&'static str> {
     let mut codes: Vec<&'static str> = CATALOG.iter().map(|d| d.code).collect();
     codes.push(SYNTAX_CODE);

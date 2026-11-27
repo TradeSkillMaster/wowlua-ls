@@ -202,6 +202,35 @@ thread_local! {
     static CHECK_PLUGIN_ENGINE: RefCell<Option<PluginEngine>> = const { RefCell::new(None) };
 }
 
+/// The problems in the workspace's `.wowluarc.json` files, as output lines,
+/// counted into `stats`: why one failed to load (an error), and its settings that
+/// do nothing (warnings).
+fn config_problem_lines(configs: &config::ProjectConfigs, dir: &Path, plugin_codes: &[String], stats: &mut CheckStats) -> Vec<String> {
+    let display = |path: &Path| path.strip_prefix(dir).unwrap_or(path).display().to_string();
+    let mut lines = Vec::new();
+    for report in configs.reports() {
+        let numbers = line_numbers::LinePositions::from(report.text.as_str());
+        let mut line = |severity: &str, offset: usize, message: &str| {
+            let (line, column) = if report.text.is_empty() { (0, 0) } else {
+                let position = numbers.from_offset(offset.min(report.text.len().saturating_sub(1)));
+                (position.0.0, position.1)
+            };
+            lines.push(format!("{}:{}:{}: {severity}[config] {message}", display(&report.path), line + 1, column + 1));
+        };
+        if let Some(failure) = &report.failure {
+            stats.errors += 1;
+            let note = report.in_effect_note(display).unwrap_or_default();
+            line("error", failure.problem.start, &format!("this config couldn't be loaded: {}. {note}", failure.problem.message));
+        } else {
+            for warning in report.warnings(plugin_codes) {
+                stats.warnings += 1;
+                line("warning", warning.start, &warning.message);
+            }
+        }
+    }
+    lines
+}
+
 pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
     if !dir.is_dir() {
         error!("Not a directory: {}", dir.display());
@@ -251,9 +280,13 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
     // silent), so neither a successful load nor a failure is re-logged once per
     // rayon worker thread. The engine can't be reused across threads (an mlua VM
     // isn't `Send`), but building it once is cheap.
-    if has_plugins {
-        drop(PluginEngine::new(&plugin_paths));
-    }
+    // Its codes are what a config's `diagnostics` lists can name besides the
+    // built-in ones.
+    let plugin_codes: Vec<String> = if has_plugins {
+        PluginEngine::new(&plugin_paths).plugin_codes().iter().map(|code| code.to_string()).collect()
+    } else {
+        Vec::new()
+    };
 
     // Each file's own workspace functions by definition offset in its scan: how
     // its references to them are named for the cross-file unused-function check.
@@ -281,6 +314,12 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
     {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
+
+        // What's wrong with the config files: one that failed to load changes what
+        // every file under it reports.
+        for line in config_problem_lines(&project_configs, &dir, &plugin_codes, &mut stats) {
+            let _ = writeln!(out, "{line}");
+        }
 
         // Per-file results, in file order: print buffered diagnostic lines,
         // accumulate stats, and gather cross-file reference data.

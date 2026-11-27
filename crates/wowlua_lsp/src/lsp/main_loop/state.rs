@@ -488,8 +488,10 @@ impl WorkspaceState {
 
     #[cfg(test)]
     pub(super) fn for_test(root: Option<PathBuf>) -> Self {
+        let roots: Vec<PathBuf> = root.iter().cloned().collect();
         Self {
-            roots: root.iter().cloned().collect(),
+            folders: roots.clone(),
+            roots,
             root,
             configs: Arc::new(crate::config::ProjectConfigs::default()),
             stub_globals_len: 0,
@@ -523,6 +525,7 @@ impl WorkspaceState {
             plugin_engine: None,
             ws_generation: 0,
             cached_ws_diagnostics: None,
+            workspace_reported: HashSet::default(),
             cached_crossfile_diagnostics: HashMap::default(),
             crossfile: CrossfileState::default(),
             warm_in_flight: false,
@@ -537,6 +540,8 @@ impl WorkspaceState {
             closed_file_hashes: HashMap::default(),
             rescanned_input_hashes: HashMap::default(),
             unreadable: HashMap::default(),
+            config_notices: ConfigNotices::default(),
+            file_watcher: None,
         }
     }
 }

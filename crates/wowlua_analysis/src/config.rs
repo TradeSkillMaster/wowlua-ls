@@ -5,6 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use lsp_types::DiagnosticSeverity;
 use serde::Deserialize;
 
+mod report;
+pub use report::{ConfigProblem, ConfigReport, InEffect, LoadFailure, CONFIG_FILE_NAME};
+use report::Step;
+
 /// Returns true if the string contains glob metacharacters (`*` or `?`).
 fn is_glob_pattern(s: &str) -> bool {
     s.contains('*') || s.contains('?')
@@ -331,23 +335,56 @@ pub struct ProjectConfigs {
     /// The `.wowluarc.json` and `.toc` files found but not read, whose settings
     /// the rest is without.
     unreadable: Vec<UnreadableFile>,
+    /// What each `.wowluarc.json` found had wrong with it, those that failed to
+    /// load included: one report per file.
+    reports: Vec<ConfigReport>,
+    /// Each folder's config from before a reload ([`Self::keep_previous`]): what
+    /// the folder keeps when its `.wowluarc.json` now fails to load.
+    previous: HashMap<PathBuf, ProjectConfig>,
 }
 
 
 impl ProjectConfigs {
-    /// Try to load a `.wowluarc.json` from `dir` and add it to the collection.
-    /// Returns true if a config was found and loaded.
+    /// Try to load a `.wowluarc.json` from `dir` and add it to the collection,
+    /// with its report ([`Self::reports`]). Returns true if a config was found and
+    /// loaded. One that fails to load, or can't be read ([`Self::unreadable_files`]),
+    /// leaves `dir` the config it had before a reload ([`Self::keep_previous`]),
+    /// else none, so its files follow the
+    /// nearest config above it (which a walk down the tree has loaded already) or
+    /// the defaults.
     pub fn try_load(&mut self, dir: &Path) -> bool {
-        match load_config(dir) {
-            Ok(Some(config)) => {
+        let (config, mut report) = match load_config_file(dir) {
+            Ok(None) => return false,
+            Ok(Some(LoadedConfig { config, report })) => (config, Some(report)),
+            Err(unreadable) => {
+                self.note_unreadable(unreadable);
+                (None, None)
+            }
+        };
+        let config = match config {
+            Some(config) => Some(config),
+            None => {
+                let kept = self.previous.get(dir).cloned();
+                if let Some(failure) = report.as_mut().and_then(|report| report.failure.as_mut()) {
+                    failure.in_effect = match (&kept, self.nearest_entry(&dir.join(CONFIG_FILE_NAME))) {
+                        (Some(_), _) => InEffect::Previous,
+                        (None, Some((parent, _))) => InEffect::Parent(parent.clone()),
+                        (None, None) => InEffect::Defaults,
+                    };
+                }
+                kept
+            }
+        };
+        if let Some(report) = report {
+            self.reports.retain(|known| known.path != report.path);
+            self.reports.push(report);
+        }
+        match config {
+            Some(config) => {
                 self.entries.push((dir.to_path_buf(), config));
                 true
             }
-            Ok(None) => false,
-            Err(unreadable) => {
-                self.note_unreadable(unreadable);
-                false
-            }
+            None => false,
         }
     }
 
@@ -363,6 +400,18 @@ impl ProjectConfigs {
     /// [`Self::try_load_toc`] found but couldn't read.
     pub fn unreadable_files(&self) -> &[UnreadableFile] {
         &self.unreadable
+    }
+
+    /// Have a reload into `self` keep `before`'s config for each folder whose
+    /// `.wowluarc.json` now fails to load: a mistake while editing one leaves the
+    /// settings as they were, rather than reverting the folder to the defaults.
+    pub fn keep_previous(&mut self, before: &ProjectConfigs) {
+        self.previous = before.entries.iter().cloned().collect();
+    }
+
+    /// What each `.wowluarc.json` loaded had wrong with it, in load order.
+    pub fn reports(&self) -> &[ConfigReport] {
+        &self.reports
     }
 
     /// Scan `.toc` files in `dir` for `SavedVariables` / `SavedVariablesPerCharacter`
@@ -814,6 +863,9 @@ impl ProjectConfigs {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawConfig {
+    /// The JSON Schema an editor validates the file against; nothing to the server.
+    #[serde(rename = "$schema")]
+    _schema: Option<serde_json::Value>,
     ignore: Option<Vec<String>>,
     library: Option<Vec<String>>,
     diagnostics: Option<RawDiagnosticsConfig>,
@@ -1252,30 +1304,48 @@ pub fn parse_toc_saved_variables(dir: &Path) -> HashSet<String> {
     parse_toc_files(dir).saved_variables
 }
 
-/// Try to load a `.wowluarc.json` from a directory. Returns None if not found.
+/// Try to load a `.wowluarc.json` from a directory. Returns None if not found,
+/// or if it fails to load.
 pub fn load_if_exists(dir: &Path) -> Option<ProjectConfig> {
-    load_config(dir).ok().flatten()
+    load_config_file(dir).ok().flatten().and_then(|loaded| loaded.config)
 }
 
-/// The `.wowluarc.json` in `dir`: `None` when there is none, or it isn't a valid
-/// config (which is logged); an error when it is there but can't be read.
-fn load_config(dir: &Path) -> Result<Option<ProjectConfig>, UnreadableFile> {
-    let path = dir.join(".wowluarc.json");
-    match crate::syntax::read_text_file(&path) {
-        Ok(text) => Ok(parse_config(dir, &path, &text)),
-        Err(e) => UnreadableFile::from_error(&path, &e).map_or(Ok(None), Err),
-    }
+/// A `.wowluarc.json` loaded: its settings, unless it failed to load, and what
+/// is wrong with it.
+pub struct LoadedConfig {
+    pub config: Option<ProjectConfig>,
+    pub report: ConfigReport,
 }
 
-/// The config `text`, read from `path` in `dir`.
-fn parse_config(dir: &Path, path: &Path, text: &str) -> Option<ProjectConfig> {
-    let raw: RawConfig = match serde_json::from_str(text) {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("failed to parse {}: {}", path.display(), e);
-            return None;
+/// Load the `.wowluarc.json` in `dir`: `None` when there is none; an error when
+/// it is there but can't be read.
+pub fn load_config_file(dir: &Path) -> Result<Option<LoadedConfig>, UnreadableFile> {
+    let path = dir.join(CONFIG_FILE_NAME);
+    let text = match crate::syntax::read_text_file(&path) {
+        Ok(text) => text,
+        Err(e) => return UnreadableFile::from_error(&path, &e).map_or(Ok(None), Err),
+    };
+    let mut report = ConfigReport::new(path, text);
+    let (raw, spans) = report::parse_config::<RawConfig>(&mut report);
+    let config = match raw {
+        Some(raw) => Some(config_from_raw(dir, raw, &spans, &mut report)),
+        None => {
+            if let Some(failure) = &report.failure {
+                log::warn!(
+                    "failed to load {}: {} (line {})",
+                    report.path.display(), failure.problem.message, report.line_of(failure.problem.start),
+                );
+            }
+            None
         }
     };
+    Ok(Some(LoadedConfig { config, report }))
+}
+
+/// The settings `raw` (parsed from `report`'s text, whose values `spans`
+/// locates) gives the config in `dir`, recording in `report` those that do
+/// nothing.
+fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &mut ConfigReport) -> ProjectConfig {
 
     let ignore = raw.ignore.unwrap_or_default();
     // Partition `library` entries into relative patterns (matched against
@@ -1304,15 +1374,27 @@ fn parse_config(dir: &Path, path: &Path, text: &str) -> Option<ProjectConfig> {
         }
     }
     let diag = raw.diagnostics.unwrap_or_default();
-    let disabled_diagnostics: HashSet<String> = diag.disable.unwrap_or_default().into_iter().collect();
-    let enabled_diagnostics: HashSet<String> = diag.enable.unwrap_or_default().into_iter().collect();
+    let mut code_list = |list: &str, codes: Vec<String>| -> HashSet<String> {
+        for (index, code) in codes.iter().enumerate() {
+            let path = [Step::key("diagnostics"), Step::key(list), Step::Index(index)];
+            report.name_code(code.clone(), spans.value(&path).unwrap_or(0..0));
+        }
+        codes.into_iter().collect()
+    };
+    let disabled_diagnostics = code_list("disable", diag.disable.unwrap_or_default());
+    let enabled_diagnostics = code_list("enable", diag.enable.unwrap_or_default());
     let mut severity_overrides = HashMap::default();
     if let Some(map) = diag.severity {
         for (code, sev_str) in map {
+            let path = [Step::key("diagnostics"), Step::key("severity"), Step::Key(code.clone())];
+            report.name_code(code.clone(), spans.key(&path).unwrap_or(0..0));
             if let Some(sev) = parse_severity(&sev_str) {
                 severity_overrides.insert(code, sev);
             } else {
-                log::warn!("{}: unknown severity '{}' for '{}'", path.display(), sev_str, code);
+                report.warn(
+                    spans.value(&path).unwrap_or(0..0),
+                    format!("unknown severity '{sev_str}' (the severities are error, warning, info and hint)"),
+                );
             }
         }
     }
@@ -1326,21 +1408,15 @@ fn parse_config(dir: &Path, path: &Path, text: &str) -> Option<ProjectConfig> {
     let allow_binding_globals = glob.allow_binding_globals;
 
     let flavors = raw.flavors.map(|names| {
-        let mask = crate::flavor::parse_flavor_list(&names);
-        let unknown: Vec<&String> = names.iter()
-            .filter(|n| crate::flavor::parse_flavor_name(n).is_none())
-            .collect();
-        if !unknown.is_empty() {
-            let unknown_str = unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-            if mask == 0 {
-                log::warn!("{}: 'flavors' contains no known flavor names (got: {})",
-                    path.display(), unknown_str);
-            } else {
-                log::warn!("{}: 'flavors' has unknown entries (ignored): {}",
-                    path.display(), unknown_str);
+        for (index, name) in names.iter().enumerate() {
+            if crate::flavor::parse_flavor_name(name).is_none() {
+                report.warn(
+                    spans.value(&[Step::key("flavors"), Step::Index(index)]).unwrap_or(0..0),
+                    format!("unknown flavor '{name}' (the flavors are retail, classic, classic_era and forever)"),
+                );
             }
         }
-        mask
+        crate::flavor::parse_flavor_list(&names)
     }).unwrap_or(0);
 
     let inference = raw.inference;
@@ -1372,7 +1448,7 @@ fn parse_config(dir: &Path, path: &Path, text: &str) -> Option<ProjectConfig> {
     let completion_call_snippets = raw.completion.and_then(|c| c.call_snippets);
     let auto_insert_end = raw.editor.and_then(|e| e.auto_insert_end);
 
-    Some(ProjectConfig {
+    ProjectConfig {
         ignore, library_relative, library_absolute,
         disabled_diagnostics, enabled_diagnostics, severity_overrides,
         framexml: raw.framexml, allowed_read_globals, allowed_write_globals,
@@ -1390,7 +1466,7 @@ fn parse_config(dir: &Path, path: &Path, text: &str) -> Option<ProjectConfig> {
         completion_snippets,
         completion_call_snippets,
         auto_insert_end,
-    })
+    }
 }
 
 /// Load a `.wowluarc.json` from a directory. Returns default if not found.
@@ -3440,6 +3516,102 @@ Real.lua
         let [reported] = configs.unreadable_files() else { panic!("one unreadable config") };
         assert_eq!(reported.path, unreadable.join(".wowluarc.json"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every key the JSON Schema documents (`editors/vscode/wowluarc.schema.json`,
+    /// which editors validate configs against) loads without an unknown-setting
+    /// warning, the deprecated snake_case spellings too, each in place of its
+    /// camelCase one. (Not the reverse: a key added to `RawConfig` must be added
+    /// to the schema by hand.)
+    #[test]
+    fn test_schema_keys_are_known_settings() {
+        /// A value for `node` setting each key it documents: the deprecated
+        /// spellings when `legacy`, else the current ones.
+        fn sample(node: &serde_json::Value, defs: &serde_json::Value, legacy: bool) -> serde_json::Value {
+            let node = match node.get("$ref").and_then(|r| r.as_str()) {
+                Some(reference) => &defs[reference.rsplit('/').next().unwrap()],
+                None => node,
+            };
+            if let Some(properties) = node.get("properties").and_then(|p| p.as_object()) {
+                let deprecated = |value: &serde_json::Value| value.get("deprecated").and_then(|d| d.as_bool()) == Some(true);
+                let camel = |key: &str| key.split('_').enumerate()
+                    .map(|(i, word)| if i == 0 { word.to_string() } else { word[..1].to_uppercase() + &word[1..] })
+                    .collect::<String>();
+                let replaced = |key: &str| properties.iter().any(|(other, value)| deprecated(value) && camel(other) == key);
+                return serde_json::Value::Object(properties.iter()
+                    .filter(|(key, value)| if deprecated(value) { legacy } else { !(legacy && replaced(key)) })
+                    .map(|(key, value)| (key.clone(), sample(value, defs, legacy)))
+                    .collect());
+            }
+            match node.get("type").and_then(|t| t.as_str()) {
+                Some("boolean") => serde_json::Value::Bool(true),
+                Some("array") => serde_json::json!([]),
+                Some("object") => serde_json::json!({}),
+                _ => serde_json::json!("x"),
+            }
+        }
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../editors/vscode/wowluarc.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+        let current = sample(&schema, &schema["$defs"], false);
+        assert!(current.get("$schema").is_some() && current["hint"].get("parameterNames").is_some(), "{current}");
+        let legacy = sample(&schema, &schema["$defs"], true);
+        assert!(legacy.get("addon_root").is_some() && legacy.get("addonRoot").is_none(), "{legacy}");
+
+        let dir = std::env::temp_dir().join(format!("wowlua_schema_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for config in [current, legacy] {
+            std::fs::write(dir.join(".wowluarc.json"), serde_json::to_string_pretty(&config).unwrap()).unwrap();
+            let loaded = load_config_file(&dir).unwrap().unwrap();
+            assert!(loaded.report.failure.is_none(), "{:?} in {config}", loaded.report.failure);
+            assert_eq!(loaded.report.warnings(&[]), Vec::new(), "{config}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder whose config fails to load keeps the config it had before the
+    /// reload, else has none (its files follow the config above it, or the
+    /// defaults), and its report says which.
+    #[test]
+    fn test_failed_load_keeps_previous_config() {
+        let root = std::env::temp_dir().join(format!("wowlua_failed_load_{}", std::process::id()));
+        let sub = root.join("Sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join(".wowluarc.json"), r#"{ "ignore": ["Sub/Gen/"] }"#).unwrap();
+        std::fs::write(sub.join(".wowluarc.json"), r#"{ "ignore": ["Old/"] }"#).unwrap();
+        let load = |before: Option<&ProjectConfigs>| {
+            let mut configs = ProjectConfigs::default();
+            if let Some(before) = before {
+                configs.keep_previous(before);
+            }
+            configs.try_load(&root);
+            configs.try_load(&sub);
+            configs
+        };
+        let in_effect = |configs: &ProjectConfigs| {
+            configs.reports().iter().find(|r| r.path == sub.join(".wowluarc.json")).unwrap().failure.as_ref().map(|f| f.in_effect.clone())
+        };
+        let good = load(None);
+        assert_eq!(in_effect(&good), None);
+
+        std::fs::write(sub.join(".wowluarc.json"), r#"{ "ignore": ["New/"], }"#).unwrap();
+        let kept = load(Some(&good));
+        assert_eq!(in_effect(&kept), Some(InEffect::Previous));
+        assert!(kept.is_ignored(&sub.join("Old/a.lua")));
+        assert!(!kept.is_ignored(&sub.join("Gen/a.lua")));
+        // Kept again by the reload after that.
+        let kept_again = load(Some(&kept));
+        assert!(kept_again.is_ignored(&sub.join("Old/a.lua")));
+
+        let fresh = load(None);
+        assert_eq!(in_effect(&fresh), Some(InEffect::Parent(root.clone())));
+        assert!(!fresh.is_ignored(&sub.join("Old/a.lua")));
+        assert!(fresh.is_ignored(&sub.join("Gen/a.lua")), "the config above applies");
+
+        std::fs::write(root.join(".wowluarc.json"), "nope").unwrap();
+        assert_eq!(in_effect(&load(None)), Some(InEffect::Defaults));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

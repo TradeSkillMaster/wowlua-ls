@@ -28,7 +28,7 @@ LuaLS has a built-in code formatter, on by default. wowlua-ls doesn't format cod
 
 ## Move your settings to `.wowluarc.json` {#settings}
 
-wowlua-ls reads only `.wowluarc.json` files. It doesn't read `.luarc.json`, or the `Lua.*` settings in your editor's settings. Renaming `.luarc.json` doesn't help either: the key names and value formats differ, a key wowlua-ls doesn't know is ignored without a warning, and a value of the wrong type (LuaLS's `"diagnostics": { "enable": true }`, for instance) makes wowlua-ls skip the whole file and only log a warning. In VS Code, the extension validates `.wowluarc.json` as you type and flags keys it doesn't define.
+wowlua-ls reads only `.wowluarc.json` files. It doesn't read `.luarc.json`, or the `Lua.*` settings in your editor's settings. Renaming `.luarc.json` doesn't help either: the key names and value formats differ, a key wowlua-ls doesn't know does nothing, and a value of the wrong type (LuaLS's `"diagnostics": { "enable": true }`, for instance) keeps the whole file from loading. wowlua-ls reports both on the file (see [Mistakes in a config](/guide/configuration#mistakes-in-a-config)), and in VS Code, the extension also validates `.wowluarc.json` as you type.
 
 Rewrite the settings you need by hand. The common ones map like this:
 
@@ -115,7 +115,7 @@ That second rule matters if your addon keeps its own copy of the WoW API annotat
 Many codes have the same names as LuaLS's (`undefined-global`, `undefined-field`, `need-check-nil`, `unused-local`, …), so most `---@diagnostic` comments keep working. The [diagnostics reference](/reference/diagnostics) lists every code. Where the two differ:
 
 - **Aliases only in comments.** In `---@diagnostic` comments, LuaLS's `param-type-mismatch`, `return-type-mismatch` and `invisible` stand for `type-mismatch`, `return-mismatch`, and `access-private` with `access-protected`. `.wowluarc.json` doesn't take these aliases: use wowlua-ls's codes there.
-- **LuaLS-only codes.** Codes with no wowlua-ls counterpart, such as `lowercase-global`, `cast-local-type`, `spell-check` and `codestyle-check`, are accepted in `---@diagnostic` comments but suppress nothing. In `.wowluarc.json`, a code wowlua-ls doesn't have is ignored without a warning, so check each code you carry over against the reference.
+- **LuaLS-only codes.** Codes with no wowlua-ls counterpart, such as `lowercase-global`, `cast-local-type`, `spell-check` and `codestyle-check`, are accepted in `---@diagnostic` comments but suppress nothing. In `.wowluarc.json`, a code wowlua-ls doesn't have does nothing, and is reported as a warning on the file.
 - **Globals.** `create-global` reports every global your code creates, whatever its case; nothing corresponds to `lowercase-global`. Declare the variable `local`, or list a global your addon means to export in `globals.write`.
 - **Defaults.** Several checks are off by default, including `need-check-nil`, which LuaLS runs on open files. [Diagnostics disabled by default](/guide/configuration#diagnostics-disabled-by-default) lists them; turn them on with `diagnostics.enable`.
 - **New warnings.** wowlua-ls knows the WoW API, the frames your XML declares and the flavors your `.toc` files target, so expect warnings LuaLS never gave: a field a frame type doesn't have, an API missing from a flavor you target ([`wrong-flavor-api`](/guide/flavor-filtering)), a comparison on a [secret value](/guide/secrets). [`wowlua_ls check`](/guide/cli) lists every diagnostic in the addon at once.

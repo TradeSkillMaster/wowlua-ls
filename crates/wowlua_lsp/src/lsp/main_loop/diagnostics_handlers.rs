@@ -419,6 +419,12 @@ pub(super) fn handle_workspace_diagnostic(
         .filter(|(uri_str, _)| !per_file_uris.contains(uri_str.as_str()))
         .map(|(uri_str, _)| (uri_str, &[][..]));
     let files = per_file.iter().map(|(uri_str, diags)| (uri_str, diags.as_slice())).chain(crossfile_only);
+    let report = |uri, items| WorkspaceDocumentDiagnosticReport::Full(WorkspaceFullDocumentDiagnosticReport {
+        uri,
+        version: None,
+        full_document_diagnostic_report: FullDocumentDiagnosticReport { result_id: None, items },
+    });
+    let mut reported: HashSet<String> = HashSet::default();
     for (uri_str, diag_items) in files {
         // Skip files that are currently open — they are served by
         // textDocument/diagnostic instead.
@@ -428,18 +434,20 @@ pub(super) fn handle_workspace_diagnostic(
         if let Ok(uri) = lsp_types::Uri::from_str(uri_str) {
             let mut diag_items = diag_items.to_vec();
             append_crossfile_diagnostics(&mut diag_items, uri_str, ws, None);
-            items.push(WorkspaceDocumentDiagnosticReport::Full(
-                WorkspaceFullDocumentDiagnosticReport {
-                    uri,
-                    version: None,
-                    full_document_diagnostic_report: FullDocumentDiagnosticReport {
-                        result_id: None,
-                        items: diag_items,
-                    },
-                },
-            ));
+            items.push(report(uri, diag_items));
+            reported.insert(uri_str.clone());
         }
     }
+    // Clear what the client was told about closed files no longer in the workspace.
+    for uri_str in &ws.workspace_reported {
+        if !reported.contains(uri_str)
+            && !open_uri_strs.contains(uri_str.as_str())
+            && let Ok(uri) = lsp_types::Uri::from_str(uri_str)
+        {
+            items.push(report(uri, Vec::new()));
+        }
+    }
+    ws.workspace_reported = reported;
 
     WorkspaceDiagnosticReportResult::Report(WorkspaceDiagnosticReport { items })
 }

@@ -860,7 +860,7 @@ mod tests {
         let uri = uri_of(&path);
         let (connection, _client) = Connection::memory();
         let mut documents = HashMap::default();
-        let pending = Document { stub_open_seq: 5, failure: None, ..Document::failed("--@panic:analysis\n".to_string(), 0) };
+        let pending = Document { stub_open_seq: 5, failure: None, ignored: false, ..Document::failed("--@panic:analysis\n".to_string(), 0) };
         documents.insert(uri.to_string(), pending);
         ensure_stub_doc_analyzed(&connection, &mut documents, &uri, &ws, &ClientSupport::default());
         ensure_stub_doc_analyzed(&connection, &mut documents, &uri, &ws, &ClientSupport::default());

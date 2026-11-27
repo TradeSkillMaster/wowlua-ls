@@ -423,6 +423,7 @@ pub(super) fn ensure_stub_doc_analyzed(
                     cached_diagnostics: None,
                     stub_open_seq: SYNTHETIC_STUB_OPEN_SEQ,
                     failure: None,
+                    ignored: false,
                 },
                 None => Document::failed(text, ws.ws_generation),
             };
@@ -1371,6 +1372,17 @@ pub(super) fn handle_notification(
                             }
                             return;
                         };
+                        // An ignored document has nothing to analyze: its text (and its
+                        // buffer, for a rescan that un-ignores it) just stays current.
+                        if doc.ignored {
+                            if let Some(path) = uri_to_abs_path(&params.text_document.uri)
+                                && let Ok(mut overrides) = ws.document_overrides.write()
+                            {
+                                overrides.insert(path, text.clone());
+                            }
+                            doc.text = text;
+                            return;
+                        }
                         doc.pending_line_delta = Some((min_line, max_line, line_delta));
                         doc.pending_edit_map = edit_map;
                         doc.pending_text = Some(text);
@@ -1451,7 +1463,7 @@ pub(super) fn handle_notification(
                 if params.text_document.language_id == "lua" {
                     if crate::has_shebang(&text) {
                         // Store with analysis: None so didChange ignores subsequent edits.
-                        documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+                        documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
                         return;
                     }
                     // Stubs, and `@meta` files the workspace doesn't read (a stub
@@ -1469,7 +1481,7 @@ pub(super) fn handle_notification(
                     {
                         let uri_key = uri.to_string();
                         let seq = bg.stub_open_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                        documents.insert(uri_key.clone(), Document { text: text.clone(), pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: seq, failure: None });
+                        documents.insert(uri_key.clone(), Document { text: text.clone(), pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: seq, failure: None, ignored: false });
                         let pre_globals = Arc::clone(&ws.pre_globals);
                         let configs = Arc::clone(&ws.configs);
                         let uri_clone = uri.clone();
@@ -1488,7 +1500,13 @@ pub(super) fn handle_notification(
                         return;
                     }
                     if is_ignored_uri(&uri, &ws.configs) {
-                        documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+                        // Kept like any open Lua file's buffer, for a rescan that un-ignores it.
+                        if let Some(path) = uri_to_abs_path(&uri)
+                            && let Ok(mut overrides) = ws.document_overrides.write()
+                        {
+                            overrides.insert(path, text.clone());
+                        }
+                        documents.insert(uri.to_string(), Document::ignored_lua(text, ws.ws_generation));
                         return;
                     }
                     // Show progress while analyzing the newly opened file
@@ -1557,7 +1575,7 @@ pub(super) fn handle_notification(
                         ws.edited_uris.remove(&file_path);
                     }
                     let doc = match analyzed {
-                        Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None },
+                        Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
                         None => Document::failed(text, ws.ws_generation),
                     };
                     documents.insert(uri.to_string(), doc);
@@ -1605,10 +1623,10 @@ pub(super) fn handle_notification(
                 }
                 if params.text_document.language_id == "toc" {
                     let toc = crate::toc::parse_toc(&text);
-                    documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+                    documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
                     return;
                 }
-                documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+                documents.insert(uri.to_string(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
             }
         }
         "textDocument/didSave" => {
@@ -1647,7 +1665,18 @@ pub(super) fn handle_notification(
                         closed_lua.push((e.uri.clone(), path));
                     }
                 }
-                if !changed_inputs.is_empty() || closed_lua.len() > MAX_CLOSED_FILE_RECONCILES {
+                // A folder the server's own watcher reports (`file_watcher.rs`): one
+                // gone, whose files the watcher can't name, or a root whose changes it
+                // lost track of. Rescanned when the scan read anything under it.
+                let folder_changed = params.changes.iter()
+                    .filter(|e| !is_watched_file(e.uri.as_str()))
+                    .filter_map(|e| uri_to_abs_path(&e.uri))
+                    .any(|path| {
+                        path.is_dir()
+                            || ws.ws_file_globals.keys().chain(ws.ws_file_classes.keys()).any(|file| file.starts_with(&path))
+                            || ws.configs.reports().iter().any(|report| report.path.starts_with(&path))
+                    });
+                if !changed_inputs.is_empty() || folder_changed || closed_lua.len() > MAX_CLOSED_FILE_RECONCILES {
                     rescan_workspace_with_progress(connection, documents, ws, analysis_token, client, changed_inputs);
                 } else {
                     let changed: Vec<_> = closed_lua.into_iter()
@@ -1666,6 +1695,11 @@ pub(super) fn handle_notification(
                 if params.changes.iter().any(|e| e.uri.as_str().ends_with(".lua") && !documents.contains_key(e.uri.as_str())) {
                     invalidate_xfile_refs(ws);
                 }
+            }
+        }
+        "workspace/didChangeWorkspaceFolders" => {
+            if let Ok(params) = cast_not::<notification::DidChangeWorkspaceFolders>(not) {
+                change_workspace_folders(connection, documents, ws, analysis_token, client, &params.event);
             }
         }
         "textDocument/didClose" => {
@@ -1838,19 +1872,29 @@ pub(super) fn is_full_rescan_trigger(uri: &str) -> bool {
     FULL_RESCAN_TRIGGERS.iter().any(|(suffix, _)| uri.ends_with(suffix))
 }
 
+/// The Lua files [`file_watchers`] watches, as `(file suffix, watcher glob)`.
+const WATCHED_LUA: (&str, &str) = (".lua", "**/*.lua");
+
 /// The on-disk changes the client is asked to report (`workspace/didChangeWatchedFiles`):
 /// every [`FULL_RESCAN_TRIGGERS`] file, which can change outside the editor (another
 /// program, a checkout), and Lua files, since a closed one is seen as its content on disk.
+/// A client that can't watch files has the server watch the same ones (`file_watcher.rs`,
+/// through [`is_watched_file`]).
 pub(super) fn file_watchers() -> Vec<lsp_types::FileSystemWatcher> {
     FULL_RESCAN_TRIGGERS
         .iter()
         .map(|(_, glob)| *glob)
-        .chain(["**/*.lua"])
+        .chain([WATCHED_LUA.1])
         .map(|glob| lsp_types::FileSystemWatcher {
             glob_pattern: lsp_types::GlobPattern::String(glob.to_string()),
             kind: None,
         })
         .collect()
+}
+
+/// Whether a change to the file at `path` is one [`file_watchers`] has reported.
+pub(super) fn is_watched_file(path: &str) -> bool {
+    is_full_rescan_trigger(path) || path.ends_with(WATCHED_LUA.0)
 }
 
 /// Whether a changed file at `uri` actually participates in the workspace scan,
@@ -1910,8 +1954,9 @@ pub(super) fn disk_hash(path: &Path) -> u64 {
 
 /// Thin wrapper over [`rescan_workspace_from_disk`] that guards on a workspace
 /// root and reports progress. Driven by `didSave`/`didChangeWatchedFiles` for any
-/// [`is_full_rescan_trigger`] file (config, XML, or TOC), and by a watched-file
-/// batch changing more than [`MAX_CLOSED_FILE_RECONCILES`] closed Lua files.
+/// [`is_full_rescan_trigger`] file (config, XML, or TOC), by a watched-file
+/// batch changing more than [`MAX_CLOSED_FILE_RECONCILES`] closed Lua files, and
+/// by a folder change the server's own watcher reports (`file_watcher.rs`).
 /// `inputs` are the changed scan inputs it runs for (see [`changed_scan_inputs`]).
 pub(super) fn rescan_workspace_with_progress(
     connection: &Connection,
@@ -1925,6 +1970,20 @@ pub(super) fn rescan_workspace_with_progress(
         return;
     }
     log::debug!("rescanning workspace from disk (config, XML, or TOC change, or many closed Lua files changed)");
+    rescan_and_report(connection, documents, ws, analysis_token, client, inputs);
+}
+
+/// Rescan the workspace from disk, reporting progress, and tell the client what
+/// changed: open documents' diagnostics for a push-only client, and what's wrong
+/// with the config files (`config_problems.rs`).
+pub(super) fn rescan_and_report(
+    connection: &Connection,
+    documents: &mut HashMap<String, Document>,
+    ws: &mut WorkspaceState,
+    analysis_token: &Option<NumberOrString>,
+    client: &ClientSupport,
+    inputs: Vec<(PathBuf, u64)>,
+) {
     if let Some(token) = analysis_token {
         send_progress(connection, token, WorkDoneProgress::Report(WorkDoneProgressReport {
             message: Some("Rescanning workspace...".to_string()),
@@ -1955,6 +2014,40 @@ pub(super) fn rescan_workspace_with_progress(
             }
         }
     }
+    report_config_problems(connection, ws);
+}
+
+/// Take in a change to the client's workspace folders: scan the folders added,
+/// drop the ones removed, and watch the new set when the server watches files
+/// itself. A folder nested in another is already scanned with it; removing
+/// the outer one leaves it scanned on its own.
+pub(super) fn change_workspace_folders(
+    connection: &Connection,
+    documents: &mut HashMap<String, Document>,
+    ws: &mut WorkspaceState,
+    analysis_token: &Option<NumberOrString>,
+    client: &ClientSupport,
+    event: &lsp_types::WorkspaceFoldersChangeEvent,
+) {
+    let removed: Vec<PathBuf> = event.removed.iter().filter_map(|folder| uri_to_abs_path(&folder.uri)).collect();
+    ws.folders.retain(|folder| !removed.contains(folder));
+    for added in event.added.iter().filter_map(|folder| uri_to_abs_path(&folder.uri)) {
+        if !ws.folders.contains(&added) {
+            ws.folders.push(added);
+        }
+    }
+    let roots = super::prune_nested_roots(ws.folders.clone());
+    if roots == ws.roots {
+        return;
+    }
+    log::info!("workspace folders changed; scanning {roots:?}");
+    ws.root = roots.first().cloned();
+    ws.roots = roots;
+    if let Some(watcher) = &mut ws.file_watcher {
+        watcher.watch(&ws.roots);
+    }
+    // Rescanned even with no folders left, which empties the workspace index.
+    rescan_and_report(connection, documents, ws, analysis_token, client, Vec::new());
 }
 
 /// Full workspace rescan from disk: re-reads every `.wowluarc.json`, re-scans all
@@ -1971,9 +2064,10 @@ pub(super) fn rescan_workspace_from_disk(
     documents: &mut HashMap<String, Document>,
     ws: &mut WorkspaceState,
 ) {
-    if ws.roots.is_empty() { return; }
-    // Build a fresh config locally (scan mutates it), then swap in a new Arc.
+    // Build a fresh config locally (scan mutates it), then swap in a new Arc. A
+    // config that fails to load now keeps the settings it had.
     let mut new_configs = crate::config::ProjectConfigs::default();
+    new_configs.keep_previous(&ws.configs);
     let open_buffers = ws.document_overrides.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let DirectoryScanResult {
         file_globals,
@@ -2026,15 +2120,17 @@ pub(super) fn rescan_workspace_from_disk(
     reanalyze_open_documents(documents, &ws.pre_globals, &ws.configs, ws.ws_generation);
 }
 
-/// Re-analyze all open Lua documents after a workspace rebuild.
+/// Re-analyze all open Lua documents after a workspace rebuild: those analyzed
+/// before, and those ignored before that no longer are.
 pub(super) fn reanalyze_open_documents(
     documents: &mut HashMap<String, Document>,
     pre_globals: &Arc<PreResolvedGlobals>,
     configs: &crate::config::ProjectConfigs,
     ws_generation: u64,
 ) {
+    // An ignored document is re-checked too: the change may have un-ignored it.
     let uri_strs: Vec<String> = documents.iter()
-        .filter(|(_, doc)| doc.analysis.is_some())
+        .filter(|(_, doc)| doc.analysis.is_some() || doc.ignored)
         .map(|(k, _)| k.clone())
         .collect();
     for uri_str in uri_strs {
@@ -2042,12 +2138,12 @@ pub(super) fn reanalyze_open_documents(
         let Ok(uri) = lsp_types::Uri::from_str(&uri_str) else { continue };
         let text = doc.pending_text.as_ref().unwrap_or(&doc.text).clone();
         if is_ignored_uri(&uri, configs) {
-            documents.insert(uri_str, Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+            documents.insert(uri_str, Document::ignored_lua(text, ws_generation));
             continue;
         }
         let path = uri_to_abs_path(&uri);
         let doc = match contain(path.as_deref(), Task::Analysis, || analyze_lua(&uri, &text, pre_globals, configs)) {
-            Some((tree, result)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None },
+            Some((tree, result)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
             None => Document::failed(text, ws_generation),
         };
         documents.insert(uri_str, doc);
@@ -2204,11 +2300,11 @@ pub(super) fn try_batch_analyze(
 
     for f in parsed {
         if f.ignored {
-            documents.insert(f.uri_str, Document { text: f.text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+            documents.insert(f.uri_str, Document::ignored_lua(f.text, ws.ws_generation));
         } else {
             let doc = match result_map.remove(&f.uri_str) {
                 Some(None) => Document::failed(f.text, ws.ws_generation),
-                analysis => Document { text: f.text, pending_text: None, analysis: analysis.flatten(), tree: Some(f.tree), toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None },
+                analysis => Document { text: f.text, pending_text: None, analysis: analysis.flatten(), tree: Some(f.tree), toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
             };
             documents.insert(f.uri_str, doc);
         }
@@ -2356,7 +2452,7 @@ mod definition_response_tests {
         let doc = &Document {
             text: text.to_string(), pending_text: None, tree: Some(tree), analysis: Some(analysis), toc: None,
             plugin_diags: Vec::new(), dirty: false, ws_generation: 0, pending_line_delta: None,
-            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         };
         let docs = &HashMap::default();
         let offset = 6; // caret on `Thingy`

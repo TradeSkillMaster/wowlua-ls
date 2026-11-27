@@ -249,7 +249,7 @@ mod tests {
         Document {
             text: text.to_string(), pending_text: None, analysis: None, tree: None, toc: None,
             plugin_diags: Vec::new(), dirty: false, ws_generation: 0, pending_line_delta: None,
-            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         }
     }
 

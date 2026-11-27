@@ -54,9 +54,11 @@ pub(super) use crate::lsp::diagnostics;
 pub(super) use crate::lsp::uri::{abs_path_to_uri, uri_file_name, uri_to_abs_path};
 
 mod code_actions;
+mod config_problems;
 mod conversions;
 mod crossfile;
 mod diagnostics_handlers;
+mod file_watcher;
 mod handlers;
 mod hierarchy;
 mod isolation;
@@ -72,12 +74,13 @@ mod stub_loading;
 mod unreadable;
 mod watchdog;
 
+use config_problems::*;
 use conversions::*;
 use crossfile::*;
 use diagnostics_handlers::*;
 use handlers::*;
 use hierarchy::*;
-use isolation::{contain, Task};
+use isolation::{contain, display_path, Task};
 use locations::*;
 use rebuild::*;
 use refactor::*;
@@ -169,6 +172,11 @@ struct Document {
     stub_open_seq: u64,
     /// Set when a caught panic cost the document its analysis (`isolation.rs`).
     failure: Option<Failure>,
+    /// A Lua document the project's `ignore` patterns exclude: not analyzed, but
+    /// following edits (its text in `text`, and in `document_overrides` like any
+    /// open Lua file's), so a config change that un-ignores it analyzes the text
+    /// the editor shows (`reanalyze_open_documents`).
+    ignored: bool,
 }
 
 /// What a caught panic cost a document, which has no tree or analysis since.
@@ -199,16 +207,23 @@ impl Document {
             cached_diagnostics: None,
             stub_open_seq: 0,
             failure: Some(Failure::Analysis),
+            ignored: false,
         }
     }
 
+    /// A Lua document holding `text` that the project ignores ([`Self::ignored`]).
+    fn ignored_lua(text: String, ws_generation: u64) -> Self {
+        Document { failure: None, ignored: true, ..Document::failed(text, ws_generation) }
+    }
+
     /// Whether edits to the document are applied: a Lua document analyzed, waiting
-    /// on its background analysis (`stub_open_seq`), or whose analysis panicked.
+    /// on its background analysis (`stub_open_seq`), ignored, or whose analysis
+    /// panicked.
     fn follows_lua_edits(&self) -> bool {
         match self.failure {
             Some(Failure::Edit) => false,
             Some(Failure::Analysis) => true,
-            None => self.analysis.is_some() || self.stub_open_seq != 0,
+            None => self.analysis.is_some() || self.stub_open_seq != 0 || self.ignored,
         }
     }
 
@@ -234,6 +249,8 @@ impl Document {
         self.cached_diagnostics = None;
         self.toc = None;
         self.failure = Some(Failure::Edit);
+        // Nor is it kept for a rescan to analyze if the config un-ignores it.
+        self.ignored = false;
     }
 }
 
@@ -312,10 +329,12 @@ struct WarmReferences {
 
 struct WorkspaceState {
     /// Primary workspace root (first of `roots`), used for URI↔path resolution
-    /// and single-root config lookups. `None` only when the client sent no root.
+    /// and single-root config lookups. `None` only when there is no workspace
+    /// folder.
     root: Option<PathBuf>,
-    /// All workspace roots to scan (the union of `rootUri` and `workspaceFolders`).
-    /// A multi-folder workspace scans every entry so cross-file types resolve in
+    /// All workspace roots to scan (the union of `rootUri` and `workspaceFolders`,
+    /// as `workspace/didChangeWorkspaceFolders` changes them since). A
+    /// multi-folder workspace scans every entry so cross-file types resolve in
     /// each folder; the full-rescan path (`rescan_workspace_from_disk`) reuses this.
     roots: Vec<PathBuf>,
     // Shared via Arc so background warm workers can hold a cheap clone without
@@ -392,6 +411,11 @@ struct WorkspaceState {
     /// Populated lazily on first `workspace/diagnostic` request and invalidated
     /// when `ws_generation` changes (i.e. workspace is rebuilt).
     cached_ws_diagnostics: Option<CachedWsDiagnostics>,
+    /// The closed files the last `workspace/diagnostic` response reported on. A
+    /// client keeps what it was told about a file a later response leaves out, so
+    /// one that has left the workspace (deleted, ignored, or in a folder removed
+    /// from it) is sent an empty report.
+    workspace_reported: HashSet<String>,
     /// Cross-file-only diagnostics (`unused-function`), keyed by URI string.
     /// Separate from `cached_ws_diagnostics`, which holds per-file ones only, so
     /// both kinds of file append them without duplicating per-file diagnostics
@@ -481,6 +505,15 @@ struct WorkspaceState {
     /// scan found, and closed files taken from disk since — which the main loop
     /// tells the user about (`unreadable.rs`).
     unreadable: HashMap<PathBuf, String>,
+    /// The client's workspace folders (with `rootUri`), nested ones included:
+    /// what `roots` is pruned from, kept so that removing a folder that contains
+    /// another leaves the other one scanned.
+    folders: Vec<PathBuf>,
+    /// What the client was last told about the config files (`config_problems.rs`).
+    config_notices: ConfigNotices,
+    /// The server's own watch over `roots`, for a client that can't report changes
+    /// on disk (`file_watcher.rs`).
+    file_watcher: Option<file_watcher::FileWatcher>,
 }
 
 /// Generation-scoped store backing [`WorkspaceState::xfile_ref_cache`]. Holds
@@ -679,7 +712,8 @@ fn end_warm_progress(connection: &Connection, token_slot: &mut Option<NumberOrSt
     }
 }
 
-/// Resolve every workspace root directory from the client's initialize params.
+/// Every workspace folder from the client's initialize params, which the
+/// workspace roots are pruned from ([`prune_nested_roots`]).
 ///
 /// `rootUri` is deprecated (LSP 3.6+) in favor of `workspaceFolders`, and a
 /// workspace can legitimately have **several** folders (the IntelliJ platform
@@ -687,9 +721,8 @@ fn end_warm_progress(connection: &Connection, token_slot: &mut Option<NumberOrSt
 /// unscanned folder gets every cross-file type reported undefined). Return the
 /// union of `rootUri` and all `workspaceFolders`, deduplicated, with the primary
 /// (`rootUri`, else the first folder) first so it can serve as `ws.root` for
-/// path resolution. Roots nested inside another root are pruned (see
-/// [`prune_nested_roots`]). An empty result means the client sent neither.
-fn resolve_workspace_roots(
+/// path resolution. An empty result means the client sent neither.
+fn workspace_folder_paths(
     root_uri: Option<&lsp_types::Uri>,
     workspace_folders: Option<&[lsp_types::WorkspaceFolder]>,
 ) -> Vec<PathBuf> {
@@ -702,13 +735,13 @@ fn resolve_workspace_roots(
                 .flatten()
                 .filter_map(|folder| uri_to_abs_path(&folder.uri)),
         );
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
     for path in candidates {
-        if !roots.contains(&path) {
-            roots.push(path);
+        if !folders.contains(&path) {
+            folders.push(path);
         }
     }
-    prune_nested_roots(roots)
+    folders
 }
 
 /// Drop any root nested inside another root. The ancestor's recursive scan
@@ -862,6 +895,15 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
             first_trigger_character: "\n".to_string(),
             more_trigger_character: None,
         }),
+        // Folders added to an open workspace are scanned, and removed ones dropped
+        // (`workspace/didChangeWorkspaceFolders`).
+        workspace: Some(lsp_types::WorkspaceServerCapabilities {
+            workspace_folders: Some(lsp_types::WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(lsp_types::OneOf::Left(true)),
+            }),
+            file_operations: None,
+        }),
         ..ServerCapabilities::default()
     };
 
@@ -941,10 +983,11 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     // the other folders reported as undefined, so scan them all. `workspace_root`
     // is the primary (first) root, kept for path resolution.
     #[allow(deprecated)]
-    let workspace_roots: Vec<PathBuf> = resolve_workspace_roots(
+    let workspace_folders = workspace_folder_paths(
         init_params.root_uri.as_ref(),
         init_params.workspace_folders.as_deref(),
     );
+    let workspace_roots: Vec<PathBuf> = prune_nested_roots(workspace_folders.clone());
     let workspace_root: Option<PathBuf> = workspace_roots.first().cloned();
     if workspace_roots.is_empty() {
         log::warn!(
@@ -954,6 +997,17 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     } else if workspace_roots.len() > 1 {
         log::info!("Scanning {} workspace folders: {:?}", workspace_roots.len(), workspace_roots);
     }
+
+    // A client that can't report changes on disk has the server watch for them,
+    // from before the scan so none made during it is missed.
+    let file_watcher = if supports_watched_files {
+        None
+    } else {
+        file_watcher::FileWatcher::start().map(|mut watcher| {
+            watcher.watch(&workspace_roots);
+            watcher
+        })
+    };
 
     // Overlap stubs loading with workspace scan Pass 1 (parse + scan).
     // Pass 1 doesn't need stubs; only Pass 2 (defclass/built-name) does.
@@ -1039,6 +1093,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         plugin_engine: None,
         ws_generation: 0,
         cached_ws_diagnostics: None,
+        workspace_reported: HashSet::default(),
         cached_crossfile_diagnostics: HashMap::default(),
         crossfile: CrossfileState::default(),
         warm_in_flight: false,
@@ -1053,6 +1108,9 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         closed_file_hashes: HashMap::default(),
         rescanned_input_hashes: HashMap::default(),
         unreadable: scan_result.unreadable.into_iter().map(|file| (file.path, file.reason)).collect(),
+        folders: workspace_folders,
+        config_notices: ConfigNotices::default(),
+        file_watcher,
     };
     ws.set_stubs(stub_globals, stub_classes);
     let plugin_paths = ws.configs.all_plugins();
@@ -1116,6 +1174,10 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         .and_then(|td| td.type_definition.as_ref())
         .and_then(|d| d.link_support)
         .unwrap_or(false);
+
+    contain(None, Task::Other("reporting what's wrong with the config files".to_string()), || {
+        report_config_problems(&connection, &mut ws);
+    });
 
     // Stdin backpressure was already decoupled right after the handshake (see
     // `buffered_input_connection`), so the initial scan above ran without stalling
@@ -1321,6 +1383,11 @@ fn main_loop(
     let mut reported_panics = isolation::Reported::default();
     let mut reported_unreadable = HashSet::default();
 
+    // Changes on disk the server's own file watcher saw (`file_watcher.rs`), each
+    // a `workspace/didChangeWatchedFiles` notification handled as the client's.
+    let mut watched_rx = ws.file_watcher.as_ref()
+        .map_or_else(crossbeam_channel::never, file_watcher::FileWatcher::changes);
+
     loop {
         // Tell the user about the panics caught since the last iteration, here or
         // in a background pass, and the files found unreadable. Every iteration
@@ -1515,6 +1582,7 @@ fn main_loop(
         // body runs with an empty batch and falls back to the top-of-loop drain
         // on the next iteration.
         let mut disconnected = false;
+        let mut watcher_gone = false;
         let first = if has_dirty {
             let debounce = Duration::from_millis(DEBOUNCE_MS);
             let remaining = last_dirty_at
@@ -1526,6 +1594,7 @@ fn main_loop(
                     Err(_) => { disconnected = true; None }
                 },
                 recv(wake_rx) -> _ => None,
+                recv(watched_rx) -> msg => msg.map_err(|_| watcher_gone = true).ok(),
                 default(remaining) => None,
             }
         } else {
@@ -1536,10 +1605,14 @@ fn main_loop(
                     Err(_) => { disconnected = true; None }
                 },
                 recv(wake_rx) -> _ => None,
+                recv(watched_rx) -> msg => msg.map_err(|_| watcher_gone = true).ok(),
             }
         };
         if disconnected {
             break;
+        }
+        if watcher_gone {
+            watched_rx = crossbeam_channel::never();
         }
 
         // Drain all additional pending messages without blocking
@@ -1770,7 +1843,7 @@ fn main_loop(
                     if doc.toc.is_some() {
                         let text = doc.pending_text.unwrap_or(doc.text);
                         let toc = crate::toc::parse_toc(&text);
-                        documents.insert(uri_str.clone(), Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+                        documents.insert(uri_str.clone(), Document { text, pending_text: None, analysis: None, tree: None, toc: Some(toc), plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false });
                         continue;
                     }
                     {
@@ -1783,7 +1856,7 @@ fn main_loop(
                         let text = doc.pending_text.unwrap_or(doc.text);
 
                         if is_ignored_uri(&uri, &ws.configs) {
-                            documents.insert(uri_str.clone(), Document { text, pending_text: None, analysis: None, tree: None, toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None });
+                            documents.insert(uri_str.clone(), Document::ignored_lua(text, ws.ws_generation));
                             continue;
                         }
 
@@ -1832,7 +1905,7 @@ fn main_loop(
                         });
                         let rebuilt = rebuild_scope.is_rebuild();
                         let doc = match analyzed {
-                            Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None },
+                            Some((tree, result, plugin_diags)) => Document { text, pending_text: None, analysis: Some(result), tree: Some(tree), toc: None, plugin_diags, dirty: false, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
                             None => Document::failed(text, ws.ws_generation),
                         };
                         documents.insert(uri_str.clone(), doc);
@@ -2179,7 +2252,7 @@ fn analyze_current_text_for(requests: &[Request], documents: &mut HashMap<String
             let analysis = analyze_lua_parsed(&uri, &ws.pre_globals, &ws.configs, &tree);
             (tree, analysis)
         }) {
-            Some((tree, analysis)) => Document { text, pending_text: None, analysis: Some(analysis), tree: Some(tree), toc: None, plugin_diags: Vec::new(), dirty: true, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None },
+            Some((tree, analysis)) => Document { text, pending_text: None, analysis: Some(analysis), tree: Some(tree), toc: None, plugin_diags: Vec::new(), dirty: true, ws_generation: ws.ws_generation, pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false },
             // Still dirty, so Phase 4 scans the edit for the workspace (and finds
             // the analysis panics too).
             None => Document { dirty: true, ..Document::failed(text, ws.ws_generation) },
@@ -2295,6 +2368,7 @@ mod tests {
     // cross-file classes/types in the unscanned folders were reported undefined.
     #[test]
     fn workspace_roots_union_root_uri_and_folders() {
+        let resolve_workspace_roots = |root_uri, folders| prune_nested_roots(workspace_folder_paths(root_uri, folders));
         let folder = |p: &str| lsp_types::WorkspaceFolder {
             uri: lsp_types::Uri::from_str(&format!("file://{p}")).unwrap(),
             name: p.rsplit('/').next().unwrap().to_string(),
@@ -2685,6 +2759,7 @@ mod tests {
             cached_diagnostics: None,
             stub_open_seq,
             failure: None,
+            ignored: false,
         }
     }
 
@@ -4381,7 +4456,7 @@ end
         documents.insert(uri.to_string(), Document {
             text: text.to_string(), pending_text: None, analysis: None, tree: None,
             toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
-            pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
         for (uri_str, doc) in documents.iter_mut() {
             if rebuilt || doc.analysis.is_none() {
@@ -4726,6 +4801,7 @@ end
                 pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None,
                 stub_open_seq: 0,
                 failure: None,
+                ignored: false,
             });
         }
 
@@ -4789,6 +4865,7 @@ end
                 pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None,
                 stub_open_seq: 0,
                 failure: None,
+                ignored: false,
             });
         }
 
@@ -4850,7 +4927,7 @@ end
         documents.insert(uri.to_string(), Document {
             text: "local x = 1\n".to_string(), pending_text: None, analysis: None, tree: None,
             toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: 0,
-            pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
         // Simulate an edit that flagged the file, then the user closing it.
         ws.edited_uris.insert(path.clone());
@@ -4898,7 +4975,7 @@ end
         documents.insert(uri.to_string(), Document {
             text: text.to_string(), pending_text: None, analysis: Some(analysis), tree: Some(tree),
             toc: None, plugin_diags: Vec::new(), dirty: false, ws_generation: ws.ws_generation,
-            pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_line_delta: None, pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
 
         client.sender.send(Message::Notification(Notification::new(
@@ -6503,7 +6580,7 @@ end
             text, pending_text: None, analysis: Some(analysis), tree: Some(tree),
             toc: None, plugin_diags: Vec::new(), dirty: false,
             ws_generation: ws.ws_generation, pending_line_delta: None,
-            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         };
         (uri, doc)
     }
@@ -6627,6 +6704,7 @@ end
                 cached_diagnostics: None,
                 stub_open_seq: 0,
                 failure: None,
+                ignored: false,
             }
         }
 
@@ -7076,7 +7154,7 @@ end
             text: text.to_string(), pending_text: None, analysis: None, tree: None,
             toc: Some(crate::toc::parse_toc(text)), plugin_diags: Vec::new(), dirty: false,
             ws_generation: ws.ws_generation, pending_line_delta: None,
-            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None,
+            pending_edit_map: None, cached_diagnostics: None, stub_open_seq: 0, failure: None, ignored: false,
         });
 
         let result = request_result(&mut documents, &mut ws, "textDocument/completion", serde_json::json!({
@@ -7116,6 +7194,213 @@ end
         });
         assert!(documents[&user_uri.to_string()].analysis.is_none(), "user.lua is ignored now");
         assert_eq!(published_diagnostics(&sent, &user_uri), vec![Vec::new()], "its diagnostics are cleared");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An open document an `ignore` edit excludes follows its edits meanwhile, and
+    /// an edit un-ignoring it brings back its analysis — of the text the editor
+    /// shows — and its diagnostics, without closing and reopening it.
+    #[test]
+    fn rescan_brings_back_an_un_ignored_document() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_rescan_unignore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let config = tmp.join(".wowluarc.json");
+        let user = tmp.join("user.lua");
+        std::fs::write(&config, r#"{ "ignore": ["user.lua"] }"#).unwrap();
+        std::fs::write(&user, "return Undeclared\n").unwrap();
+        let config_changed = |documents: &mut HashMap<String, Document>, ws: &mut WorkspaceState| {
+            notify(documents, ws, "workspace/didChangeWatchedFiles", lsp_types::DidChangeWatchedFilesParams {
+                changes: vec![lsp_types::FileEvent { uri: abs_path_to_uri(&config).unwrap(), typ: lsp_types::FileChangeType::CHANGED }],
+            })
+        };
+
+        let mut ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let user_uri = abs_path_to_uri(&user).unwrap();
+        open_text(&mut documents, &mut ws, &user_uri, "return Undeclared\n");
+        assert!(documents[&user_uri.to_string()].ignored);
+
+        let edited = "USER_GLOBAL = 1\nreturn Undeclared, AlsoUndeclared\n";
+        notify(&mut documents, &mut ws, "textDocument/didChange", lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier { uri: user_uri.clone(), version: 2 },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                range: Some(lsp_types::Range::new(lsp_types::Position::new(0, 0), lsp_types::Position::new(0, 0))),
+                range_length: None,
+                text: "USER_GLOBAL = 1\n".to_string(),
+            }],
+        });
+        notify(&mut documents, &mut ws, "textDocument/didChange", lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier { uri: user_uri.clone(), version: 3 },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                range: Some(lsp_types::Range::new(lsp_types::Position::new(1, 17), lsp_types::Position::new(1, 17))),
+                range_length: None,
+                text: ", AlsoUndeclared".to_string(),
+            }],
+        });
+        let doc = &documents[&user_uri.to_string()];
+        assert!(doc.ignored && doc.analysis.is_none() && !doc.dirty, "still ignored, not analyzed");
+        assert_eq!(doc.text, edited, "the edits applied");
+
+        std::fs::write(&config, "{}").unwrap();
+        let sent = config_changed(&mut documents, &mut ws);
+        let doc = &documents[&user_uri.to_string()];
+        assert!(!doc.ignored && doc.analysis.is_some(), "analyzed again");
+        assert_eq!(doc.text, edited, "the text the editor shows");
+        let published = published_diagnostics(&sent, &user_uri);
+        let messages: Vec<&str> = published.last().unwrap().iter().map(|d| d.message.as_str()).collect();
+        assert!(messages.contains(&"undefined global 'AlsoUndeclared'"), "the edited text's diagnostics: {messages:?}");
+        assert!(
+            ws.ws_file_globals[&user].iter().any(|global| global.name == "USER_GLOBAL"),
+            "other files see the buffer, not the file on disk",
+        );
+
+        // Ignored again: dropped from the index, its diagnostics cleared.
+        std::fs::write(&config, r#"{ "ignore": ["user.lua"] }"#).unwrap();
+        let sent = config_changed(&mut documents, &mut ws);
+        assert!(documents[&user_uri.to_string()].ignored);
+        assert!(!ws.ws_file_globals.contains_key(&user));
+        assert_eq!(published_diagnostics(&sent, &user_uri), vec![Vec::new()]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An ignored document an edit couldn't be applied to stays lost until the
+    /// editor opens it again: a rescan that un-ignores it doesn't analyze the text
+    /// the server last knew, which isn't what the editor shows.
+    #[test]
+    fn rescan_leaves_an_ignored_document_that_lost_track_of_its_edits() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_rescan_ignored_lost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let config = tmp.join(".wowluarc.json");
+        let user = tmp.join("user.lua");
+        std::fs::write(&config, r#"{ "ignore": ["user.lua"] }"#).unwrap();
+        std::fs::write(&user, "return 1\n").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let user_uri = abs_path_to_uri(&user).unwrap();
+        open_text(&mut documents, &mut ws, &user_uri, "return 1\n");
+        notify(&mut documents, &mut ws, "textDocument/didChange", lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier { uri: user_uri.clone(), version: 2 },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                range: None, range_length: None, text: "--@panic:edit".to_string(),
+            }],
+        });
+        assert_eq!(documents[&user_uri.to_string()].failure, Some(Failure::Edit));
+
+        std::fs::write(&config, "{}").unwrap();
+        disk_changed(&mut documents, &mut ws, &abs_path_to_uri(&config).unwrap());
+        let doc = &documents[&user_uri.to_string()];
+        assert_eq!(doc.failure, Some(Failure::Edit), "still lost");
+        assert!(doc.analysis.is_none() && !doc.follows_lua_edits());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A folder the server's own watcher reports gone (`file_watcher.rs`), whose
+    /// files it can't name, rescans the workspace when the scan read anything
+    /// under it; one it didn't changes nothing.
+    #[test]
+    fn a_folder_gone_from_disk_rescans_the_workspace() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_folder_gone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Module")).unwrap();
+        std::fs::create_dir_all(tmp.join("notes")).unwrap();
+        std::fs::write(tmp.join("Module/module.lua"), "MODULE_GLOBAL = 1\n").unwrap();
+        let mut ws = build_ws_for_dir(&tmp);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let gone = |documents: &mut HashMap<String, Document>, ws: &mut WorkspaceState, path: &Path| {
+            notify(documents, ws, "workspace/didChangeWatchedFiles", lsp_types::DidChangeWatchedFilesParams {
+                changes: vec![lsp_types::FileEvent { uri: abs_path_to_uri(path).unwrap(), typ: lsp_types::FileChangeType::DELETED }],
+            });
+        };
+
+        std::fs::remove_dir_all(tmp.join("notes")).unwrap();
+        let generation = ws.ws_generation;
+        gone(&mut documents, &mut ws, &tmp.join("notes"));
+        assert_eq!(ws.ws_generation, generation, "nothing under it was scanned");
+
+        std::fs::rename(tmp.join("Module"), tmp.join("Elsewhere")).unwrap();
+        gone(&mut documents, &mut ws, &tmp.join("Module"));
+        assert!(!ws.ws_file_globals.contains_key(&tmp.join("Module/module.lua")));
+        assert!(ws.ws_file_globals.contains_key(&tmp.join("Elsewhere/module.lua")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A folder added to the open workspace is scanned, so its globals stop being
+    /// undefined elsewhere; a folder nested in a scanned one changes nothing; and
+    /// removing a folder drops its files, but not those of a folder nested in it
+    /// that is a workspace folder too.
+    #[test]
+    fn workspace_folders_added_later_are_scanned_and_removed_ones_dropped() {
+        let tmp = std::env::temp_dir().join(format!("wowlua_ws_folders_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (a, b, inner) = (tmp.join("A"), tmp.join("B"), tmp.join("B/Inner"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(a.join("user.lua"), "return B_GLOBAL, INNER_GLOBAL\n").unwrap();
+        std::fs::write(b.join("b.lua"), "B_GLOBAL = 1\n").unwrap();
+        std::fs::write(inner.join("inner.lua"), "INNER_GLOBAL = 1\n").unwrap();
+        let folder = |path: &Path| lsp_types::WorkspaceFolder { uri: abs_path_to_uri(path).unwrap(), name: String::new() };
+        let change = |documents: &mut HashMap<String, Document>, ws: &mut WorkspaceState, added: &[&Path], removed: &[&Path]| {
+            notify(documents, ws, "workspace/didChangeWorkspaceFolders", lsp_types::DidChangeWorkspaceFoldersParams {
+                event: lsp_types::WorkspaceFoldersChangeEvent {
+                    added: added.iter().map(|p| folder(p)).collect(),
+                    removed: removed.iter().map(|p| folder(p)).collect(),
+                },
+            })
+        };
+        let undefined = |sent: &[lsp_server::Notification], uri: &lsp_types::Uri| -> Vec<String> {
+            published_diagnostics(sent, uri).last().unwrap().iter()
+                .filter(|d| d.message.starts_with("undefined global"))
+                .map(|d| d.message.clone())
+                .collect()
+        };
+
+        let mut ws = build_ws_for_dir(&a);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let user_uri = abs_path_to_uri(&a.join("user.lua")).unwrap();
+        open_text(&mut documents, &mut ws, &user_uri, "return B_GLOBAL, INNER_GLOBAL\n");
+
+        let sent = change(&mut documents, &mut ws, &[&b], &[]);
+        assert_eq!(ws.roots, vec![a.clone(), b.clone()]);
+        assert!(ws.ws_file_globals.contains_key(&b.join("b.lua")) && ws.ws_file_globals.contains_key(&inner.join("inner.lua")));
+        assert!(undefined(&sent, &user_uri).is_empty(), "{:?}", undefined(&sent, &user_uri));
+
+        let generation = ws.ws_generation;
+        let sent = change(&mut documents, &mut ws, &[&inner], &[]);
+        assert!(sent.is_empty() && ws.ws_generation == generation, "a nested folder is already scanned");
+        assert_eq!(ws.roots, vec![a.clone(), b.clone()]);
+
+        // What a pull client was told about B's closed file, cleared once B is gone.
+        warm_workspace(&mut ws, None);
+        let b_uri = abs_path_to_uri(&b.join("b.lua")).unwrap();
+        let reported = |documents: &HashMap<String, Document>, ws: &mut WorkspaceState| -> Vec<(lsp_types::Uri, usize)> {
+            let WorkspaceDiagnosticReportResult::Report(report) = handle_workspace_diagnostic(documents, ws) else {
+                panic!("expected a full report");
+            };
+            report.items.into_iter()
+                .filter_map(|item| match item {
+                    WorkspaceDocumentDiagnosticReport::Full(full) => Some((full.uri, full.full_document_diagnostic_report.items.len())),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(reported(&documents, &mut ws).iter().any(|(uri, _)| *uri == b_uri), "B's file is reported");
+
+        let sent = change(&mut documents, &mut ws, &[], &[&b]);
+        assert_eq!(ws.roots, vec![a.clone(), inner.clone()]);
+        warm_workspace(&mut ws, None);
+        assert!(reported(&documents, &mut ws).contains(&(b_uri.clone(), 0)), "an empty report clears B's file");
+        assert!(!reported(&documents, &mut ws).iter().any(|(uri, _)| *uri == b_uri), "once");
+        assert!(!ws.ws_file_globals.contains_key(&b.join("b.lua")));
+        assert!(ws.ws_file_globals.contains_key(&inner.join("inner.lua")));
+        assert_eq!(undefined(&sent, &user_uri), vec!["undefined global 'B_GLOBAL'".to_string()]);
+
+        change(&mut documents, &mut ws, &[], &[&a, &inner]);
+        assert!(ws.roots.is_empty() && ws.root.is_none());
+        assert!(ws.ws_file_globals.is_empty(), "no folder left to scan");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
