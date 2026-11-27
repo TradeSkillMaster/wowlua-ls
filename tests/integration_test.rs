@@ -5625,6 +5625,18 @@ fn metatable_type_inference() {
     });
 }
 
+// A `setmetatable` constructor's writes of the fields its class declares take the
+// declared types, through the workspace build: `unknown-field-type` (opted in)
+// only on a field the class doesn't declare, which stays an `inject-field`.
+#[test]
+fn metatable_instance_fields() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/metatable-instance-fields/ctor.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/metatable-instance-fields"),
+    });
+}
+
 /// The workspace scan must process files in a canonical order regardless of
 /// what `read_dir` hands back, because the order of classes/aliases/globals
 /// fed into `PreResolvedGlobals::build_on_stubs` affects duplicate-class

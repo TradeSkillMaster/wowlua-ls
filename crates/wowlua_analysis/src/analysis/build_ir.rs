@@ -1244,7 +1244,7 @@ impl<'a> Analysis<'a> {
                                         Self::extract_class_from_type(self, ann)
                                     });
                                     let field_expr = field.expr;
-                                    current_ti = self.ir.find_table_index(field_expr);
+                                    current_ti = self.ir.find_written_table(field_expr);
                                 } else {
                                     current_ti = None;
                                 }
@@ -1304,7 +1304,7 @@ impl<'a> Analysis<'a> {
                             // field-registration walk below).
                             current_table = current_table.and_then(|ti| {
                                 self.ir.get_field(ti, intermediate)
-                                    .and_then(|f| self.ir.find_table_index(f.expr))
+                                    .and_then(|f| self.ir.find_written_table(f.expr))
                             });
                         }
                         self.ir.set_type_source(self_sym_idx, self_expr);
@@ -1326,7 +1326,7 @@ impl<'a> Analysis<'a> {
                             let field_expr = field.expr;
                             let last_write = field.extra_exprs.last().copied().unwrap_or(field_expr);
                             let annotated = field.annotation.is_some();
-                            if let Some(sub_idx) = self.ir.find_table_index(field_expr) {
+                            if let Some(sub_idx) = self.ir.find_written_table(field_expr) {
                                 table_idx = sub_idx;
                             } else if i + 1 == intermediates.len()
                                 && !annotated
@@ -1993,7 +1993,7 @@ impl<'a> Analysis<'a> {
     /// `intermediates` (each field's assigned table), if every step is known.
     fn walk_field_chain(&self, root: TableIndex, intermediates: &[String]) -> Option<TableIndex> {
         intermediates.iter().try_fold(root, |idx, name| {
-            self.ir.get_field(idx, name).and_then(|f| self.ir.find_table_index(f.expr))
+            self.ir.get_field(idx, name).and_then(|f| self.ir.find_written_table(f.expr))
         })
     }
 
@@ -2228,7 +2228,9 @@ impl<'a> Analysis<'a> {
             && let Some((_, class_table_idx)) = self.ir.resolve_class_annotation(
                 &assign_annotations.class, assign_annotations.class_comment_start, assign.syntax(),
             ).filter(|(_, idx)| !idx.is_external()) {
-                if let Some(rhs_table_idx) = self.ir.find_table_index(expr_id) {
+                if let Some(rhs_table_idx) = self.ir.find_table_index(expr_id)
+                    .or_else(|| self.ir.setmetatable_instance_table(expr_id))
+                {
                     self.merge_runtime_fields_into_class(class_table_idx, rhs_table_idx);
                 }
                 expr_id = self.ir.push_expr(Expr::Literal(

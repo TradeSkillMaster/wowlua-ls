@@ -111,6 +111,179 @@ local inst = setmetatable({}, Child)
 local bv = inst.baseVal
 --    ^ hover: (local) bv: number  def: local
 
+-- A child declared by its `setmetatable` call: the writes through it
+-- (`__index`, its methods) land on the table the call returns, as they do on
+-- a child declared `{}` and given its metatable by a statement.
+local ChainBase = {}
+ChainBase.__index = ChainBase
+function ChainBase:baseMethod() return "base" end
+
+local ChainChild = setmetatable({}, ChainBase)
+ChainChild.__index = ChainChild
+function ChainChild:childMethod() return 1 end
+function ChainChild:baseViaSelf() return self:baseMethod() end
+--                                                  ^ def: local
+
+local chainInst = setmetatable({}, ChainChild)
+chainInst.extra = true
+local chainChildRes = chainInst:childMethod()
+--    ^ hover: (local) chainChildRes: number  def: local
+--                              ^ def: local
+local chainBaseRes = chainInst:baseMethod()
+--    ^ hover: (local) chainBaseRes: string  def: local
+--                             ^ def: local
+local chainSelfRes = chainInst:baseViaSelf()
+--    ^ hover: (local) chainSelfRes: string
+local chainExtra = chainInst.extra
+--    ^ hover: (local) chainExtra: true
+
+-- Any depth, a child overriding its parent's method, an inline metatable
+local DeepA = {}
+DeepA.__index = DeepA
+function DeepA:a() return 1 end
+function DeepA:name() return 1 end
+local DeepB = setmetatable({}, { __index = DeepA })
+DeepB.__index = DeepB
+function DeepB:b() return "b" end
+function DeepB:name() return "b" end
+local DeepC = setmetatable({}, DeepB)
+DeepC.__index = DeepC
+function DeepC:c() return true end
+local deepInst = setmetatable({}, DeepC)
+local deepA = deepInst:a()
+--    ^ hover: (local) deepA: number
+local deepB = deepInst:b()
+--    ^ hover: (local) deepB: string
+local deepC = deepInst:c()
+--    ^ hover: (local) deepC: true
+local deepName = deepInst:name()
+--    ^ hover: (local) deepName: string
+
+-- A constructor's entries on the child, and instances its factory builds
+local EntryBase = {}
+EntryBase.__index = EntryBase
+function EntryBase:a() return 1 end
+local EntryChild = setmetatable({ tag = "child" }, EntryBase)
+EntryChild.__index = EntryChild
+function EntryChild:b() return "b" end
+function EntryChild.new() return setmetatable({}, EntryChild) end
+local entryInst = EntryChild.new()
+local entryTag = entryInst.tag
+--    ^ hover: (local) entryTag: string
+local entryB = entryInst:b()
+--    ^ hover: (local) entryB: string
+local entryA = entryInst:a()
+--    ^ hover: (local) entryA: number
+
+-- Children held in fields: declared there, and through a local
+local chainNs = {}
+chainNs.Base = {}
+chainNs.Base.__index = chainNs.Base
+function chainNs.Base:a() return 1 end
+chainNs.Mid = setmetatable({}, chainNs.Base)
+chainNs.Mid.__index = chainNs.Mid
+function chainNs.Mid:b() return "b" end
+local ChainLeaf = setmetatable({}, chainNs.Mid)
+chainNs.Leaf = ChainLeaf
+chainNs.Leaf.__index = chainNs.Leaf
+function chainNs.Leaf:c() return true end
+local nsInst = setmetatable({}, chainNs.Leaf)
+local nsA = nsInst:a()
+--    ^ hover: (local) nsA: number
+local nsB = nsInst:b()
+--    ^ hover: (local) nsB: string
+local nsC = nsInst:c()
+--    ^ hover: (local) nsC: true  def: local
+--                 ^ def: local
+
+-- A `---@class` base: the child and the instance take the base's name, yet a
+-- method's `self` stays the table it is defined on, which holds the fields the
+-- methods write through it.
+---@class ChainClassBase
+local ChainClassBase = {}
+ChainClassBase.__index = ChainClassBase
+function ChainClassBase:base() return 1 end
+local ChainClassKid = setmetatable({}, { __index = ChainClassBase })
+ChainClassKid.__index = ChainClassKid
+function ChainClassKid:init() self.total = 0 end
+function ChainClassKid:add(n) self.total = self.total + n end
+function ChainClassKid:get() return self.total end
+function ChainClassKid:viaBase() return self:base() end
+local classKidInst = setmetatable({}, ChainClassKid)
+classKidInst:init()
+local classKidTotal = classKidInst:get()
+--    ^ hover: (local) classKidTotal: number
+local classKidBase = classKidInst:viaBase()
+--    ^ hover: (local) classKidBase: number
+
+-- Methods defined on an instance of a `---@class`
+---@class ChainWidget
+local ChainWidget = {}
+ChainWidget.__index = ChainWidget
+local chainWidget = setmetatable({}, ChainWidget)
+function chainWidget:setup() self.v = 1 end
+function chainWidget:read() return self.v end
+local chainWidgetV = chainWidget:read()
+--    ^ hover: (local) chainWidgetV: number
+
+-- A constructor's writes of fields the class declares keep the declared types:
+-- the instance reads its own field, typed as the class declares it.
+---@class ChainEntry
+---@field id number
+
+---@class ChainRegistry
+---@field entries ChainEntry[]
+local ChainRegistry = {}
+ChainRegistry.__index = ChainRegistry
+
+function ChainRegistry.create()
+    local self = setmetatable({}, ChainRegistry)
+    self.entries = {}
+    return self
+end
+
+local chainReg = ChainRegistry.create()
+for _, entry in ipairs(chainReg.entries) do
+    local entryId = entry.id
+    --    ^ hover: (local) entryId: number
+    print(entry.idd)
+    --          ^ diag: undefined-field
+end
+
+-- The same in a file caching the global (`local setmetatable = setmetatable`)
+do
+    local setmetatable = setmetatable
+    local AliasBase = {}
+    AliasBase.__index = AliasBase
+    function AliasBase:a() return 1 end
+    local AliasChild = setmetatable({}, AliasBase)
+    AliasChild.__index = AliasChild
+    function AliasChild:c() return "c" end
+    local aliasInst = setmetatable({}, AliasChild)
+    local aliasA = aliasInst:a()
+    --    ^ hover: (local) aliasA: number
+    local aliasC = aliasInst:c()
+    --    ^ hover: (local) aliasC: string
+end
+
+-- `---@class` on a field initialized by `setmetatable`: the call's table is the
+-- class's, as on a local or global
+local classFieldHolder = {}
+---@class ChainFieldClass
+classFieldHolder.Child = setmetatable({ tag = "t" }, ChainClassBase)
+local classFieldTag = classFieldHolder.Child.tag
+--    ^ hover: (local) classFieldTag: string
+
+-- Elements stored into a `setmetatable` table (a weak list)
+local weakList = setmetatable({}, { __mode = "v" })
+table.insert(weakList, "x")
+local weakElem = weakList[1]
+--    ^ hover: (local) weakElem: string
+local weakAppend = setmetatable({}, { __mode = "k" })
+weakAppend[#weakAppend + 1] = 5
+local weakAppended = weakAppend[1]
+--    ^ hover: (local) weakAppended: number
+
 -- ============================================================================
 -- 7. Annotation-driven class inheritance (still works alongside metatables)
 -- ============================================================================

@@ -104,6 +104,24 @@ local obj = setmetatable({ x = 20 }, M)
 obj.x -- 20 (direct field), not 10 (from __index)
 ```
 
+When the `__index` class declares the field with `---@field`, the instance's own field has the declared type, so a constructor initializing it doesn't narrow it:
+
+```lua
+---@class Registry
+---@field entries Entry[]
+local Registry = {}
+Registry.__index = Registry
+
+function Registry.new()
+    local self = setmetatable({}, Registry)
+    self.entries = {}
+    return self
+end
+
+local reg = Registry.new()
+reg.entries -- Entry[] (declared), not an empty table
+```
+
 ## `__call` metamethod
 
 Tables with `__call` become callable:

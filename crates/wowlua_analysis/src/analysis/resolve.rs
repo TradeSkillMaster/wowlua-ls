@@ -380,8 +380,12 @@ impl<'a> Analysis<'a> {
                         // Update param pointers to the latest @built-name class table
                         // index. When the table moves (e.g. from a pre-registered empty
                         // ext class to a populated ir class), this counts as new progress
-                        // so field accesses get re-evaluated.
+                        // so field accesses get re-evaluated. A table named after its
+                        // metatable's class (a `setmetatable` instance or subclass)
+                        // stays: it is no copy of the class, and holds the fields its
+                        // methods write through `self`.
                         if let Some(ValueType::Table(Some(old_idx))) = &current_type
+                            && self.table(*old_idx).metatable.is_none()
                             && let Some(class_name) = self.table(*old_idx).class_name.clone()
                                 && let Some(&new_idx) = self.ir.classes.get(&class_name)
                                     && new_idx != *old_idx {

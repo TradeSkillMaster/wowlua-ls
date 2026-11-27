@@ -2398,7 +2398,16 @@ impl Ir {
             | Expr::StripNil(inner)
             | Expr::StripFalsy(inner)
             | Expr::AssignNarrow { inner, .. } => self.find_receiver_table_index(*inner, follow_declared, depth + 1),
-            _ => self.find_table_index(expr_id),
+            // `setmetatable(t, mt)` returns `t`: a write through the value it
+            // initializes (`local Child = setmetatable({}, Base)`) lands on `t` at
+            // build time, as one through `t` itself does. Deferred past the fixpoint,
+            // `Child.__index = Child` would come after the fixpoint has read
+            // `Child.__index` for `setmetatable({}, Child)` (through `Base`).
+            Expr::FunctionCall { .. } => match self.setmetatable_target(expr_id) {
+                Some(target) => self.find_receiver_table_index(target, follow_declared, depth + 1),
+                None => self.find_written_table(expr_id),
+            },
+            _ => self.find_written_table(expr_id),
         }
     }
 
@@ -2564,7 +2573,7 @@ impl Ir {
         if let Some(next) = next {
             return self.collect_element_write_tables(next, depth + 1, tables, fields, merges);
         }
-        let Some(idx) = self.find_table_index(expr).filter(|idx| !idx.is_external()) else {
+        let Some(idx) = self.find_written_table(expr).filter(|idx| !idx.is_external()) else {
             return false;
         };
         if !tables.contains(&idx) {
@@ -3080,19 +3089,45 @@ impl Ir {
     /// (`t`), for a value that declares a class: its entries are the class's, as a
     /// table constructor's are.
     pub(super) fn setmetatable_instance_table(&self, expr_id: ExprId) -> Option<TableIndex> {
+        self.find_table_index(self.setmetatable_target(expr_id)?).filter(|t| !t.is_external())
+    }
+
+    /// The table argument `t` of a `setmetatable(t, mt)` call `expr_id`: the value
+    /// the call returns. The callee may be a local bound to the global (`local
+    /// setmetatable = setmetatable`).
+    pub(super) fn setmetatable_target(&self, expr_id: ExprId) -> Option<ExprId> {
         let Expr::FunctionCall { func, args, ret_index: 0, .. } = self.expr(expr_id) else { return None };
-        let Expr::SymbolRef(sym, ver) = self.expr(*func) else { return None };
         let smt = self.ext.setmetatable_func_idx?;
-        let is_setmetatable = sym.is_external()
-            && self.sym(*sym).versions.get(*ver)
-                .is_some_and(|v| v.resolved_type == Some(ValueType::Function(Some(smt))));
-        if !is_setmetatable {
-            return None;
+        let mut callee = *func;
+        for _ in 0..8 {
+            let Expr::SymbolRef(sym, ver) = self.expr(callee) else { return None };
+            let version = self.sym(*sym).versions.get(*ver)?;
+            if sym.is_external() {
+                return (version.resolved_type == Some(ValueType::Function(Some(smt))))
+                    .then(|| args.first().copied())
+                    .flatten();
+            }
+            callee = version.type_source?;
         }
-        self.find_table_index(*args.first()?).filter(|t| !t.is_external())
+        None
     }
 
     pub(super) fn find_table_index(&self, expr_id: ExprId) -> Option<TableIndex> {
+        self.value_table(expr_id, false)
+    }
+
+    /// [`Self::find_table_index`] for a value written through (a field-write chain's
+    /// intermediate, a method's receiver, a table elements are stored into): also
+    /// the table `t` of the
+    /// `setmetatable(t, mt)` call that returns it, so `ns.Child = setmetatable({},
+    /// Base)` takes `ns.Child.x = v` on that table, as `setmetatable(ns.Child, Base)`
+    /// does. Not for a constructor checked against its declared type, which a
+    /// `setmetatable` instance isn't: it reads the fields it lacks through `mt`.
+    pub(super) fn find_written_table(&self, expr_id: ExprId) -> Option<TableIndex> {
+        self.value_table(expr_id, true)
+    }
+
+    fn value_table(&self, expr_id: ExprId, through_setmetatable: bool) -> Option<TableIndex> {
         match self.expr(expr_id) {
             Expr::TableConstructor(idx) => Some(*idx),
             Expr::Literal(ValueType::Table(Some(idx))) => Some(*idx),
@@ -3101,7 +3136,7 @@ impl Ir {
                 let ver_idx = *ver_idx;
                 let ver = &self.sym(sym_idx).versions[ver_idx];
                 if let Some(type_source) = ver.type_source {
-                    ensure_sufficient_stack(|| self.find_table_index(type_source))
+                    ensure_sufficient_stack(|| self.value_table(type_source, through_setmetatable))
                 } else {
                     // External symbols may not have type_source but have resolved_type
                     match &ver.resolved_type {
@@ -3112,14 +3147,17 @@ impl Ir {
             }
             Expr::Grouped(inner)
             | Expr::StripNil(inner)
-            | Expr::StripFalsy(inner) => ensure_sufficient_stack(|| self.find_table_index(*inner)),
-            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.find_table_index(*inner)),
+            | Expr::StripFalsy(inner)
+            | Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.value_table(*inner, through_setmetatable)),
             // A narrowing call (`Mixin(t, M)`, `Lib:Embed(t)`) changes its argument
             // in place: the table is the argument's, written through as before.
             Expr::FunctionCall { args, .. } => {
-                let arg = *self.narrowing_calls.get(&expr_id)?;
-                let arg_expr = *args.get(arg)?;
-                ensure_sufficient_stack(|| self.find_table_index(arg_expr))
+                let arg = match self.narrowing_calls.get(&expr_id) {
+                    Some(&arg) => *args.get(arg)?,
+                    None if through_setmetatable => self.setmetatable_target(expr_id)?,
+                    None => return None,
+                };
+                ensure_sufficient_stack(|| self.value_table(arg, through_setmetatable))
             }
             _ => None,
         }

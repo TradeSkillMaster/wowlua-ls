@@ -3512,6 +3512,8 @@ impl<'a> Analysis<'a> {
                 }
             }
 
+        self.adopt_declared_field_types(tbl_idx);
+
         // Resolve __call on the metatable and set call_func on the table
         if self.ir.tables[tbl_idx.val()].call_func.is_none()
             && let Some(func_idx) = self.resolve_metatable_call_func(mt_idx) {
@@ -3526,6 +3528,31 @@ impl<'a> Analysis<'a> {
                         Some(ValueType::Table(Some(tbl_idx)));
                 }
             }
+    }
+
+    /// Type the fields a `setmetatable` instance holds itself (`self.items = {}` on
+    /// `local self = setmetatable({}, C)`) by the fields its `__index` class declares
+    /// (an author's type, not one the workspace scan gave this very write), as a
+    /// write through the class is: the instance reads its own field, which would
+    /// otherwise shadow the declaration with its value's type.
+    fn adopt_declared_field_types(&mut self, tbl_idx: TableIndex) {
+        let Some(index_idx) = self.ir.tables[tbl_idx.val()].metatable_index else { return };
+        let declared: Vec<(String, FieldInfo)> = self.ir.tables[tbl_idx.val()].fields.iter()
+            .filter(|(_, fi)| fi.annotation.is_none() && fi.annotation_type_raw.is_none())
+            .filter_map(|(name, _)| {
+                let decl = self.ir.get_field(index_idx, name)?;
+                (decl.annotation.is_some() && decl.annotation_type_raw.is_some() && !decl.from_scan)
+                    .then(|| (name.clone(), decl.clone()))
+            })
+            .collect();
+        for (name, decl) in declared {
+            if let Some(fi) = self.ir.tables[tbl_idx.val()].fields.get_mut(&name) {
+                fi.annotation = decl.annotation;
+                fi.annotation_text = decl.annotation_text;
+                fi.annotation_type_raw = decl.annotation_type_raw;
+                fi.lateinit |= decl.lateinit;
+            }
+        }
     }
 
     fn resolve_getmetatable(&mut self, args: &[ExprId]) -> Option<ValueType> {
