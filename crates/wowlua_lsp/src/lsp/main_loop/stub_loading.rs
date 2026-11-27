@@ -70,6 +70,7 @@ pub(crate) fn materialize_stub_file(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        mark_stub_dir(dir)?;
         std::fs::write(&path, content)?;
     }
     Ok(path)
@@ -96,7 +97,11 @@ pub fn eager_materialize_stub_files() {
         return;
     }
     let dir = stub_materialize_dir();
-    remove_stale_version_dirs(&dir);
+    remove_stale_version_dirs(&dir, contents);
+    if let Err(e) = mark_stub_dir(&dir) {
+        log::warn!("Can't write the stub files to {}: {e}", dir.display());
+        return;
+    }
     let mut failed = 0usize;
     for (rel, content) in contents {
         if materialize_stub_file(&dir, rel, content).is_err() {
@@ -110,19 +115,81 @@ pub fn eager_materialize_stub_files() {
     );
 }
 
-/// Delete version-scoped stub directories left by previous server builds so the
-/// persistent (JetBrains) materialize location doesn't accumulate a full copy per
-/// version. Only sibling subdirectories of the current version dir are removed,
-/// and only when their name differs — the base directory (`WOWLUA_LS_STUB_DIR`)
-/// is owned exclusively by us, so nothing else lives there. Best-effort.
-fn remove_stale_version_dirs(current: &std::path::Path) {
-    let (Some(base), Some(keep)) = (current.parent(), current.file_name()) else { return };
+/// The file marking a version directory of stub files as this server's: written
+/// before any stub file, so a later version can tell the directories it may
+/// delete from everything else in `WOWLUA_LS_STUB_DIR`.
+const STUB_DIR_MARKER: &str = ".wowlua-ls-stubs";
+
+/// Create the version directory `dir` if need be, marked as this server's.
+fn mark_stub_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let marker = dir.join(STUB_DIR_MARKER);
+    if !marker.is_file() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(marker, "Stub files written by wowlua_ls; it deletes this directory once a newer version replaces it.\n")?;
+    }
+    Ok(())
+}
+
+/// Delete the stub directories older server versions left beside `current`, so
+/// the persistent (JetBrains) location doesn't keep a full copy per version.
+///
+/// `WOWLUA_LS_STUB_DIR` can name a directory that holds other things too, so only
+/// a directory this server wrote is deleted: one named for an older blob version,
+/// not a link, and marked as ours — or, written before the mark existed, holding
+/// nothing but files at the paths of `stub_files`. Best-effort.
+fn remove_stale_version_dirs(current: &std::path::Path, stub_files: &HashMap<String, String>) {
+    let Some(base) = current.parent() else { return };
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for entry in entries.flatten() {
-        if entry.file_name() != keep && entry.path().is_dir() {
-            let _ = std::fs::remove_dir_all(entry.path());
+        let older = entry.file_name().to_str()
+            .and_then(|name| name.parse::<u32>().ok().filter(|version| version.to_string() == name))
+            .is_some_and(|version| version < crate::pre_globals::BLOB_VERSION);
+        // `file_type` reads a link as a link, not what it points to.
+        if !older || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let ours = std::fs::symlink_metadata(dir.join(STUB_DIR_MARKER)).is_ok_and(|m| m.is_file())
+            || holds_only_stub_files(&dir, stub_files);
+        if ours {
+            log::info!("Removing the stub files of an older version: {}", dir.display());
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
+}
+
+/// Whether every file under `dir` is at the path of one of `stub_files`, and
+/// there's at least one: a version directory written before [`STUB_DIR_MARKER`].
+/// No links. Stops at the first entry that isn't a stub file's.
+fn holds_only_stub_files(dir: &std::path::Path, stub_files: &HashMap<String, String>) -> bool {
+    let (mut files, mut dirs) = (0usize, 0usize);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        // Each stub file adds at most one directory.
+        dirs += 1;
+        if dirs > stub_files.len() + 1 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&next) else { return false };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let Ok(kind) = entry.file_type() else { return false };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let stub_file = kind.is_file()
+                && path.strip_prefix(dir).ok()
+                    .and_then(|rel| rel.to_str())
+                    .is_some_and(|rel| stub_files.contains_key(&rel.replace('\\', "/")));
+            if !stub_file {
+                return false;
+            }
+            files += 1;
+        }
+    }
+    files > 0
 }
 
 // The stubs/ dir lives at the workspace root, two levels up from this crate.
@@ -502,6 +569,63 @@ mod tests {
         let msg = StubLoadError::LfsPointer(PathBuf::from("stubs/precomputed.bin.zst")).to_string();
         assert!(msg.starts_with("stubs/precomputed.bin.zst is a Git LFS pointer file"), "{msg}");
         assert!(msg.contains("git lfs pull"), "{msg}");
+    }
+
+    /// Only the stub directories an older version of the server wrote are deleted
+    /// from a shared `WOWLUA_LS_STUB_DIR`.
+    #[test]
+    fn stale_stub_dirs_are_removed_only_when_ours() {
+        let base = std::env::temp_dir().join(format!("wowlua-stub-dirs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stub_files: HashMap<String, String> = HashMap::from_iter([
+            ("vendor/Core/A.lua".to_string(), "a".to_string()),
+            ("generated/B.lua".to_string(), "b".to_string()),
+        ]);
+        let write = |rel: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        };
+        let older = BLOB_VERSION - 1;
+        let current = base.join(BLOB_VERSION.to_string());
+        // An older version's, marked.
+        let marked = base.join(older.to_string());
+        materialize_stub_file(&marked, "vendor/Core/A.lua", "a").unwrap();
+        // One from before the mark: stub files only.
+        let unmarked = base.join((older - 1).to_string());
+        write(&format!("{}/vendor/Core/A.lua", older - 1));
+        // What else the directory holds.
+        let foreign = [
+            format!("{}/vendor/Core/A.lua", older - 2),
+            format!("{}/notes.txt", older - 2),
+            format!("{}/vendor/Other.lua", older - 3),
+            format!("{}/.wowlua-ls-stubs/x", older - 4),
+            format!("0{older}/{STUB_DIR_MARKER}"),
+            format!("{}/{STUB_DIR_MARKER}", BLOB_VERSION + 1),
+            format!("projects/{STUB_DIR_MARKER}"),
+            "projects/vendor/Core/A.lua".to_string(),
+            "notes.txt".to_string(),
+        ];
+        for rel in &foreign {
+            write(rel);
+        }
+        std::fs::create_dir_all(base.join((older - 5).to_string())).unwrap();
+        #[cfg(unix)]
+        {
+            let elsewhere = base.join("projects");
+            std::os::unix::fs::symlink(&elsewhere, base.join((older - 6).to_string())).unwrap();
+        }
+
+        remove_stale_version_dirs(&current, &stub_files);
+        mark_stub_dir(&current).unwrap();
+
+        assert!(!marked.exists() && !unmarked.exists(), "the older versions' stub files are removed");
+        for rel in &foreign {
+            assert!(base.join(rel).exists(), "{rel} is kept");
+        }
+        assert!(base.join((older - 5).to_string()).is_dir(), "an empty directory is kept");
+        assert!(current.join(STUB_DIR_MARKER).is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

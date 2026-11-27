@@ -730,7 +730,8 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     let (connection, _io_threads) = Connection::stdio();
 
     // Run the server
-    let (id, params) = connection.initialize_start()?;
+    let (id, mut params) = connection.initialize_start()?;
+    usable_initialize_params(&mut params);
 
     // lsp-types 0.97 has a bug: it declares the workspace diagnostic capability
     // field as "diagnostic" (singular) but the LSP 3.17 spec and vscode-languageclient
@@ -1156,6 +1157,9 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
 /// `selection_thread`), which answers them while the main loop is busy. Handing
 /// that thread the work, rather than answering here, keeps the pump from ever
 /// waiting on the outbound channel: it must never stop draining stdin.
+///
+/// And it respells every message's `file:` URIs canonically first
+/// ([`canonicalize_uris`]), so neither reader sees a client's own spelling.
 fn buffered_input_connection(connection: Connection) -> Connection {
     let Connection { sender, receiver: real_rx } = connection;
     let (in_tx, in_rx) = crossbeam_channel::unbounded::<Message>();
@@ -1165,7 +1169,9 @@ fn buffered_input_connection(connection: Connection) -> Connection {
         .spawn(move || {
             // Ends when the real reader disconnects (stdin EOF on shutdown) or
             // the main loop drops the buffered receiver.
-            for msg in real_rx {
+            for mut msg in real_rx {
+                // Before anything reads it: the selection thread keys documents by URI too.
+                canonicalize_uris(&mut msg);
                 let Some(msg) = selection.route(msg) else { continue };
                 if in_tx.send(msg).is_err() {
                     break;
@@ -1174,6 +1180,39 @@ fn buffered_input_connection(connection: Connection) -> Connection {
         })
         .expect("spawn lsp input pump thread");
     Connection { sender, receiver: in_rx }
+}
+
+/// Respell the `file:` URIs of a message from the client canonically (see
+/// `lsp/uri.rs`): the server compares URIs as strings, and the client's spelling
+/// of a file can differ from its own, or be one lsp-types can't parse.
+fn canonicalize_uris(msg: &mut Message) {
+    match msg {
+        Message::Request(req) => crate::lsp::uri::canonicalize_message_uris(&mut req.params),
+        Message::Notification(not) => crate::lsp::uri::canonicalize_message_uris(&mut not.params),
+        Message::Response(_) => {}
+    }
+}
+
+/// Make the `initialize` params readable: their URIs canonical, and a root whose
+/// URI still doesn't parse dropped rather than failing the handshake, which would
+/// end the server. A client that sends a path (`C:\Addons`) there, or a URI of no
+/// kind lsp-types reads, gets the other roots it sent, or none.
+fn usable_initialize_params(params: &mut serde_json::Value) {
+    crate::lsp::uri::canonicalize_message_uris(params);
+    let parses = |uri: &serde_json::Value| uri.as_str().is_some_and(|uri| lsp_types::Uri::from_str(uri).is_ok());
+    if let Some(root) = params.get_mut("rootUri").filter(|root| !root.is_null() && !parses(root)) {
+        log::warn!("Ignoring the workspace root {root}: not a URI");
+        *root = serde_json::Value::Null;
+    }
+    if let Some(folders) = params.get_mut("workspaceFolders").and_then(serde_json::Value::as_array_mut) {
+        folders.retain(|folder| {
+            let usable = folder.get("uri").is_some_and(parses);
+            if !usable {
+                log::warn!("Ignoring the workspace folder {folder}: no URI");
+            }
+            usable
+        });
+    }
 }
 
 /// Client capability flags negotiated during initialization.
@@ -2598,6 +2637,39 @@ mod tests {
         assert!(stub_text[offset..].starts_with("CreateFrame("), "offset must be the name");
     }
 
+    /// The item of a global function another workspace file declares points at
+    /// its name, so it expands like any other. The language server's own build of
+    /// the workspace index once left the name out, pointing the item at
+    /// `function`, so asking for its callers answered nothing.
+    #[test]
+    fn call_hierarchy_expands_workspace_functions() {
+        let dir = std::env::temp_dir().join(format!("wowlua_call_hierarchy_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main, lib) = (dir.join("Main.lua"), dir.join("Lib.lua"));
+        std::fs::write(&main, "function MainRun()\n    print(LibGreet(\"you\"))\nend\n").unwrap();
+        std::fs::write(&lib, "function LibGreet(name)\n    return name\nend\n").unwrap();
+        let ws = build_ws_for_dir(&dir);
+        let (main_uri, main_doc) = open_doc(&ws, &main);
+        let (lib_uri, lib_doc) = open_doc(&ws, &lib);
+        let (analysis, tree) = (main_doc.analysis.as_ref().unwrap(), main_doc.tree.as_ref().unwrap());
+        let (func_idx, display) = analysis.call_hierarchy_item_at(tree, main_doc.text.find("MainRun").unwrap() as u32).unwrap();
+        let run = build_call_hierarchy_item(analysis, func_idx, &display, &main_uri, &main_doc.text, Some(tree)).unwrap();
+        let mut documents = HashMap::default();
+        documents.insert(main_uri.to_string(), main_doc);
+        documents.insert(lib_uri.to_string(), lib_doc);
+
+        let outgoing = handle_outgoing_calls(&run, &documents).unwrap();
+        let greet = &outgoing.iter().find(|call| call.to.name == "LibGreet").expect("MainRun calls LibGreet").to;
+        assert_eq!(greet.uri, lib_uri);
+        let offset = greet.data.as_ref().unwrap()["offset"].as_u64().unwrap() as usize;
+        assert!(documents[lib_uri.as_str()].text[offset..].starts_with("LibGreet("), "the item's offset is the name");
+        let incoming = handle_incoming_calls(greet, &documents, &ws).unwrap();
+        let callers: Vec<&str> = incoming.iter().map(|call| call.from.name.as_str()).collect();
+        assert_eq!(callers, vec!["MainRun"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn pending_stub_doc(text: &str, stub_open_seq: u64) -> Document {
         Document {
             text: text.to_string(),
@@ -3991,6 +4063,50 @@ mod tests {
             &lib.join("LibFoo.lua"),
             "navigation should resolve to the real source, not the vendored symlink"
         );
+    }
+
+    /// Links back up the tree don't make the scan endless: two in one directory
+    /// once doubled the walk at every level, until the path-length limit, so the
+    /// server never finished starting. Each directory is walked once by a link,
+    /// and one above the scan's root not at all: it would take in the root's
+    /// siblings.
+    #[cfg(unix)]
+    #[test]
+    fn links_to_ancestors_end_the_scan() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("wowlua_ls_test_symlink_cycle_{}", std::process::id()));
+        let _guard = TempDirGuard(root.clone());
+        let _ = std::fs::remove_dir_all(&root);
+        let addon = root.join("Addon");
+        let lib = root.join("Shared [old]").join("LibFoo");
+        std::fs::create_dir_all(&addon).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(addon.join("Addon.lua"), "print(1)\n").unwrap();
+        std::fs::write(lib.join("LibFoo.lua"), "print(2)\n").unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        std::fs::write(root.join("Other").join("Other.lua"), "print(3)\n").unwrap();
+        for (link, target) in [
+            (addon.join("up"), PathBuf::from("..")),
+            (addon.join("up2"), PathBuf::from("..")),
+            (addon.join("here"), PathBuf::from(".")),
+            (lib.join("top"), root.clone()),
+            // Two links to one library outside the root: walked once.
+            (addon.join("LibA"), lib.clone()),
+            (addon.join("LibB"), lib.clone()),
+        ] {
+            symlink(target, link).unwrap();
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let scan_root = addon.clone();
+        std::thread::spawn(move || {
+            let (mut lua, mut xml) = (Vec::new(), Vec::new());
+            collect_lua_paths_filtered(&scan_root, &mut lua, &mut xml, &mut crate::config::ProjectConfigs::default());
+            let _ = done_tx.send(lua);
+        });
+        let lua = done_rx.recv_timeout(Duration::from_secs(30)).expect("the scan ends");
+        assert_eq!(lua, vec![addon.join("Addon.lua"), addon.join("LibA").join("LibFoo.lua")]);
     }
 
     /// Hardlinked (rather than symlinked) duplicate library files must also collapse

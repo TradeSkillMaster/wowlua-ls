@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use wowlua_ls::analysis::{Analysis, AnalysisConfig, AnalysisResult};
 use wowlua_ls::pre_globals::PreResolvedGlobals;
 use wowlua_ls::{annotations, config, lsp, syntax};
+use wowlua_ls::lsp::dir_walk::{is_link, DirWalk};
 
 mod check;
 mod crossfile_types;
@@ -198,18 +199,38 @@ pub(crate) fn collect_lua_files(
     configs: &wowlua_ls::config::ProjectConfigs,
     respect_library: bool,
 ) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let skip = configs.is_ignored(&path) && !(respect_library && configs.is_library(&path));
-            if skip {
-                continue;
-            }
-            if path.is_dir() {
-                collect_lua_files(&path, out, configs, respect_library);
-            } else if path.extension().is_some_and(|e| e == "lua") {
-                out.push(path);
-            }
+    collect_lua_files_walk(dir, false, &mut DirWalk::below(dir), out, configs, respect_library);
+}
+
+/// [`collect_lua_files`] under `dir`, reached through a link when `via_link`;
+/// `walk` keeps a link back up the tree from walking it again.
+fn collect_lua_files_walk(
+    dir: &std::path::Path,
+    via_link: bool,
+    walk: &mut DirWalk,
+    out: &mut Vec<PathBuf>,
+    configs: &wowlua_ls::config::ProjectConfigs,
+    respect_library: bool,
+) {
+    if !walk.enter(dir, via_link) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // In order, as the server's scan walks: of two links to one folder, the walk
+    // enters the first, which is then the path the workspace index has.
+    let mut entries: Vec<(PathBuf, bool)> = entries.flatten().map(|e| (e.path(), is_link(&e))).collect();
+    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    for (path, link) in entries {
+        let skip = configs.is_ignored(&path) && !(respect_library && configs.is_library(&path));
+        if skip {
+            continue;
+        }
+        if path.is_dir() {
+            wowlua_ls::syntax::stack::ensure_sufficient_stack(|| {
+                collect_lua_files_walk(&path, via_link || link, walk, out, configs, respect_library);
+            });
+        } else if path.extension().is_some_and(|e| e == "lua") {
+            out.push(path);
         }
     }
 }

@@ -182,6 +182,15 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out.iter().collect()
 }
 
+/// `path` with a leading Windows drive letter (`c:`) uppercased.
+fn upper_drive(path: &str) -> String {
+    let mut path = path.to_string();
+    if path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic() {
+        path[..1].make_ascii_uppercase();
+    }
+    path
+}
+
 /// Check if a path matches any of the given patterns.
 /// Supports glob patterns (`*`, `?`, `**`), directory prefixes (`Libs/`),
 /// and exact prefix matching.
@@ -262,9 +271,14 @@ impl ProjectConfig {
     }
 
     /// Check if an absolute file path matches any absolute library patterns.
+    /// A Windows drive letter names the same drive in either case, and the two
+    /// sides spell it differently — an entry as it was typed, a document's path
+    /// as its URI gives it (uppercase) — so the drive is compared uppercased.
     pub fn matches_absolute_library(&self, absolute_path: &Path) -> bool {
         if self.library_absolute.is_empty() { return false; }
-        matches_path_patterns(&self.library_absolute, absolute_path)
+        let patterns: Vec<String> = self.library_absolute.iter().map(|p| upper_drive(p)).collect();
+        let path = upper_drive(&absolute_path.to_string_lossy());
+        matches_path_patterns(&patterns, Path::new(&path))
     }
 
     /// Return absolute paths from library entries (external scan directories).
@@ -1539,6 +1553,22 @@ mod tests {
             library_absolute: abs,
             ..ProjectConfig::default()
         }
+    }
+
+    /// A document's path has its drive letter uppercase (from its URI), whatever
+    /// case the `library` entry has it in, and the reverse.
+    #[test]
+    fn absolute_library_drive_letter_in_either_case() {
+        let config = ProjectConfig {
+            library_absolute: vec!["c:/WoW/SharedLibs".to_string(), "D:/Other/".to_string()],
+            ..ProjectConfig::default()
+        };
+        assert!(config.matches_absolute_library(Path::new("C:/WoW/SharedLibs/LibFoo/LibFoo.lua")));
+        assert!(config.matches_absolute_library(Path::new(r"C:\WoW\SharedLibs\LibFoo\LibFoo.lua")));
+        assert!(config.matches_absolute_library(Path::new("c:/WoW/SharedLibs/LibFoo.lua")));
+        assert!(config.matches_absolute_library(Path::new("d:/Other/x.lua")));
+        assert!(!config.matches_absolute_library(Path::new("C:/WoW/Other/x.lua")));
+        assert!(!config.matches_absolute_library(Path::new("E:/WoW/SharedLibs/x.lua")));
     }
 
     #[test]

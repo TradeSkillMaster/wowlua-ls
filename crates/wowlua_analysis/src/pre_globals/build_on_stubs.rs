@@ -1153,7 +1153,8 @@ impl<'a> BuildOnStubsContext<'a> {
                 );
                 if let Some(path) = &g.source_path {
                     let loc = ExternalLocation {
-                        path: path.clone(), start: g.def_start, end: g.def_end, ..Default::default()
+                        path: path.clone(), start: g.def_start, end: g.def_end,
+                        name_start: g.name_start, name_end: g.name_end, ..Default::default()
                     };
                     self.function_locations.insert(func_idx, loc.clone());
                     self.symbol_locations.insert(SymbolIndex(EXT_BASE + self.symbols.len()), loc);

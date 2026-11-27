@@ -151,7 +151,7 @@ fn analyze_one_file(
         }
         // Plugin diagnostics
         if let Some(engine) = plugin_engine.as_deref_mut() {
-            let uri_str = format!("file://{}", path.display());
+            let uri_str = lsp::uri::abs_path_to_uri(path).map(|uri| uri.to_string()).unwrap_or_default();
             let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             let allowed = project_configs.plugins_for(path);
             let pdiags = engine.run_plugins(&ar, &text, &uri_str, &file_name, &allowed);

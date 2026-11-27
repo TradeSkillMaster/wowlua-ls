@@ -130,7 +130,7 @@ Marking a directory as a library suppresses diagnostics for the **whole subtree*
 
 #### Symlinked or duplicated library paths are scanned once
 
-If the same physical library is reachable through several workspace paths — for example a library that is both its own workspace folder *and* symlinked into each addon's `Libs/` — the language server detects the shared filesystem identity (device + inode) and analyzes it a single time. Go-to-definition, find-references, and code-lens counts resolve to the real source rather than a vendored alias, and you do **not** need to `ignore` the extra copies to avoid duplicate definitions. This applies to symlinks, hardlinks, and Windows junctions; two genuinely separate copies of a library on disk (each a real file with its own inode) are still analyzed independently.
+If the same physical library is reachable through several workspace paths — for example a library that is both its own workspace folder *and* symlinked into each addon's `Libs/` — the language server detects the shared filesystem identity (device + inode) and analyzes it a single time. Go-to-definition, find-references, and code-lens counts resolve to the real source rather than a vendored alias, and you do **not** need to `ignore` the extra copies to avoid duplicate definitions. This applies to symlinks, hardlinks, and Windows junctions; two genuinely separate copies of a library on disk (each a real file with its own inode) are still analyzed independently. A link to a folder the scan has already entered, or to one above the workspace, isn't followed, so a cycle of links can't stall the scan.
 
 ### `framexml`
 

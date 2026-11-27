@@ -1500,6 +1500,7 @@ dependencies = [
  "lsp-server",
  "lsp-types",
  "mlua",
+ "percent-encoding",
  "rayon",
  "serde",
  "serde_json",

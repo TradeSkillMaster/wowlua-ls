@@ -5,6 +5,7 @@ mod selection_range;
 mod offset_map;
 pub mod diagnostics;
 pub mod uri;
+pub mod dir_walk;
 
 pub use offset_map::OffsetMap;
 pub use main_loop::start_ls;

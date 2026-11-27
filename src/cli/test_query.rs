@@ -125,7 +125,7 @@ pub fn run(location: &str, with_stubs: bool, scan_dir: Option<PathBuf>) -> CliRe
         }
     }
     if let Some(ref mut engine) = plugin_engine {
-        let uri_str = format!("file://{}", file_path.display());
+        let uri_str = lsp::uri::abs_path_to_uri(&file_path).map(|uri| uri.to_string()).unwrap_or_default();
         let file_name = file_path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let allowed = project_configs.plugins_for(&file_path);
         let pdiags = engine.run_plugins(&result, &s, &uri_str, &file_name, &allowed);

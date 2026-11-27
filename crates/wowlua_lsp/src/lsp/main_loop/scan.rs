@@ -1,5 +1,6 @@
 use super::*;
 use crate::annotations::{CorrelatedReturns, ProtectedPrefix};
+use crate::lsp::dir_walk::{is_link, DirWalk};
 
 /// Soundness predicate for incremental warm reuse: a file may keep its prior
 /// diagnostics only when none of the changed declaration names (`affected`,
@@ -285,6 +286,23 @@ pub(super) fn collect_lua_paths_filtered(
     xml_out: &mut Vec<PathBuf>,
     configs: &mut crate::config::ProjectConfigs,
 ) {
+    collect_lua_paths_walk(dir, false, &mut DirWalk::below(dir), out, xml_out, configs);
+}
+
+/// [`collect_lua_paths_filtered`] under `dir`, reached through a link when
+/// `via_link`. Symlinked directories are followed — a library is often linked into
+/// an addon — so `walk` keeps a link back up the tree from walking it again.
+fn collect_lua_paths_walk(
+    dir: &Path,
+    via_link: bool,
+    walk: &mut DirWalk,
+    out: &mut Vec<PathBuf>,
+    xml_out: &mut Vec<PathBuf>,
+    configs: &mut crate::config::ProjectConfigs,
+) {
+    if !walk.enter(dir, via_link) {
+        return;
+    }
     // Discover config and .toc SavedVariables in this directory
     configs.try_load(dir);
     configs.try_load_toc(dir);
@@ -298,17 +316,20 @@ pub(super) fn collect_lua_paths_filtered(
     // which leaks non-determinism into downstream scan/build passes that
     // depend on class/alias/global insertion order (e.g. @defclass parent
     // resolution, @built-name merging, duplicate-class precedence).
-    let mut sorted: Vec<PathBuf> = entries
+    let mut sorted: Vec<(PathBuf, bool)> = entries
         .flatten()
-        .map(|e| e.path())
+        .map(|e| (e.path(), is_link(&e)))
         .collect();
-    sorted.sort_unstable();
-    for path in sorted {
+    sorted.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    for (path, link) in sorted {
         if configs.is_ignored(&path) && !configs.is_library(&path) {
             continue;
         }
         if path.is_dir() {
-            collect_lua_paths_filtered(&path, out, xml_out, configs);
+            // As deep as the directories nest.
+            crate::syntax::stack::ensure_sufficient_stack(|| {
+                collect_lua_paths_walk(&path, via_link || link, walk, out, xml_out, configs);
+            });
         } else if let Some(ext) = path.extension() {
             if ext == "lua" {
                 out.push(path);
