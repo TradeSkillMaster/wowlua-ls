@@ -5627,16 +5627,9 @@ impl<'a> Analysis<'a> {
             }
             // Likewise a member's class for the field gives way to a sibling's
             // subclass of it: `{frame: Button} & AceGUIWidget` (whose `frame` is a
-            // `Frame`) reads `frame` as the `Button`.
+            // `Frame & {obj: AceGUIWidget}`) reads `frame` as `Button & {obj: …}`.
             if receiver_is_intersection {
-                let classes: Vec<TableIndex> = field_types.iter()
-                    .filter_map(|t| match t { ValueType::Table(Some(idx)) => Some(*idx), _ => None })
-                    .collect();
-                if classes.len() > 1 {
-                    let narrower = |b: TableIndex| classes.iter().any(|&a|
-                        self.ir.is_subclass_of(a, b) && !self.ir.is_subclass_of(b, a));
-                    field_types.retain(|t| !matches!(t, ValueType::Table(Some(b)) if narrower(*b)));
-                }
+                self.ir.narrow_intersection_field_classes(&mut field_types);
             }
             return Some(ValueType::make_union(field_types));
         }

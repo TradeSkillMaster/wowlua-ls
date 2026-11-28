@@ -483,6 +483,7 @@ fn resolve_expr_type_uncleared(
             // An intersection narrows across members, as in `resolve_field_access`.
             if matches!(table_type, ValueType::Intersection(_)) {
                 ir.narrow_intersection_field_types(&mut field_types);
+                ir.narrow_intersection_field_classes(&mut field_types);
             }
             Some(ValueType::make_union(field_types))
         }

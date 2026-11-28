@@ -2917,6 +2917,59 @@ impl Ir {
         }
     }
 
+    /// `field_types`, what the members of an intersection read for a field, with a
+    /// member's class giving way to a sibling's subclass of it: `{frame: Button} &
+    /// AceGUIWidget` (whose `frame` is a `Frame`) reads `frame` as the `Button`. A
+    /// member that reads the class joined with more (`Frame & {obj: AceGUIWidget}`)
+    /// gives the rest to a sibling's subclass or the class itself (`Button & {obj:
+    /// AceGUIWidget}`, `Frame & {obj: AceGUIWidget}`), and a class gives way to a
+    /// subclass inside a sibling's intersection the same way.
+    pub fn narrow_intersection_field_classes(&self, field_types: &mut Vec<ValueType>) {
+        let class_of = |t: &ValueType| match t { ValueType::Table(Some(idx)) => Some(*idx), _ => None };
+        // `is_subclass_of` holds for the class itself; a plain class only gives way
+        // to a strict subclass, which keeps it from also giving way to the member
+        // whose rest it takes.
+        let narrows = |a: TableIndex, b: TableIndex| self.is_subclass_of(a, b) && !self.is_subclass_of(b, a);
+        let plain: Vec<TableIndex> = field_types.iter().filter_map(class_of).collect();
+        let joined: Vec<TableIndex> = field_types.iter()
+            .filter_map(|t| match t { ValueType::Intersection(members) => Some(members), _ => None })
+            .flatten()
+            .filter_map(class_of)
+            .collect();
+        if plain.is_empty() || plain.len() + joined.len() < 2 {
+            return;
+        }
+        // The members an intersection that gives way leaves to each subclass.
+        let mut carried: Vec<(TableIndex, Vec<ValueType>)> = Vec::new();
+        field_types.retain(|t| match t {
+            ValueType::Table(Some(b)) => !plain.iter().chain(&joined).any(|&a| narrows(a, *b)),
+            ValueType::Intersection(members) => {
+                let narrowed = |m: &ValueType| class_of(m).is_some_and(|b| plain.iter().any(|&a| self.is_subclass_of(a, b)));
+                if !members.iter().any(narrowed) {
+                    return true;
+                }
+                let rest: Vec<ValueType> = members.iter().filter(|m| !narrowed(m)).cloned().collect();
+                for &a in plain.iter().filter(|&&a| members.iter().filter_map(class_of).any(|b| self.is_subclass_of(a, b))) {
+                    carried.push((a, rest.clone()));
+                }
+                false
+            }
+            _ => true,
+        });
+        for t in field_types.iter_mut() {
+            let ValueType::Table(Some(a)) = *t else { continue };
+            let mut members = vec![t.clone()];
+            for m in carried.iter().filter(|(s, _)| *s == a).flat_map(|(_, rest)| rest) {
+                if !members.contains(m) {
+                    members.push(m.clone());
+                }
+            }
+            if members.len() > 1 {
+                *t = ValueType::Intersection(members);
+            }
+        }
+    }
+
     /// `tables`, the members a read of `field` looks in, without the table of what
     /// files write on a global a call creates (`deferred::with_instance_table`)
     /// where another member types the field: an author's `@field` or `---@type` on

@@ -584,6 +584,62 @@ local _iHoverEmpty = {}
 local _iHoverDedup = {}
 --    ^ hover: (local) _iHoverDedup: IHoverChild {\n  childField: string,\n  parentField: number\n}
 
+-- A field read through an intersection whose members type it as a class and as a
+-- subclass of it (or the class itself) joined with more is the subclass with the
+-- rest, not a union of the two
+---@class IxPart
+---@field size number
+---@class IxButtonPart : IxPart
+---@field label string
+---@class IxOtherPart
+---@field color string
+---@class IxHolder
+---@field part IxPart & {owner: IxHolder}
+---@class IxButtonHolder
+---@field part IxButtonPart
+---@class IxSameHolder
+---@field part IxPart
+---@class IxTaggedHolder
+---@field part IxButtonPart & {tag: string}
+---@class IxOtherHolder
+---@field part IxOtherPart
+
+---@param p IxButtonPart
+local function ixTakesButtonPart(p) end
+---@param p IxPart
+local function ixTakesPart(p) end
+
+-- A subclass takes the rest of the class's intersection
+---@type IxButtonHolder & IxHolder
+local ixButton = {}
+local ixButtonLabel = ixButton.part.label
+--    ^ hover: (local) ixButtonLabel: string
+local ixButtonOwner = ixButton.part.owner
+--    ^ hover: (local) ixButtonOwner: IxHolder
+ixTakesButtonPart(ixButton.part)
+
+-- So does the class itself
+---@type IxSameHolder & IxHolder
+local ixSame = {}
+local ixSameOwner = ixSame.part.owner
+--    ^ hover: (local) ixSameOwner: IxHolder
+local ixSameSize = ixSame.part.size
+--    ^ hover: (local) ixSameSize: number
+ixTakesPart(ixSame.part)
+
+-- A class gives way to a subclass inside the other member's intersection
+---@type IxSameHolder & IxTaggedHolder
+local ixTagged = {}
+local ixTaggedTag = ixTagged.part.tag
+--    ^ hover: (local) ixTaggedTag: string
+ixTakesButtonPart(ixTagged.part)
+
+-- Unrelated classes stay a union
+---@type IxOtherHolder & IxHolder
+local ixOther = {}
+ixTakesButtonPart(ixOther.part)
+--                ^ diag: type-mismatch
+
 -- Inline @type inside table constructor opening brace: { ---@type Foo ... }
 ---@class InlineTCType
 ---@field name string

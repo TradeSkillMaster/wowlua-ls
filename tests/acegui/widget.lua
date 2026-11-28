@@ -37,6 +37,9 @@ local function Constructor()
     local registeredFrame = registered.frame
     --    ^ hover: (local) registeredFrame: Button {
     skinButton(registered.frame)
+    -- And still knows its widget, as AceGUI's frames do.
+    local owner = registered.frame.obj
+    --    ^ hover: (local) owner: AceGUIWidget
     registered:SetWidth("wide")
     --                  ^ diag: type-mismatch
     return registered
@@ -54,6 +57,12 @@ local function GroupConstructor()
     local container = AceGUI:RegisterAsContainer(widget)
     container:SetLayout("Flow")
     container:AddChild(Constructor())
+    -- Both frames, plain `Frame`s here, know their widget: `content` as the
+    -- container, `frame` as the widget base class that declares it.
+    local contentOwner = container.content.obj
+    --    ^ hover: (local) contentOwner: AceGUIContainer
+    local frameOwner = container.frame.obj
+    --    ^ hover: (local) frameOwner: AceGUIWidget
     return container
 end
 
