@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use crate::annotations::{CorrelatedReturns, ProtectedPrefix};
 use crate::lsp::dir_walk::{is_link, DirWalk};
 
@@ -897,11 +898,11 @@ pub fn scan_workspace_with_stubs(
     result
 }
 
-/// Scan a Lua file's text, returning its parsed tree alongside scan results.
-/// Used by scan_directory_tracked to cache parse results for the defclass/built-name pass.
-pub(super) fn scan_lua_file_cached(path: &Path, text: &str, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix) -> Option<CachedFileScan> {
-    if crate::has_shebang(text) { return None; }
-    let tree = crate::syntax::parser::parse(text);
+/// Scan a Lua file's text, keeping the text alongside the scan results for the
+/// stub-dependent scans of pass 2 ([`complete_directory_scan`]).
+pub(super) fn scan_lua_file_cached(path: &Path, text: Cow<'_, str>, correlated_returns: CorrelatedReturns, protected_prefix: ProtectedPrefix) -> Option<CachedFileScan> {
+    if crate::has_shebang(&text) { return None; }
+    let tree = crate::syntax::parser::parse(&text);
     let root = crate::syntax::SyntaxNode::new_root(&tree);
     let mut scan = scan_all_annotations(root);
     for class in &mut scan.classes {
@@ -925,7 +926,7 @@ pub(super) fn scan_lua_file_cached(path: &Path, text: &str, correlated_returns: 
     let (mut file_globals, addon_ns_class) = crate::annotations::scan_file_globals_with_synth(root, Some(path), correlated_returns, protected_prefix, &crate::annotations::CreatesGlobalMap::default());
     mark_meta_globals(&mut file_globals, scan.has_meta);
     let dynamic_global_prefixes = crate::annotations::scan_dynamic_global_prefixes(root);
-    Some(CachedFileScan { tree, scan, file_globals, addon_ns_class, dynamic_global_prefixes })
+    Some(CachedFileScan { text: text.into_owned(), scan, file_globals, addon_ns_class, dynamic_global_prefixes })
 }
 
 /// Pass 1: file discovery, XML scan, and Lua parse+scan. No stubs dependency.
@@ -976,11 +977,11 @@ pub(super) fn scan_directory_pass1(
         .collect();
     let xml_results = split_reads(xml_reads, &mut unreadable);
 
-    // Pass 1: parse + scan all files, keeping source text and trees for reuse
+    // Pass 1: parse + scan all files, keeping each one's text for pass 2
     let configs_ref: &crate::config::ProjectConfigs = configs;
     let reads: Vec<_> = paths.par_iter()
         .filter_map(|p| {
-            let text: std::borrow::Cow<str> = match open_buffers.get(p) {
+            let text: Cow<str> = match open_buffers.get(p) {
                 Some(text) => text.into(),
                 None => match read_scanned(p)? {
                     Ok(text) => text.into(),
@@ -989,12 +990,22 @@ pub(super) fn scan_directory_pass1(
             };
             let synth = CorrelatedReturns::from_enabled(configs_ref.correlated_return_overloads_for(p));
             let ipp = ProtectedPrefix::from_enabled(configs_ref.implicit_protected_prefix_for(p));
-            contain(Some(p), Task::Scan, || scan_lua_file_cached(p, &text, synth, ipp)).flatten().map(|r| Ok((p.clone(), r)))
+            contain(Some(p), Task::Scan, || scan_lua_file_cached(p, text, synth, ipp)).flatten().map(|r| Ok((p.clone(), r)))
         })
         .collect();
     let results = split_reads(reads, &mut unreadable);
 
     ScanPass1Result { results, xml_results, unreadable }
+}
+
+/// What pass 2's scans found in one file; a scan that panicked found nothing
+/// (and, for the defclass scan, `None`: the file gets no entry).
+#[derive(Default)]
+struct Pass2Found {
+    defclasses: Option<Vec<ClassDecl>>,
+    created: Vec<ExternalGlobal>,
+    callbacks: (Vec<crate::annotations::CallbackRegistryDecl>, Vec<crate::annotations::StringArrayConstDecl>),
+    self_fields: (Vec<crate::annotations::TypedSelfField>, Vec<ExternalGlobal>, Vec<crate::annotations::TypedSelfField>),
 }
 
 /// Complete workspace scanning: process Pass 1 results and run Pass 2 (defclass/built-name).
@@ -1042,139 +1053,134 @@ pub(super) fn complete_directory_scan(
         out.xml_bound_names.extend(xml_result.xml_bound_names);
     }
 
-    // Pass 2: defclass + built-name scan reusing cached parse trees (no re-read/re-parse).
-    // Use the full set of globals (workspace Lua + XML + stubs) to match what
-    // rebuild_caches/maybe_rebuild_workspace uses. Previously this only included
-    // workspace Lua globals from pass1.results, missing XML globals and stubs,
-    // which could cause defclass/built-name discoveries to differ between the
-    // initial scan and later incremental rebuilds.
+    // Pass 2: the scans that need stubs, each over the file's tree, parsed again
+    // from the text pass 1 scanned. Every scan's inputs are gathered first, from
+    // pass 1 and the stubs, so each file is parsed once for all of them.
+
+    // Defclass + built-name: use the full set of globals (workspace Lua + XML +
+    // stubs) to match what rebuild_caches/maybe_rebuild_workspace uses. Previously
+    // this only included workspace Lua globals from pass1.results, missing XML
+    // globals and stubs, which could cause defclass/built-name discoveries to
+    // differ between the initial scan and later incremental rebuilds.
     let needs_defclass = stub_globals.iter().any(|g| g.defclass.is_some() || g.generates_events.is_some())
         || out.file_globals.values().flatten().any(|g| g.defclass.is_some() || g.generates_events.is_some());
     let needs_built_name = stub_globals.iter().any(|g| g.built_name.is_some())
         || out.file_globals.values().flatten().any(|g| g.built_name.is_some());
-    if needs_defclass || needs_built_name {
-        let all_globals_owned: Vec<ExternalGlobal> = stub_globals.iter()
-            .chain(out.file_globals.values().flatten())
-            .cloned()
-            .collect();
-        let all_classes: Vec<ClassDecl> = stub_classes.iter()
-            .chain(out.file_classes.values().flatten())
-            .cloned()
-            .collect();
-        // Pre-build lookup contexts once, shared across all files in par_iter
-        let defclass_ctx = DefclassContext::new(&all_globals_owned, &all_classes);
-        let built_ctx = BuiltNameContext::new(&all_globals_owned);
-        let defclass_results: Vec<_> = pass1.results.par_iter()
-            .filter_map(|(p, cached)| {
-                let root = crate::syntax::SyntaxNode::new_root(&cached.tree);
-                let ipp = configs.implicit_protected_prefix_for(p);
-                let found = contain(Some(p), Task::Scan, || {
-                    let mut found = Vec::new();
-                    if needs_defclass {
-                        let addon_name = configs.addon_name_for(p);
-                        found.extend(scan_defclass_calls_with_context(root, &defclass_ctx, ipp, addon_name.as_deref()));
-                    }
-                    if needs_built_name {
-                        found.extend(scan_built_name_calls_with_context(root, &built_ctx, ipp));
-                    }
-                    found
-                })?;
-                Some((p.clone(), found))
-            })
-            .collect();
-        for (path, mut decls) in defclass_results {
-            for decl in &mut decls {
-                if decl.def_range.is_some() || !decl.field_ranges.is_empty() {
-                    decl.def_path = Some(path.clone());
-                }
-            }
-            out.file_defclasses.insert(path, decls);
-        }
-    }
+    let (all_globals_owned, all_classes): (Vec<ExternalGlobal>, Vec<ClassDecl>) = if needs_defclass || needs_built_name {
+        (
+            stub_globals.iter().chain(out.file_globals.values().flatten()).cloned().collect(),
+            stub_classes.iter().chain(out.file_classes.values().flatten()).cloned().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // Pre-build lookup contexts once, shared across all files in par_iter
+    let class_contexts = (needs_defclass || needs_built_name)
+        .then(|| (DefclassContext::new(&all_globals_owned, &all_classes), BuiltNameContext::new(&all_globals_owned)));
 
     // Named-global detection (e.g. `CreateFrame(type, "Name")` → `_G.Name`),
     // annotation-driven via `@creates-global`. Done here (pass 2) rather than in
     // pass 1 because pass 1 runs without stubs (overlapped with stub loading), so
-    // the spec map isn't available yet. Reuses cached parse trees. Detected
-    // globals are PREPENDED to each file's globals so they win initial
-    // registration over a same-named assignment with a less-precise RHS type.
-    if !creates_global_specs.is_empty() {
-        let created: Vec<_> = pass1.results.par_iter()
-            .filter_map(|(p, cached)| {
-                let root = crate::syntax::SyntaxNode::new_root(&cached.tree);
-                let found = contain(Some(p), Task::Scan, || crate::annotations::scan_created_globals(root, creates_global_specs, Some(p)))?;
-                if found.is_empty() { None } else { Some((p.clone(), found)) }
-            })
-            .collect();
-        for (path, mut found) in created {
-            let entry = out.file_globals.entry(path).or_default();
-            found.append(entry);
-            *entry = found;
-        }
-    }
+    // the spec map isn't available yet. Detected globals are PREPENDED to each
+    // file's globals (below) so they win initial registration over a same-named
+    // assignment with a less-precise RHS type.
 
     // Callback registries (`Receiver:GenerateCallbackEvents(...)`) + the
     // string-array event constants they reference, annotation-driven via
-    // `@generates-events`. Reuses cached parse trees; per-file maps merge into
-    // pre_globals during rebuild() for completion + `unknown-callback-event`.
-    {
-        let events_methods = crate::annotations::build_generates_events_methods_iter(
-            stub_globals.iter().chain(out.file_globals.values().flatten()),
-        );
-        if !events_methods.is_empty() {
-            let scanned: Vec<_> = pass1.results.par_iter()
-                .filter_map(|(p, cached)| {
-                    let root = crate::syntax::SyntaxNode::new_root(&cached.tree);
-                    let scope = configs.addon_name_for(p);
-                    let (regs, consts) = contain(Some(p), Task::Scan, || crate::annotations::scan_callback_registries(root, &events_methods, scope.as_deref()))?;
-                    if regs.is_empty() && consts.is_empty() { None } else { Some((p.clone(), regs, consts)) }
-                })
-                .collect();
-            for (path, regs, consts) in scanned {
-                if !regs.is_empty() { out.file_callback_registries.insert(path.clone(), regs); }
-                if !consts.is_empty() { out.file_string_consts.insert(path, consts); }
-            }
-        }
-    }
+    // `@generates-events`; per-file maps merge into pre_globals during rebuild()
+    // for completion + `unknown-callback-event`. The globals the named-global
+    // detection adds never declare `@generates-events`, so they don't change
+    // this.
+    let events_methods = crate::annotations::build_generates_events_methods_iter(
+        stub_globals.iter().chain(out.file_globals.values().flatten()),
+    );
 
-    // Pass 3: self-field scan (typed, funcall, bare).
-    // Discovers `self.field = expr` assignments inside methods and adds them
-    // to the per-file self-field maps for merging during rebuild().
-    {
-        use crate::annotations::{scan_method_typed_self_fields, scan_method_funcall_self_fields, scan_method_bare_self_fields};
-        let known_classes: HashSet<String> = out.file_classes.values()
-            .flatten()
-            .map(|c| c.name.clone())
-            .chain(stub_classes.iter().map(|c| c.name.clone()))
-            .collect();
-        if !known_classes.is_empty() {
-            let typed_field_names = collect_typed_field_names(
-                out.file_classes.values().flatten().chain(stub_classes.iter()),
-            );
-            let per_file: Vec<_> = pass1.results.par_iter()
-                .filter_map(|(p, cached)| {
-                    let root = crate::syntax::SyntaxNode::new_root(&cached.tree);
-                    let ipp = configs.implicit_protected_prefix_for(p);
-                    let (typed, funcall, bare) = contain(Some(p), Task::Scan, || {
+    // Self-field scan (typed, funcall, bare): discovers `self.field = expr`
+    // assignments inside methods and adds them to the per-file self-field maps
+    // for merging during rebuild().
+    use crate::annotations::{scan_method_typed_self_fields, scan_method_funcall_self_fields, scan_method_bare_self_fields};
+    let known_classes: HashSet<String> = out.file_classes.values()
+        .flatten()
+        .map(|c| c.name.clone())
+        .chain(stub_classes.iter().map(|c| c.name.clone()))
+        .collect();
+    let typed_field_names = if known_classes.is_empty() {
+        HashSet::default()
+    } else {
+        collect_typed_field_names(out.file_classes.values().flatten().chain(stub_classes.iter()))
+    };
+
+    let any_scan = class_contexts.is_some() || !creates_global_specs.is_empty()
+        || !events_methods.is_empty() || !known_classes.is_empty();
+    let per_file: Vec<Pass2Found> = if any_scan {
+        pass1.results.par_iter()
+            .map(|(p, cached)| {
+                let tree = crate::syntax::parser::parse(&cached.text);
+                let root = crate::syntax::SyntaxNode::new_root(&tree);
+                let ipp = configs.implicit_protected_prefix_for(p);
+                let mut found = Pass2Found::default();
+                if let Some((defclass_ctx, built_ctx)) = &class_contexts {
+                    found.defclasses = contain(Some(p), Task::Scan, || {
+                        let mut found = Vec::new();
+                        if needs_defclass {
+                            let addon_name = configs.addon_name_for(p);
+                            found.extend(scan_defclass_calls_with_context(root, defclass_ctx, ipp, addon_name.as_deref()));
+                        }
+                        if needs_built_name {
+                            found.extend(scan_built_name_calls_with_context(root, built_ctx, ipp));
+                        }
+                        found
+                    });
+                }
+                if !creates_global_specs.is_empty() {
+                    found.created = contain(Some(p), Task::Scan, || crate::annotations::scan_created_globals(root, creates_global_specs, Some(p)))
+                        .unwrap_or_default();
+                }
+                if !events_methods.is_empty() {
+                    let scope = configs.addon_name_for(p);
+                    found.callbacks = contain(Some(p), Task::Scan, || crate::annotations::scan_callback_registries(root, &events_methods, scope.as_deref()))
+                        .unwrap_or_default();
+                }
+                if !known_classes.is_empty() {
+                    found.self_fields = contain(Some(p), Task::Scan, || {
                         let typed = scan_method_typed_self_fields(root, &known_classes, ipp);
                         let funcall = scan_method_funcall_self_fields(
                             root, &known_classes, ipp, &typed_field_names, Some(p.clone()),
                         );
                         let bare = scan_method_bare_self_fields(root, &known_classes, ipp, &typed_field_names);
                         (typed, funcall, bare)
-                    })?;
-                    if typed.is_empty() && funcall.is_empty() && bare.is_empty() { None } else { Some((p.clone(), typed, funcall, bare)) }
-                })
-                .collect();
-            for (path, file_typed, file_funcall, file_bare) in per_file {
-                let self_fields = merge_self_field_results(file_typed, &file_funcall, file_bare);
-                if !self_fields.is_empty() {
-                    out.file_self_fields.insert(path.clone(), self_fields);
+                    }).unwrap_or_default();
                 }
-                if !file_funcall.is_empty() {
-                    out.file_self_field_globals.insert(path, file_funcall);
+                found
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for ((path, _), found) in pass1.results.iter().zip(per_file) {
+        let Pass2Found { defclasses, created: mut created_globals, callbacks: (regs, consts), self_fields: (file_typed, file_funcall, file_bare) } = found;
+        if let Some(mut decls) = defclasses {
+            for decl in &mut decls {
+                if decl.def_range.is_some() || !decl.field_ranges.is_empty() {
+                    decl.def_path = Some(path.clone());
                 }
             }
+            out.file_defclasses.insert(path.clone(), decls);
+        }
+        if !created_globals.is_empty() {
+            let entry = out.file_globals.entry(path.clone()).or_default();
+            created_globals.append(entry);
+            *entry = created_globals;
+        }
+        if !regs.is_empty() { out.file_callback_registries.insert(path.clone(), regs); }
+        if !consts.is_empty() { out.file_string_consts.insert(path.clone(), consts); }
+        let self_fields = merge_self_field_results(file_typed, &file_funcall, file_bare);
+        if !self_fields.is_empty() {
+            out.file_self_fields.insert(path.clone(), self_fields);
+        }
+        if !file_funcall.is_empty() {
+            out.file_self_field_globals.insert(path.clone(), file_funcall);
         }
     }
 

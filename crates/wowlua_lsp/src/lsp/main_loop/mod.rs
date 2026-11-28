@@ -92,7 +92,7 @@ use stub_loading::*;
 pub use scan::{scan_workspace, scan_workspace_with_stubs, scan_paths_with_overrides};
 pub use stub_loading::{load_precomputed_stubs, load_precomputed_stubs_or_exit, stub_materialize_dir, StubLoadError};
 pub use hierarchy::{search_workspace_symbols};
-pub use memory::set_release_memory_hook;
+pub use memory::{set_allocator_hooks, AllocatorHooks};
 pub use code_actions::{compute_quick_fixes, compute_code_actions, make_generate_annotation_stubs_source_action, ConfigEditContext};
 
 /// Whether the negotiated position encoding is UTF-8 (byte offsets).
@@ -621,7 +621,10 @@ pub struct WorkspaceScanResult {
 }
 
 struct CachedFileScan {
-    tree: SyntaxTree,
+    /// The text pass 1 scanned (an open file's editor buffer, else the file on
+    /// disk), which pass 2 parses again. Its tree isn't kept: every file's tree
+    /// held until pass 2 is many times the size of the source.
+    text: String,
     scan: ScanResult,
     file_globals: Vec<ExternalGlobal>,
     addon_ns_class: Option<String>,
@@ -1031,6 +1034,10 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     // Join stubs (should be done or nearly done — Pass 1 overlapped with stubs load)
     let (stub_classes, stub_globals, stub_pre_globals, stubs_have_defclass, stubs_have_built_name) =
         stubs_handle.join().expect("stubs loading thread panicked (note: stubs errors call process::exit, so this indicates an unexpected panic)");
+    // From here until startup ends, freed memory goes straight back to the OS (see
+    // `memory`), starting with what the stub decode and pass 1 left.
+    memory::release_memory(None);
+    memory::purge_promptly(true);
 
     // Complete workspace scan: process results + Pass 2 (defclass/built-name, needs stubs)
     let creates_global_specs = crate::annotations::build_creates_global_map(&stub_globals);
@@ -1369,6 +1376,11 @@ fn main_loop(
     // stale/empty cache without recomputing; when it lands, the top-of-loop
     // drain installs the result and sends a diagnostic refresh so the editor
     // re-pulls the now-complete workspace diagnostics.
+    //
+    // Startup ends once that warm has landed, at the first edit, or here without a
+    // warm: freed memory goes back to the OS after the allocator's usual delay
+    // again (see `memory`).
+    let mut initial_warm_pending = false;
     if client.diagnostic_refresh && !ws.ws_file_globals.is_empty() {
         let mut inputs = ws.warm_inputs(None);
         inputs.is_initial = true;
@@ -1376,6 +1388,9 @@ fn main_loop(
         ws.warm_in_flight = true;
         spawn_warm(inputs, warm_tx.clone(), wake_tx.clone());
         begin_warm_progress(&connection, &mut progress_counter, client.progress, &mut warm_progress_token, file_count);
+        initial_warm_pending = true;
+    } else {
+        memory::purge_promptly(false);
     }
 
     // Caught panics reported to the user so far (`isolation.rs`), and the files
@@ -1428,6 +1443,10 @@ fn main_loop(
                     "Discarding stale warm (gen {} != {})",
                     res.generation, ws.ws_generation
                 );
+            }
+            // The initial warm has landed, or a rebuild superseded it.
+            if std::mem::take(&mut initial_warm_pending) {
+                memory::purge_promptly(false);
             }
             // If edits landed while the warm ran, launch a fresh one now for the
             // current workspace state, preserving the merged scope so incremental
@@ -1653,6 +1672,11 @@ fn main_loop(
         // Reset the debounce timer when a didChange is in this batch so that
         // the next recv_timeout is measured from the most recent user edit.
         let has_did_change = notifications.iter().any(|n| n.method == "textDocument/didChange");
+        // Typing ends startup: it analyzes the file at every keystroke, each of
+        // which would pay for returning memory to the OS at once (see `memory`).
+        if has_did_change && std::mem::take(&mut initial_warm_pending) {
+            memory::purge_promptly(false);
+        }
         for not in notifications {
             let _wg = watchdog::WorkGuard::new(format!(
                 "notification {} {}", not.method,
@@ -4433,6 +4457,32 @@ end
         ws.document_overrides.write().unwrap().insert(path.clone(), same_file_refs_edited());
         rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
         assert_eq!(crossfile_unused(&mut ws, &path), vec![(3, SAVE_UNUSED.to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scans of a full rescan's second pass (instance fields here) parse an
+    /// open file from the editor buffer its first pass read, not from disk.
+    #[test]
+    fn rescan_second_pass_reads_open_buffers() {
+        let dir = std::env::temp_dir().join(format!("wowlua_ls_test_rescan_pass2_buffers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Widget.lua");
+        let saved = "---@class Widget\nWidget = {}\n\nfunction Widget:Init()\nend\n";
+        std::fs::write(&path, saved).unwrap();
+        let mut ws = WorkspaceState::for_test(Some(dir.clone()));
+        let unsaved = saved.replace("Init()\n", "Init()\n    self.count = 0\n");
+        ws.document_overrides.write().unwrap().insert(path.clone(), unsaved);
+        rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+        let fields: Vec<&str> = ws.ws_file_self_fields.get(&path).into_iter().flatten()
+            .map(|field| field.field_name.as_str())
+            .collect();
+        assert_eq!(fields, ["count"]);
+
+        // Closed without saving: the disk text again.
+        ws.document_overrides.write().unwrap().remove(&path);
+        rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+        assert!(!ws.ws_file_self_fields.contains_key(&path));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

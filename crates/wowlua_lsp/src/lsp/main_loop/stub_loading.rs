@@ -315,9 +315,8 @@ pub fn load_precomputed_stubs() -> Result<crate::pre_globals::PrecomputedStubs, 
     let compressed: &[u8] = &compressed_owned;
 
     check_blob_header(compressed, &source)?;
-    let decompressed = zstd::decode_all(&compressed[8..]).map_err(|e| StubLoadError::Corrupt(e.to_string()))?;
     let mut stubs: crate::pre_globals::PrecomputedStubs =
-        bincode::deserialize(&decompressed).map_err(|e| StubLoadError::Corrupt(e.to_string()))?;
+        decode_compressed(&compressed[8..]).map_err(StubLoadError::Corrupt)?;
     // Record the boundary so we can tell stub symbols from workspace ones added
     // later via `build_on_stubs`. Needed for the `defaultLibrary` semantic token
     // modifier, which should only apply to actual WoW API stubs.
@@ -373,22 +372,37 @@ pub(super) fn stub_file_contents() -> &'static HashMap<String, String> {
             log::warn!("Stub file contents blob version mismatch (got v{version}, expected v{BLOB_VERSION})");
             return HashMap::default();
         }
-        let decompressed = match zstd::decode_all(&compressed[4..]) {
-            Ok(d) => d,
-            Err(e) => {
-                log::error!("Failed to decompress stub file contents: {e}");
-                return HashMap::default();
-            }
-        };
-        match bincode::deserialize(&decompressed) {
-            Ok(m) => m,
-            Err(e) => {
-                log::error!("Failed to deserialize stub file contents: {e}");
-                HashMap::default()
-            }
-        }
+        decode_compressed(&compressed[4..]).unwrap_or_else(|e| {
+            log::error!("Failed to decode stub file contents: {e}");
+            HashMap::default()
+        })
     })
 }
+
+/// Decode a zstd-compressed bincode payload as it decompresses, so the whole
+/// decompressed payload is never in memory: decompressing it first held a buffer
+/// of up to twice its size (256 MB for the stub database) beside the structures
+/// built from it.
+fn decode_compressed<T: serde::de::DeserializeOwned>(compressed: &[u8]) -> Result<T, String> {
+    use bincode::Options;
+    let decoder = zstd::stream::read::Decoder::with_buffer(compressed).map_err(|e| e.to_string())?;
+    // `bincode::deserialize_from`'s options, bounded: read from a stream, a string's
+    // length is allocated before its bytes are read, so a blob that doesn't match
+    // the code (a serialized type changed without `BLOB_VERSION`) would abort the
+    // process on a misread length rather than fail as corrupt.
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_DECODED_BYTES)
+        // bincode reads a field at a time; buffered, each of those small reads is a
+        // copy rather than a call into the decompressor.
+        .deserialize_from(std::io::BufReader::with_capacity(64 * 1024, decoder))
+        .map_err(|e| e.to_string())
+}
+
+/// Several times what any stub blob decodes to (the database, the largest, is
+/// ~150 MB).
+const MAX_DECODED_BYTES: u64 = 1 << 30;
 
 /// [`load_precomputed_stubs`], for a caller that can't run without them: on
 /// failure, logs the reason and exits.
@@ -538,6 +552,31 @@ mod tests {
             }
         });
         assert!(bad.is_empty(), "{} blob path(s) are not embedded-file keys, e.g. {:?}", bad.len(), bad.iter().take(5).collect::<Vec<_>>());
+    }
+
+    /// A blob decodes as it decompresses, past the reader's buffer; one cut short
+    /// is an error.
+    #[test]
+    fn compressed_blob_decodes_as_it_decompresses() {
+        let files: HashMap<String, String> = (0..50)
+            .map(|i| (format!("generated/File{i}.lua"), format!("-- file {i}\n").repeat(1000)))
+            .collect();
+        let compressed = zstd::encode_all(bincode::serialize(&files).unwrap().as_slice(), 9).unwrap();
+        assert_eq!(decode_compressed::<HashMap<String, String>>(&compressed).unwrap(), files);
+        assert!(decode_compressed::<HashMap<String, String>>(&compressed[..compressed.len() / 2]).is_err());
+    }
+
+    /// A blob that doesn't match the code is reported corrupt: a length read from
+    /// it is refused before it's allocated (the stream decoder would allocate a
+    /// string's length up front and abort, or panic past `isize::MAX`).
+    #[test]
+    fn mismatched_blob_is_corrupt_not_an_allocation() {
+        let files: HashMap<String, String> = HashMap::from_iter([("generated/File.lua".to_string(), "-- file\n".to_string())]);
+        let mut encoded = bincode::serialize(&files).unwrap();
+        // The map's length, then its first key's length, as u64s.
+        encoded[8..16].copy_from_slice(&(1u64 << 63).to_le_bytes());
+        let compressed = zstd::encode_all(encoded.as_slice(), 9).unwrap();
+        assert!(decode_compressed::<HashMap<String, String>>(&compressed).is_err());
     }
 
     /// A checkout made without Git LFS holds pointer files in place of the stub

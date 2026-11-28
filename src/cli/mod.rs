@@ -287,6 +287,10 @@ pub(crate) fn load_workspace(
     implicit_protected_prefix: bool,
     store_project_configs: bool,
 ) -> WorkspaceData {
+    // What follows is the server's startup — the index, then every file analyzed —
+    // with no typing to answer after: freed memory goes straight back to the OS for
+    // the rest of the run (see `wowlua_ls::lsp::AllocatorHooks`).
+    crate::purge_promptly(true);
     let stubs = if with_stubs {
         Some(lsp::load_precomputed_stubs_or_exit())
     } else {
