@@ -207,7 +207,7 @@ pub type CallArgRefs = Vec<Option<Vec<std::string::String>>>;
 
 /// **Serialized into the precomputed-stub blob** (via
 /// `ExternalGlobalKind::TableField` → `ExternalGlobal.kind` →
-/// `PrecomputedStubs.stub_globals`), so variants must stay **append-only**:
+/// `StubScanIndex::annotated`), so variants must stay **append-only**:
 /// reordering or inserting shifts serde discriminants and breaks deserialization
 /// of existing blobs (same hazard as the "kept last" note on
 /// `ValueType::NumberLiteral`). Adding an *appended* variant that can appear in

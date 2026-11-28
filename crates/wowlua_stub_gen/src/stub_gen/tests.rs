@@ -58,8 +58,7 @@ function FakeWidget:Hide() end
         &paths,
         &HashSet::default(),
         None,
-        &[],
-        &[],
+        &crate::annotations::StubScanIndex::default(),
         &crate::annotations::CreatesGlobalMap::default(),
     );
     let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
@@ -166,8 +165,7 @@ end
         &paths,
         &HashSet::default(),
         None,
-        &[],
-        &[],
+        &crate::annotations::StubScanIndex::default(),
         &crate::annotations::CreatesGlobalMap::default(),
     );
     let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
@@ -3894,8 +3892,7 @@ end
         &[stub_dir.join("Mixin.lua")],
         &HashSet::default(),
         None,
-        &[],
-        &[],
+        &crate::annotations::StubScanIndex::default(),
         &crate::annotations::CreatesGlobalMap::default(),
     );
     let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);

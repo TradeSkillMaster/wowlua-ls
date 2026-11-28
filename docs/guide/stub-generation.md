@@ -152,13 +152,13 @@ The pipeline writes these Lua files to a temp directory for scanning. Their text
 
 | File | Format | Content |
 |------|--------|---------|
-| `stubs/precomputed.bin.zst` | Magic (`0x574F575F`) + Version (4B) + zstd-9 payload | Bincode-serialized `PrecomputedStubs` (PreResolvedGlobals + ClassDecl + ExternalGlobal) |
+| `stubs/precomputed.bin.zst` | Magic (`0x574F575F`) + Version (4B) + zstd-9 payload | Bincode-serialized `PrecomputedStubs` (PreResolvedGlobals + `StubScanIndex`, what the workspace scans read of the stub declarations) |
 | `stubs/precomputed-files.bin.zst` | Version (4B) + zstd-9 payload | Bincode-serialized `HashMap<String, String>` of stub file contents for go-to-definition |
 | `stubs/precomputed-provenance.txt` | Text | Generation timestamp, the commit of vscode-wow-api and of each wow-ui-source and BlizzardInterfaceResources branch, symbol/function/table/file counts |
 
 The main blob contains the fully resolved type database, and the files blob contains the source text of every referenced stub file so the LSP can support go-to-definition into stub code. Every source path in the main blob is a key of the files blob (`vendor/…` for the vscode-wow-api clone, `overrides/…`, `generated/…`), so neither blob contains paths from the machine that generated it.
 
-The blob version (`BLOB_VERSION` in `crates/wowlua_analysis/src/pre_globals/mod.rs`) is incremented whenever `PreResolvedGlobals`, `ClassDecl`, `ExternalGlobal`, or any serialized type changes shape.
+The blob version (`BLOB_VERSION` in `crates/wowlua_analysis/src/pre_globals/mod.rs`) is incremented whenever `PreResolvedGlobals`, `StubScanIndex`, `ExternalGlobal`, or any serialized type changes shape.
 
 ## Loading
 

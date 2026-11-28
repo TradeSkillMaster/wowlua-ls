@@ -349,7 +349,7 @@ pub(super) fn build_type_hierarchy_item_for_class(
 
 /// Builds `TypeHierarchyItem`s, looking each class's definition up in:
 /// 1. Per-file workspace class declarations (`ws_file_classes`)
-/// 2. Precomputed stub classes (`stub_classes`)
+/// 2. Precomputed stub classes (`StubScanIndex::class_sites`)
 /// 3. Pre-resolved globals class locations (`pre_globals.class_locations`)
 ///
 /// The lookup tables and each declaring file's line index are built once per
@@ -357,7 +357,7 @@ pub(super) fn build_type_hierarchy_item_for_class(
 struct TypeHierarchyItems<'a> {
     ws: &'a WorkspaceState,
     ws_classes: HashMap<&'a str, &'a ClassDecl>,
-    stub_classes: HashMap<&'a str, &'a ClassDecl>,
+    stub_sites: HashMap<&'a str, (&'a Path, u32, u32)>,
     locations: LocationResolver<'a>,
 }
 
@@ -368,21 +368,16 @@ impl<'a> TypeHierarchyItems<'a> {
         for class in ws.ws_file_classes.values().flatten() {
             ws_classes.entry(class.name.as_str()).or_insert(class);
         }
-        let mut stub_classes = HashMap::default();
-        for class in ws.stub_classes() {
-            if class.def_range.is_some() && class.def_path.is_some() {
-                stub_classes.entry(class.name.as_str()).or_insert(class);
-            }
-        }
-        Self { ws, ws_classes, stub_classes, locations: LocationResolver::with_documents(documents) }
+        Self { ws, ws_classes, stub_sites: ws.stub_scan.class_sites(), locations: LocationResolver::with_documents(documents) }
     }
 
     fn item(&mut self, class_name: &str) -> Option<TypeHierarchyItem> {
         let location = if let Some(class) = self.ws_classes.get(class_name) {
             scanned_declaration(&mut self.locations, class, self.ws)?
         } else {
-            let stub = self.stub_classes.get(class_name)
-                .and_then(|class| scanned_declaration(&mut self.locations, class, self.ws));
+            let stub = self.stub_sites.get(class_name).and_then(|&(path, start, end)| {
+                self.locations.resolve_range(path, start, end, self.ws.ws_file_scanned_buffers.get(path).cloned())
+            });
             match stub {
                 Some(location) => location,
                 None => self.locations.resolve(self.ws.pre_globals.class_locations.get(class_name)?, &self.ws.pre_globals)?,
@@ -419,10 +414,10 @@ pub(super) fn handle_type_hierarchy_supertypes(
         .and_then(|v| v.as_str())
         .unwrap_or(item.name.as_str());
 
-    // Find parent names from cached_all_classes (stubs + workspace).
-    let parents: Vec<String> = ws.cached_all_classes.iter()
+    // Find parent names from the stub and workspace classes.
+    let parents: Vec<String> = ws.scan_decls().classes()
         .find(|c| c.name == class_name)
-        .map(|c| c.parents.clone())
+        .map(|c| c.parents.to_vec())
         .unwrap_or_default();
 
     let mut items = TypeHierarchyItems::new(documents, ws);
@@ -451,14 +446,14 @@ pub(super) fn handle_type_hierarchy_subtypes(
     let mut items = TypeHierarchyItems::new(documents, ws);
     let mut results = Vec::new();
     let mut seen = HashSet::default();
-    for class in &ws.cached_all_classes {
+    for class in ws.scan_decls().classes() {
         let is_child = class.parents.iter().any(|p| {
             let base = p.split('<').next().unwrap_or(p);
             base == class_name
         });
         if !is_child { continue; }
-        if !seen.insert(class.name.clone()) { continue; }
-        if let Some(child_item) = items.item(&class.name) {
+        if !seen.insert(class.name.to_string()) { continue; }
+        if let Some(child_item) = items.item(class.name) {
             results.push(child_item);
         }
     }

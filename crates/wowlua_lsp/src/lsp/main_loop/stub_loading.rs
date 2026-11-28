@@ -322,12 +322,12 @@ pub fn load_precomputed_stubs() -> Result<crate::pre_globals::PrecomputedStubs, 
     // modifier, which should only apply to actual WoW API stubs.
     stubs.pre_globals.stub_symbols_end = stubs.pre_globals.symbols_len();
     stubs.pre_globals.stub_functions_end = stubs.pre_globals.functions_len();
-    stubs.pre_globals.stub_class_names = stubs.stub_classes.iter().map(|c| c.name.clone()).collect();
+    stubs.pre_globals.stub_class_names = stubs.scan_index.classes.iter().map(|c| c.name.clone()).collect();
     stubs.pre_globals.fixup_enum_tables();
     stubs.pre_globals.creates_global_specs =
-        crate::annotations::build_creates_global_map(&stubs.stub_globals);
+        crate::annotations::build_creates_global_map(&stubs.scan_index.annotated);
     stubs.pre_globals.returns_enum_paths =
-        crate::annotations::build_returns_enum_paths(&stubs.stub_globals);
+        crate::annotations::build_returns_enum_paths(&stubs.scan_index.annotated);
     // FrameXML files use the addon namespace pattern internally; clear any
     // stale addon table from the blob so it doesn't leak into user addons.
     stubs.pre_globals.addon_table_idx = None;
@@ -413,16 +413,14 @@ pub fn load_precomputed_stubs_or_exit() -> crate::pre_globals::PrecomputedStubs 
     })
 }
 
-/// Load precomputed stubs blob.
-/// Returns (stub_classes, stub_globals, stub_pre_globals, has_defclass, has_built_name).
-pub(super) fn load_stubs() -> (Vec<ClassDecl>, Vec<ExternalGlobal>, Arc<PreResolvedGlobals>, bool, bool) {
+/// Load precomputed stubs blob: what the workspace scans read of the stub
+/// declarations, and the stub index.
+pub(super) fn load_stubs() -> (StubScanIndex, Arc<PreResolvedGlobals>) {
     let t = std::time::Instant::now();
     let stubs = load_precomputed_stubs_or_exit();
     log::debug!("Loaded precomputed stubs in {:.1?} ({} syms, {} funcs, {} tables)",
         t.elapsed(), stubs.pre_globals.symbols_len(), stubs.pre_globals.functions_len(), stubs.pre_globals.tables_len());
-    let has_defclass = stubs.stub_globals.iter().any(|g| g.defclass.is_some());
-    let has_built_name = stubs.stub_globals.iter().any(|g| g.built_name.is_some());
-    (stubs.stub_classes, stubs.stub_globals, Arc::new(stubs.pre_globals), has_defclass, has_built_name)
+    (stubs.scan_index, Arc::new(stubs.pre_globals))
 }
 
 /// Check if a URI points to a file inside the built-in stubs directory

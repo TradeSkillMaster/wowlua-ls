@@ -6,9 +6,10 @@ use super::{
     default_visibility_for_name,
 };
 use super::annotation_scanning::{
-    ExternalGlobal, ExternalGlobalKind, func_path,
+    ExternalGlobalKind, func_path,
     collect_statements_recursive,
 };
+use super::scan_index::ScanDecls;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 type BuiltFields = (Vec<(String, AnnotationType, Visibility)>, HashMap<String, (u32, u32)>);
@@ -20,33 +21,42 @@ struct BuildsFieldInfo {
     params: Vec<ParamInfo>,
 }
 
-/// Build the `built_name_funcs` map from all globals. Shared between `DefclassContext`
-/// and `BuiltNameContext` to avoid duplicating this logic.
-pub fn build_built_name_map(all_globals: &[ExternalGlobal]) -> HashMap<String, usize> {
-    let mut built_name_funcs: HashMap<String, usize> = HashMap::default();
-    for g in all_globals.iter().filter(|g| g.built_name.is_some()) {
-        let Some(path) = func_path(g) else { continue };
-        built_name_funcs.insert(path, g.built_name.unwrap());
-    }
+/// The `@built-name` class names' positions, keyed by the methods' class: the
+/// classes whose factories (functions returning one) build a named class too.
+fn class_init_built_name(decls: &ScanDecls<'_>) -> HashMap<String, usize> {
     let mut class_init_built_name: HashMap<String, usize> = HashMap::default();
-    for g in all_globals.iter().filter(|g| g.built_name.is_some()) {
-        if matches!(&g.kind, ExternalGlobalKind::Method(_, _, _)) {
-            class_init_built_name.insert(g.name.clone(), g.built_name.unwrap());
+    for g in decls.annotated() {
+        if let Some(idx) = g.built_name
+            && matches!(&g.kind, ExternalGlobalKind::Method(_, _, _))
+        {
+            class_init_built_name.insert(g.name.clone(), idx);
         }
     }
+    class_init_built_name
+}
+
+/// The class a factory returns among `classes`: its first return's.
+fn factory_class<'r>(returns: &'r [AnnotationType], classes: &HashMap<String, usize>) -> Option<&'r str> {
+    match returns.first() {
+        Some(AnnotationType::Simple(name)) if classes.contains_key(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Build the `built_name_funcs` map from all globals. Shared between `DefclassContext`
+/// and `BuiltNameContext` to avoid duplicating this logic.
+pub fn build_built_name_map(decls: &ScanDecls<'_>) -> HashMap<String, usize> {
+    let mut built_name_funcs: HashMap<String, usize> = HashMap::default();
+    for g in decls.annotated() {
+        let Some(idx) = g.built_name else { continue };
+        let Some(path) = func_path(g) else { continue };
+        built_name_funcs.insert(path, idx);
+    }
+    let class_init_built_name = class_init_built_name(decls);
     if !class_init_built_name.is_empty() {
-        for g in all_globals.iter().filter(|g| g.built_name.is_none()) {
-            let returns_class = g.returns.first().and_then(|rt| {
-                if let AnnotationType::Simple(name) = rt {
-                    if class_init_built_name.contains_key(name) { Some(name.clone()) } else { None }
-                } else {
-                    None
-                }
-            });
-            if let Some(schema_class) = returns_class {
-                let param_idx = class_init_built_name[&schema_class];
-                let Some(path) = func_path(g) else { continue };
-                built_name_funcs.entry(path).or_insert(param_idx);
+        for f in decls.returns().filter(|f| !f.built_name) {
+            if let Some(schema_class) = factory_class(f.returns, &class_init_built_name) {
+                built_name_funcs.entry(f.path.into_owned()).or_insert(class_init_built_name[schema_class]);
             }
         }
     }
@@ -63,41 +73,28 @@ pub struct BuiltNameContext {
 }
 
 impl BuiltNameContext {
-    pub fn new(all_globals: &[ExternalGlobal]) -> Self {
+    pub fn new(decls: &ScanDecls<'_>) -> Self {
         let mut func_path_to_schema: HashMap<String, String> = HashMap::default();
-        for g in all_globals.iter().filter(|g| g.built_name.is_some()) {
+        for g in decls.annotated().filter(|g| g.built_name.is_some()) {
             let Some(path) = func_path(g) else { continue };
             func_path_to_schema.insert(path, g.name.clone());
         }
         // Also propagate schema mapping for factory functions that return a schema class
-        let mut class_init_built_name: HashMap<String, usize> = HashMap::default();
-        for g in all_globals.iter().filter(|g| g.built_name.is_some()) {
-            if matches!(&g.kind, ExternalGlobalKind::Method(_, _, _)) {
-                class_init_built_name.insert(g.name.clone(), g.built_name.unwrap());
-            }
-        }
+        let class_init_built_name = class_init_built_name(decls);
         if !class_init_built_name.is_empty() {
-            for g in all_globals.iter().filter(|g| g.built_name.is_none()) {
-                let returns_class = g.returns.first().and_then(|rt| {
-                    if let AnnotationType::Simple(name) = rt {
-                        if class_init_built_name.contains_key(name) { Some(name.clone()) } else { None }
-                    } else {
-                        None
-                    }
-                });
-                if let Some(schema_class) = returns_class {
-                    let Some(path) = func_path(g) else { continue };
-                    func_path_to_schema.entry(path).or_insert(schema_class);
+            for f in decls.returns().filter(|f| !f.built_name) {
+                if let Some(schema_class) = factory_class(f.returns, &class_init_built_name) {
+                    func_path_to_schema.entry(f.path.into_owned()).or_insert_with(|| schema_class.to_string());
                 }
             }
         }
 
-        let built_name_funcs = build_built_name_map(all_globals);
+        let built_name_funcs = build_built_name_map(decls);
 
         let mut builds_field_funcs: HashMap<String, BuildsFieldInfo> = HashMap::default();
-        for g in all_globals.iter().filter(|g| g.builds_field.is_some()) {
+        for g in decls.annotated() {
+            let Some((param_idx, field_type)) = g.builds_field.clone() else { continue };
             let Some(method_path) = func_path(g) else { continue };
-            let (param_idx, field_type) = g.builds_field.clone().unwrap();
             builds_field_funcs.insert(method_path, BuildsFieldInfo {
                 param_idx,
                 field_type,
@@ -107,7 +104,7 @@ impl BuiltNameContext {
         }
 
         let mut schema_built_parent: HashMap<String, String> = HashMap::default();
-        for g in all_globals {
+        for g in decls.annotated() {
             let class_name = match &g.kind {
                 ExternalGlobalKind::Method(_, _, _) => &g.name,
                 _ => continue,
@@ -131,8 +128,8 @@ impl BuiltNameContext {
 /// Scan a file for calls to functions with `@built-name`, extracting the class name
 /// from the specified string literal argument. Returns empty `ClassDecl` entries so the
 /// name is registered in `PreResolvedGlobals` for cross-file annotation resolution.
-pub fn scan_built_name_calls(root: SyntaxNode<'_>, all_globals: &[ExternalGlobal], implicit_protected_prefix: bool) -> Vec<ClassDecl> {
-    let ctx = BuiltNameContext::new(all_globals);
+pub fn scan_built_name_calls(root: SyntaxNode<'_>, decls: &ScanDecls<'_>, implicit_protected_prefix: bool) -> Vec<ClassDecl> {
+    let ctx = BuiltNameContext::new(decls);
     scan_built_name_calls_with_context(root, &ctx, implicit_protected_prefix)
 }
 
@@ -407,6 +404,7 @@ pub fn scan_built_name_calls_with_context(root: SyntaxNode<'_>, ctx: &BuiltNameC
 mod tests {
     use crate::annotations::{AnnotationType, ParamInfo};
     use crate::annotations::annotation_scanning::{ExternalGlobal, ExternalGlobalKind};
+    use crate::annotations::{ScanDecls, StubScanIndex};
     use crate::syntax::SyntaxNode;
     use super::scan_built_name_calls;
 
@@ -439,14 +437,16 @@ mod tests {
         add_required.returns = vec![AnnotationType::Simple("Schema".into())];
 
         let globals = vec![create_method, add_optional, add_required];
+        let stubs = StubScanIndex::default();
+        let decls = ScanDecls::new(&stubs, &globals, std::iter::empty());
 
         let tree_a = parse_tree(r#"local tbl = Schema:Create("MyState"):AddOptionalField("name")"#);
         let root_a = SyntaxNode::new_root(&tree_a);
-        let result_a = scan_built_name_calls(root_a, &globals, false);
+        let result_a = scan_built_name_calls(root_a, &decls, false);
 
         let tree_b = parse_tree(r#"local tbl = Schema:Create("MyState"):AddRequiredField("name")"#);
         let root_b = SyntaxNode::new_root(&tree_b);
-        let result_b = scan_built_name_calls(root_b, &globals, false);
+        let result_b = scan_built_name_calls(root_b, &decls, false);
 
         assert_eq!(result_a.len(), 1, "should discover MyState from chain A");
         assert_eq!(result_b.len(), 1, "should discover MyState from chain B");

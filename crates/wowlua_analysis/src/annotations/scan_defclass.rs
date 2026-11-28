@@ -7,11 +7,12 @@ use super::{
     default_visibility_for_name, extract_table_literal_fields,
 };
 use super::annotation_scanning::{
-    ExternalGlobal, GeneratesEventsSpec, func_path,
+    GeneratesEventsSpec, func_path,
     extract_type_annotations_for_assign, AssignTargetTypes,
     collect_statements_recursive,
 };
 use super::scan_built_name::build_built_name_map;
+use super::scan_index::ScanDecls;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 struct DefclassFuncInfo {
@@ -62,18 +63,18 @@ pub struct DefclassContext {
 }
 
 impl DefclassContext {
-    pub fn new(all_globals: &[ExternalGlobal], all_classes: &[ClassDecl]) -> Self {
+    pub fn new(decls: &ScanDecls<'_>) -> Self {
         // Build map of class name → index signature type from @field [string] Type
-        let class_index_sigs: HashMap<&str, &AnnotationType> = all_classes.iter()
+        let class_index_sigs: HashMap<&str, &AnnotationType> = decls.classes()
             .filter_map(|c| {
                 c.fields.iter()
                     .find(|(name, _, _)| name == "[string]" || name == "[number]")
-                    .map(|(_, typ, _)| (c.name.as_str(), typ))
+                    .map(|(_, typ, _)| (c.name, typ))
             })
             .collect();
 
         let mut defclass_funcs: HashMap<String, DefclassFuncInfo> = HashMap::default();
-        for g in all_globals.iter().filter(|g| g.defclass.is_some()) {
+        for g in decls.annotated().filter(|g| g.defclass.is_some()) {
             let Some(fp) = func_path(g) else { continue };
             let defclass_name = g.defclass.as_ref().unwrap();
             let parents: Vec<String> = g.generics.iter()
@@ -138,8 +139,8 @@ impl DefclassContext {
         }
 
         let mut constructor_names: HashSet<String> = HashSet::default();
-        for class in all_classes {
-            for cname in &class.constructor_methods {
+        for class in decls.classes() {
+            for cname in class.constructor_methods {
                 constructor_names.insert(cname.clone());
             }
         }
@@ -149,44 +150,41 @@ impl DefclassContext {
             HashMap::default()
         } else {
             let mut map: HashMap<String, Vec<AnnotationType>> = HashMap::default();
-            for g in all_globals {
-                let Some(path) = func_path(g) else { continue };
-                if !g.returns.is_empty() {
-                    map.insert(path, g.returns.clone());
-                }
+            for f in decls.returns() {
+                map.insert(f.path.into_owned(), f.returns.to_vec());
             }
             map
         };
 
-        let built_name_funcs = build_built_name_map(all_globals);
+        let built_name_funcs = build_built_name_map(decls);
 
         // Build class field type map from existing class declarations for resolving
         // ClassName._field:Method() patterns (e.g. BaseFrame._STATE_SCHEMA:Extend())
         let mut class_field_types: HashMap<String, HashMap<String, AnnotationType>> = HashMap::default();
         let mut class_parents: HashMap<String, Vec<String>> = HashMap::default();
-        for class in all_classes {
-            for (field_name, field_type, _) in &class.fields {
+        for class in decls.classes() {
+            for (field_name, field_type, _) in class.fields {
                 if !matches!(field_type, AnnotationType::Simple(s) if s == "any") {
-                    class_field_types.entry(class.name.clone())
+                    class_field_types.entry(class.name.to_string())
                         .or_default()
                         .insert(field_name.clone(), field_type.clone());
                 }
             }
             if !class.parents.is_empty() {
-                class_parents.entry(class.name.clone()).or_default().extend(class.parents.iter().cloned());
+                class_parents.entry(class.name.to_string()).or_default().extend(class.parents.iter().cloned());
             }
         }
 
         // `@generates-events` methods, keyed by leaf method name so any receiver
         // class that inherits the method (e.g. a CallbackRegistryMixin subclass)
         // matches at the call site `Receiver:GenerateCallbackEvents({...})`.
-        let class_names: HashSet<String> = if all_globals.iter().any(|g| g.generates_events.is_some()) {
-            all_classes.iter().map(|c| c.name.clone()).collect()
+        let class_names: HashSet<String> = if decls.annotated().any(|g| g.generates_events.is_some()) {
+            decls.class_names()
         } else {
             HashSet::default()
         };
 
-        let generates_events = super::scan_callback::build_generates_events_methods(all_globals);
+        let generates_events = super::scan_callback::build_generates_events_methods_iter(decls.annotated());
 
         Self { defclass_funcs, constructor_names, global_returns, built_name_funcs, class_field_types, class_parents, generates_events, class_names }
     }
@@ -290,9 +288,9 @@ pub fn file_string_locals(block: &Block<'_>) -> HashMap<String, String> {
 
 /// Scan for `local X = Y.func("ClassName")` calls where `Y.func` has `@defclass`.
 /// Returns ClassDecl entries for discovered classes, with parent info from generic constraints.
-/// `all_globals` should contain globals from ALL scanned files (not just this file).
-pub fn scan_defclass_calls(root: SyntaxNode<'_>, all_globals: &[ExternalGlobal], all_classes: &[ClassDecl], implicit_protected_prefix: bool, addon_name: Option<&str>) -> Vec<ClassDecl> {
-    let ctx = DefclassContext::new(all_globals, all_classes);
+/// `decls` should hold the declarations of ALL scanned files (not just this file).
+pub fn scan_defclass_calls(root: SyntaxNode<'_>, decls: &ScanDecls<'_>, implicit_protected_prefix: bool, addon_name: Option<&str>) -> Vec<ClassDecl> {
+    let ctx = DefclassContext::new(decls);
     scan_defclass_calls_with_context(root, &ctx, implicit_protected_prefix, addon_name)
 }
 
@@ -1304,10 +1302,15 @@ fn extract_self_fields_inner(block: Block<'_>, fields: &mut Vec<SelfFieldEntry>,
 
 #[cfg(test)]
 mod tests {
-    use super::scan_defclass_calls;
-    use crate::annotations::{AnnotationType, ClassDecl, ParamInfo};
+    use crate::annotations::{AnnotationType, ClassDecl, ParamInfo, ScanDecls, StubScanIndex};
     use crate::annotations::annotation_scanning::{ExternalGlobal, ExternalGlobalKind};
     use crate::syntax::SyntaxNode;
+
+    /// The classes `root`'s `@defclass` calls declare against `globals` and `classes`.
+    fn scan_defclass_calls(root: SyntaxNode<'_>, globals: &[ExternalGlobal], classes: &[ClassDecl], implicit_protected_prefix: bool, addon_name: Option<&str>) -> Vec<ClassDecl> {
+        let stubs = StubScanIndex::default();
+        super::scan_defclass_calls(root, &ScanDecls::new(&stubs, globals, classes), implicit_protected_prefix, addon_name)
+    }
 
     fn make_defclass_global() -> ExternalGlobal {
         let mut g = ExternalGlobal::for_test("DefineClass", ExternalGlobalKind::Function);

@@ -32,16 +32,23 @@ impl PendingEditMap {
 /// Used to tell the self-field scan which fields are already declared. A
 /// constructor's function entry isn't: a `self` write types it (see
 /// [`add_self_field`]).
-pub(super) fn collect_typed_field_names<'a>(classes: impl Iterator<Item = &'a ClassDecl>) -> HashSet<(String, String)> {
+pub(super) fn collect_typed_field_names<'a>(classes: impl Iterator<Item = ClassView<'a>>) -> HashSet<(String, String)> {
     let mut names = HashSet::default();
     for class in classes {
-        for (field_name, _, _) in &class.fields {
+        for (field_name, _, _) in class.fields {
             if !class.ctor_function_entries.contains(field_name) {
-                names.insert((class.name.clone(), field_name.clone()));
+                names.insert((class.name.to_string(), field_name.clone()));
             }
         }
     }
     names
+}
+
+/// Every file's entries, in one vector of exactly their number.
+fn flatten_cloned<T: Clone>(per_file: &HashMap<PathBuf, Vec<T>>) -> Vec<T> {
+    let mut all = Vec::with_capacity(per_file.values().map(Vec::len).sum());
+    all.extend(per_file.values().flatten().cloned());
+    all
 }
 
 /// Add the self-field `tsf`, written in `path`, to its class `decl`: as a new
@@ -107,7 +114,7 @@ pub(super) fn merge_self_field_results(
 /// `scan_built_name_calls`, so there's nothing to merge.
 pub(super) fn merge_defclass_into_overlays(
     mut ws_classes: Vec<ClassDecl>,
-    stub_classes: &[ClassDecl],
+    stub_classes: &[StubClass],
     defclass_decls: Vec<&ClassDecl>,
 ) -> Vec<ClassDecl> {
     let class_names: HashSet<String> = stub_classes.iter().map(|c| c.name.clone())
@@ -203,39 +210,32 @@ impl PreGlobalsInputs {
 }
 
 impl WorkspaceState {
-    /// Seed the stub prefix of the merged caches. The only way to set it: the two
-    /// lengths and their vectors must agree, and `rebuild_caches` keeps the prefix
-    /// intact by truncating back to it.
-    pub(super) fn set_stubs(&mut self, globals: Vec<ExternalGlobal>, classes: Vec<ClassDecl>) {
-        self.stub_globals_len = globals.len();
-        self.stub_classes_len = classes.len();
-        self.cached_all_globals = globals;
-        self.cached_all_classes = classes;
+    /// The declarations the workspace scans read: the stubs' and every workspace
+    /// file's, as of the last [`Self::rebuild_caches`].
+    pub(super) fn scan_decls(&self) -> ScanDecls<'_> {
+        ScanDecls::new(&self.stub_scan, &self.cached_ws_globals, &self.cached_ws_classes)
     }
 
-    /// The built-in stub globals: the prefix of `cached_all_globals`.
-    pub(super) fn stub_globals(&self) -> &[ExternalGlobal] {
-        debug_assert!(self.cached_all_globals.len() >= self.stub_globals_len);
-        &self.cached_all_globals[..self.stub_globals_len]
+    /// Changed declaration names expanded to every declaration whose resolved
+    /// types could shift with them (see [`expand_affected_names`]).
+    pub(super) fn affected_names(&self, changed: HashSet<String>) -> HashSet<String> {
+        let rev = crate::annotations::reverse_dependencies(
+            &self.cached_ws_classes,
+            self.ws_file_aliases.values().flatten(),
+            &self.cached_ws_globals,
+        );
+        expand_affected_names(changed, &rev, &self.stub_scan.referrers)
     }
 
-    /// The built-in stub classes: the prefix of `cached_all_classes`.
-    pub(super) fn stub_classes(&self) -> &[ClassDecl] {
-        debug_assert!(self.cached_all_classes.len() >= self.stub_classes_len);
-        &self.cached_all_classes[..self.stub_classes_len]
-    }
-
-    /// Rebuild the cached merged globals/classes vectors from stubs + workspace data.
-    /// Call this whenever ws_file_globals or ws_file_classes change.
+    /// Rebuild the cached workspace globals/classes vectors and what's derived from
+    /// them and the stubs. Call this whenever ws_file_globals or ws_file_classes change.
     pub(super) fn rebuild_caches(&mut self) {
-        self.cached_all_globals.truncate(self.stub_globals_len);
-        self.cached_all_globals.extend(self.ws_file_globals.values().flatten().cloned());
-        self.cached_all_classes.truncate(self.stub_classes_len);
-        self.cached_all_classes.extend(self.ws_file_classes.values().flatten().cloned());
-        self.cached_needs_defclass = self.stubs_have_defclass
-            || self.ws_file_globals.values().flatten().any(|g| g.defclass.is_some());
-        self.cached_needs_built_name = self.stubs_have_built_name
-            || self.ws_file_globals.values().flatten().any(|g| g.built_name.is_some());
+        self.cached_ws_globals = flatten_cloned(&self.ws_file_globals);
+        self.cached_ws_classes = flatten_cloned(&self.ws_file_classes);
+        // By field, so the caches below can be stored while it's read.
+        let decls = ScanDecls::new(&self.stub_scan, &self.cached_ws_globals, &self.cached_ws_classes);
+        let mut needs_defclass = decls.annotated().any(|g| g.defclass.is_some());
+        let needs_built_name = decls.annotated().any(|g| g.built_name.is_some());
 
         // Extract unique function names for quick text-contains checks.
         // Use just the leaf method name (e.g. "DefineClass" from "Environment.DefineClass").
@@ -254,7 +254,7 @@ impl WorkspaceState {
         // the defclass func-name set (for the rebuild text-contains gate) and force
         // `cached_needs_defclass` so the scan runs.
         let mut has_generates_events = false;
-        for g in &self.cached_all_globals {
+        for g in decls.annotated() {
             if g.defclass.is_some() && let Some(leaf) = leaf_name(g) {
                 defclass_names.insert(leaf);
             }
@@ -274,26 +274,28 @@ impl WorkspaceState {
         // Propagate: include wrapper functions whose return type is a class that has
         // a @built-name method. This mirrors the propagation in scan_built_name_calls().
         if !class_with_built_name_method.is_empty() {
-            for g in self.cached_all_globals.iter().filter(|g| g.built_name.is_none()) {
-                let is_wrapper = g.returns.first().is_some_and(|rt| {
+            for f in decls.returns().filter(|f| !f.built_name) {
+                let is_wrapper = f.returns.first().is_some_and(|rt| {
                     if let AnnotationType::Simple(name) = rt {
                         class_with_built_name_method.contains(name)
                     } else {
                         false
                     }
                 });
-                if is_wrapper && let Some(leaf) = leaf_name(g) {
-                    built_name_names.insert(leaf);
+                if is_wrapper {
+                    built_name_names.insert(f.leaf.to_string());
                 }
             }
         }
         if has_generates_events {
-            self.cached_needs_defclass = true;
+            needs_defclass = true;
         }
         // Spec map for the incremental callback-registry re-scan (avoids rebuilding
         // it from all globals on every keystroke).
         self.cached_generates_events_methods =
-            crate::annotations::build_generates_events_methods(&self.cached_all_globals);
+            crate::annotations::build_generates_events_methods_iter(decls.annotated());
+        self.cached_needs_defclass = needs_defclass;
+        self.cached_needs_built_name = needs_built_name;
         self.cached_defclass_func_names = defclass_names.into_iter().collect();
         self.cached_built_name_func_names = built_name_names.into_iter().collect();
         self.cached_callable_classes = self.ws_file_callable_classes.values().flatten().cloned().collect();
@@ -321,7 +323,7 @@ impl WorkspaceState {
         let defclass_decls: Vec<&ClassDecl> = self.ws_file_defclasses.values().flatten()
             .chain(xml_overlay_classes.iter())
             .collect();
-        let mut ws_classes = merge_defclass_into_overlays(ws_classes_input, self.stub_classes(), defclass_decls);
+        let mut ws_classes = merge_defclass_into_overlays(ws_classes_input, &self.stub_scan.classes, defclass_decls);
 
         // Merge self-field scan results into classes and globals.
         // Typed + bare self-fields are added to ClassDecl.fields; funcall self-fields
@@ -366,7 +368,7 @@ impl WorkspaceState {
             callable_classes: self.cached_callable_classes.clone(),
             callback_registries: self.ws_file_callback_registries.values().flatten().cloned().collect(),
             string_consts: self.ws_file_string_consts.values().flatten().cloned().collect(),
-            callback_consumers: self.cached_all_globals.iter()
+            callback_consumers: self.scan_decls().annotated()
                 .filter(|g| g.callback_event_arg.is_some())
                 .cloned()
                 .collect(),
@@ -494,11 +496,8 @@ impl WorkspaceState {
             roots,
             root,
             configs: Arc::new(crate::config::ProjectConfigs::default()),
-            stub_globals_len: 0,
-            stub_classes_len: 0,
+            stub_scan: StubScanIndex::default(),
             stub_pre_globals: Arc::new(PreResolvedGlobals::empty()),
-            stubs_have_defclass: false,
-            stubs_have_built_name: false,
             ws_file_globals: HashMap::default(),
             ws_file_classes: HashMap::default(),
             ws_file_aliases: HashMap::default(),
@@ -511,8 +510,8 @@ impl WorkspaceState {
             ws_file_scanned_buffers: HashMap::default(),
             pre_globals: Arc::new(PreResolvedGlobals::empty()),
             document_overrides: Arc::default(),
-            cached_all_globals: Vec::new(),
-            cached_all_classes: Vec::new(),
+            cached_ws_globals: Vec::new(),
+            cached_ws_classes: Vec::new(),
             cached_needs_defclass: false,
             cached_needs_built_name: false,
             cached_defclass_func_names: Vec::new(),

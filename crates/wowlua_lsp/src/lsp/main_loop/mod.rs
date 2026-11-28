@@ -38,7 +38,8 @@ pub(super) use lsp_types::{PositionEncodingKind, TextDocumentSyncCapability, Tex
 
 pub(super) use lsp_server::{Connection, ExtractError, Message, Notification, Request, RequestId, Response};
 
-pub(super) use crate::annotations::{AnnotationType, ExternalGlobal, ExternalGlobalKind, ClassDecl, AliasDecl, EventDecl, ScanResult, DiagnosticSuppression, TypedSelfField, scan_all_annotations, scan_diagnostic_directives, scan_built_name_calls, DefclassContext, BuiltNameContext, scan_defclass_calls_with_context, scan_built_name_calls_with_context};
+pub(super) use crate::annotations::{AnnotationType, ExternalGlobal, ExternalGlobalKind, ClassDecl, AliasDecl, EventDecl, ScanResult, DiagnosticSuppression, TypedSelfField, scan_all_annotations, scan_diagnostic_directives, scan_built_name_calls, DefclassContext, BuiltNameContext, scan_defclass_calls_with_context, scan_built_name_calls_with_context, StubScanIndex, ScanDecls, ClassView};
+pub(super) use crate::annotations::scan_index::StubClass;
 pub(super) use crate::types::{DefinitionResult, DocumentSymbolKind, InlayHintConfig, InlayHintKindTag, SymbolIdentifier, SymbolIndex, ValueType};
 pub(super) use crate::pre_globals::PreResolvedGlobals;
 pub(super) use crate::analysis::{Analysis, AnalysisConfig, AnalysisResult};
@@ -342,17 +343,12 @@ struct WorkspaceState {
     // during full scans (init / config reload) by building a fresh value and
     // swapping in a new Arc.
     configs: Arc<crate::config::ProjectConfigs>,
-    /// Length of the built-in stub prefix of `cached_all_globals` /
-    /// `cached_all_classes` (see `stub_globals()` / `stub_classes()`). The stub
-    /// declarations are held only there, not in a separate copy.
-    stub_globals_len: usize,
-    stub_classes_len: usize,
+    /// What the workspace scans read of the built-in stub declarations, which
+    /// aren't kept (see [`ScanDecls`]).
+    stub_scan: StubScanIndex,
     /// Cached stubs-only PreResolvedGlobals, built once at startup.
     /// Used as the base for incremental workspace rebuilds.
     stub_pre_globals: Arc<PreResolvedGlobals>,
-    /// Cached flags: whether stubs have @defclass or @built-name globals
-    stubs_have_defclass: bool,
-    stubs_have_built_name: bool,
     ws_file_globals: HashMap<PathBuf, Vec<ExternalGlobal>>,
     ws_file_classes: HashMap<PathBuf, Vec<ClassDecl>>,
     ws_file_aliases: HashMap<PathBuf, Vec<AliasDecl>>,
@@ -376,12 +372,11 @@ struct WorkspaceState {
     /// Outlives each rebuilt `pre_globals`, which shares it so cross-file
     /// harvests read open files from here instead of disk.
     document_overrides: Arc<std::sync::RwLock<HashMap<PathBuf, String>>>,
-    /// Cached merged stubs + workspace globals (avoids ~100K clones per keystroke):
-    /// the stub globals, then every workspace file's. Only the workspace suffix is
-    /// rebuilt, and only when a file's exported globals actually change.
-    cached_all_globals: Vec<ExternalGlobal>,
-    /// Cached merged stubs + workspace classes, laid out like `cached_all_globals`.
-    cached_all_classes: Vec<ClassDecl>,
+    /// Every workspace file's globals, rebuilt only when a file's exported globals
+    /// actually change.
+    cached_ws_globals: Vec<ExternalGlobal>,
+    /// Every workspace file's classes, rebuilt like `cached_ws_globals`.
+    cached_ws_classes: Vec<ClassDecl>,
     /// Cached: whether any globals have @defclass
     cached_needs_defclass: bool,
     /// Cached: whether any globals have @built-name
@@ -1032,7 +1027,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     };
 
     // Join stubs (should be done or nearly done — Pass 1 overlapped with stubs load)
-    let (stub_classes, stub_globals, stub_pre_globals, stubs_have_defclass, stubs_have_built_name) =
+    let (stub_scan, stub_pre_globals) =
         stubs_handle.join().expect("stubs loading thread panicked (note: stubs errors call process::exit, so this indicates an unexpected panic)");
     // From here until startup ends, freed memory goes straight back to the OS (see
     // `memory`), starting with what the stub decode and pass 1 left.
@@ -1040,9 +1035,8 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     memory::purge_promptly(true);
 
     // Complete workspace scan: process results + Pass 2 (defclass/built-name, needs stubs)
-    let creates_global_specs = crate::annotations::build_creates_global_map(&stub_globals);
     let scan_result = if let Some(pass1) = scan_pass1 {
-        complete_directory_scan(pass1, &stub_classes, &stub_globals, &creates_global_specs, &configs)
+        complete_directory_scan(pass1, &stub_scan, stub_pre_globals.creates_global_specs(), &configs)
     } else {
         DirectoryScanResult::default()
     };
@@ -1068,11 +1062,8 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         root: workspace_root,
         roots: workspace_roots,
         configs: Arc::new(configs),
-        stub_globals_len: 0,
-        stub_classes_len: 0,
+        stub_scan,
         stub_pre_globals,
-        stubs_have_defclass,
-        stubs_have_built_name,
         ws_file_globals: scan_result.file_globals,
         ws_file_classes: scan_result.file_classes,
         ws_file_aliases: scan_result.file_aliases,
@@ -1087,8 +1078,8 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         ws_file_dynamic_prefixes: scan_result.file_dynamic_prefixes,
         pre_globals: Arc::new(PreResolvedGlobals::empty()),
         document_overrides: Arc::default(),
-        cached_all_globals: Vec::new(),
-        cached_all_classes: Vec::new(),
+        cached_ws_globals: Vec::new(),
+        cached_ws_classes: Vec::new(),
         cached_needs_defclass: false,
         cached_needs_built_name: false,
         cached_defclass_func_names: Vec::new(),
@@ -1119,7 +1110,6 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         config_notices: ConfigNotices::default(),
         file_watcher,
     };
-    ws.set_stubs(stub_globals, stub_classes);
     let plugin_paths = ws.configs.all_plugins();
     if !plugin_paths.is_empty() {
         ws.plugin_engine = Some(crate::plugins::PluginEngine::new(&plugin_paths));
@@ -1455,12 +1445,7 @@ fn main_loop(
                 if !ws.warm_in_flight {
                     let affected: Option<HashSet<String>> = match &scope {
                         RebuildScope::Incremental(names) if !names.is_empty() => {
-                            let rev = build_reverse_dep_graph(
-                                ws.cached_all_classes.iter(),
-                                ws.ws_file_aliases.values().flatten(),
-                                ws.cached_all_globals.iter(),
-                            );
-                            Some(expand_affected_names(names.clone(), &rev))
+                            Some(ws.affected_names(names.clone()))
                         }
                         _ => None,
                     };
@@ -2013,12 +1998,7 @@ fn main_loop(
                     // treated as "unknown") warms every file.
                     let affected: Option<HashSet<String>> = match &warm_scope {
                         RebuildScope::Incremental(names) if !names.is_empty() => {
-                            let rev = build_reverse_dep_graph(
-                                ws.cached_all_classes.iter(),
-                                ws.ws_file_aliases.values().flatten(),
-                                ws.cached_all_globals.iter(),
-                            );
-                            Some(expand_affected_names(names.clone(), &rev))
+                            Some(ws.affected_names(names.clone()))
                         }
                         _ => None,
                     };
@@ -2647,7 +2627,7 @@ mod tests {
         let Ok(stubs) = load_precomputed_stubs() else { return };
         let mut ws = WorkspaceState::for_test(None);
         ws.pre_globals = Arc::new(stubs.pre_globals);
-        ws.set_stubs(stubs.stub_globals, stubs.stub_classes);
+        ws.stub_scan = stubs.scan_index;
 
         let item = build_type_hierarchy_item_for_class("Frame", &HashMap::default(), &ws)
             .expect("the built-in Frame class must yield a type hierarchy item");
@@ -2665,7 +2645,7 @@ mod tests {
         let Ok(stubs) = load_precomputed_stubs() else { return };
         let mut ws = WorkspaceState::for_test(None);
         ws.pre_globals = Arc::new(stubs.pre_globals);
-        ws.set_stubs(stubs.stub_globals, stubs.stub_classes);
+        ws.stub_scan = stubs.scan_index;
 
         let uri = lsp_types::Uri::from_str("file:///tmp/wowlua-hover-links-test/Frame.lua").unwrap();
         for (class, text) in [
@@ -2703,7 +2683,7 @@ mod tests {
         let Ok(stubs) = load_precomputed_stubs() else { return };
         let mut ws = WorkspaceState::for_test(None);
         ws.pre_globals = Arc::new(stubs.pre_globals);
-        ws.set_stubs(stubs.stub_globals, stubs.stub_classes);
+        ws.stub_scan = stubs.scan_index;
 
         let uri = lsp_types::Uri::from_str("file:///tmp/wowlua-call-hierarchy-test/Caller.lua").unwrap();
         let text = "local function Helper()\n  return 1\nend\n\nlocal function Build()\n  Helper()\n  return CreateFrame(\"Frame\")\nend\n";
@@ -3026,8 +3006,7 @@ mod tests {
         wrapper.returns = vec![AnnotationType::Simple("SchemaClass".to_string())];
 
         let mut ws = WorkspaceState::for_test(None);
-        ws.set_stubs(vec![init_method, wrapper], Vec::new());
-        ws.stubs_have_built_name = true;
+        ws.stub_scan = StubScanIndex::new(&[init_method, wrapper], &[]);
         ws.rebuild_caches();
 
         // Must include both the direct method name AND the wrapper function name
@@ -3602,14 +3581,14 @@ mod tests {
             ..empty_class("C")
         };
         let classes = [class_a, class_b, class_c];
-        let rev = build_reverse_dep_graph(classes.iter(), std::iter::empty(), std::iter::empty());
+        let rev = crate::annotations::reverse_dependencies(classes.iter(), std::iter::empty(), std::iter::empty());
 
         // Edges: A -> {B}, B -> {C}.
         assert!(rev.get("A").unwrap().contains("B"));
         assert!(rev.get("B").unwrap().contains("C"));
 
         let seed: HashSet<String> = ["A".to_string()].into_iter().collect();
-        let affected = expand_affected_names(seed, &rev);
+        let affected = expand_affected_names(seed, &rev, &crate::annotations::Referrers::default());
         assert!(affected.contains("A"));
         assert!(affected.contains("B"));
         assert!(affected.contains("C"));
@@ -3622,11 +3601,11 @@ mod tests {
         // mark `Handle` affected.
         let widget = empty_class("Widget");
         let handle = alias_decl("Handle", AnnotationType::Simple("Widget".to_string()));
-        let rev = build_reverse_dep_graph(std::iter::once(&widget), std::iter::once(&handle), std::iter::empty());
+        let rev = crate::annotations::reverse_dependencies(std::iter::once(&widget), std::iter::once(&handle), std::iter::empty());
         assert!(rev.get("Widget").unwrap().contains("Handle"));
 
         let seed: HashSet<String> = ["Widget".to_string()].into_iter().collect();
-        let affected = expand_affected_names(seed, &rev);
+        let affected = expand_affected_names(seed, &rev, &crate::annotations::Referrers::default());
         assert!(affected.contains("Widget"));
         assert!(affected.contains("Handle"));
     }
@@ -3640,7 +3619,7 @@ mod tests {
         let widget = empty_class("Widget");
         let mut get_widget = ext_global("GetWidget");
         get_widget.returns = vec![AnnotationType::Simple("Widget".to_string())];
-        let rev = build_reverse_dep_graph(
+        let rev = crate::annotations::reverse_dependencies(
             std::iter::once(&widget),
             std::iter::empty(),
             std::iter::once(&get_widget),
@@ -3648,9 +3627,109 @@ mod tests {
         assert!(rev.get("Widget").unwrap().contains("GetWidget"));
 
         let seed: HashSet<String> = ["Widget".to_string()].into_iter().collect();
-        let affected = expand_affected_names(seed, &rev);
+        let affected = expand_affected_names(seed, &rev, &crate::annotations::Referrers::default());
         assert!(affected.contains("Widget"));
         assert!(affected.contains("GetWidget"));
+    }
+
+    /// A change to a workspace declaration reaches the declarations depending on
+    /// it through the stubs: a workspace `@class` extending a built-in class
+    /// affects the stub classes deriving from it, and workspace globals returning
+    /// those.
+    #[test]
+    fn reverse_dep_closure_through_stub_declarations() {
+        let check_button = ClassDecl { parents: vec!["Button".to_string()], ..empty_class("CheckButton") };
+        let button = ClassDecl { parents: vec!["Frame".to_string()], ..empty_class("Button") };
+        let mut ws = WorkspaceState::for_test(None);
+        ws.stub_scan = StubScanIndex::new(&[], &[button, check_button]);
+        let mut make = ext_global("MakeCheck");
+        make.returns = vec![AnnotationType::Simple("CheckButton".to_string())];
+        ws.ws_file_globals.insert(PathBuf::from("/p/a.lua"), vec![make]);
+        ws.rebuild_caches();
+
+        let affected = ws.affected_names(["Frame".to_string()].into_iter().collect());
+        for name in ["Frame", "Button", "CheckButton", "MakeCheck"] {
+            assert!(affected.contains(name), "{name} is affected: {affected:?}");
+        }
+        assert_eq!(affected.len(), 4, "{affected:?}");
+    }
+
+    /// The workspace scans read the stubs through their index as they read the
+    /// stubs' declarations: every scan of a workspace against the index of some
+    /// files' declarations finds what it finds against those declarations, listed
+    /// before the workspace's own (the order the language server once held them
+    /// in). The cross-file fixture's library files stand in for the stubs.
+    #[test]
+    fn stub_scan_index_reads_as_the_stub_declarations() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/crossfile");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "lua"))
+            .collect();
+        paths.sort();
+        let (lib, user): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.contains("lib") || name.contains("defs")
+        });
+        let none = StubScanIndex::default();
+        let creates = crate::annotations::CreatesGlobalMap::default();
+        let stubs = scan_paths_with_overrides(&lib, &HashSet::default(), None, &none, &creates);
+        let own = scan_paths_with_overrides(&user, &HashSet::default(), None, &none, &creates);
+        let index = StubScanIndex::new(&stubs.globals, &stubs.classes);
+        let split = ScanDecls::new(&index, &own.globals, &own.classes);
+        let joined = ScanDecls::new(&none, stubs.globals.iter().chain(&own.globals), stubs.classes.iter().chain(&own.classes));
+
+        // What the views list, in order.
+        let annotated = |d: &ScanDecls| d.annotated().map(|g| format!("{g:?}")).collect::<Vec<_>>();
+        assert_eq!(annotated(&split), annotated(&joined));
+        let returns = |d: &ScanDecls| d.returns()
+            .map(|f| (f.path.into_owned(), f.leaf.to_string(), f.returns.to_vec(), f.built_name))
+            .collect::<Vec<_>>();
+        assert_eq!(returns(&split), returns(&joined));
+        let classes = |d: &ScanDecls| d.classes()
+            .map(|c| (c.name.to_string(), c.parents.to_vec(), c.fields.to_vec(), c.constructor_methods.to_vec(), c.ctor_function_entries.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(classes(&split), classes(&joined));
+        assert_eq!(collect_typed_field_names(split.classes()), collect_typed_field_names(joined.classes()));
+
+        // What the call scans find in each file.
+        let (split_defclass, joined_defclass) = (DefclassContext::new(&split), DefclassContext::new(&joined));
+        let (split_built, joined_built) = (BuiltNameContext::new(&split), BuiltNameContext::new(&joined));
+        let mut found = 0;
+        for path in &paths {
+            let text = std::fs::read_to_string(path).unwrap();
+            let tree = crate::syntax::parser::parse(&text);
+            let root = crate::syntax::SyntaxNode::new_root(&tree);
+            let defclasses = scan_defclass_calls_with_context(root, &split_defclass, false, None);
+            assert_eq!(defclasses, scan_defclass_calls_with_context(root, &joined_defclass, false, None), "{}", path.display());
+            let built = scan_built_name_calls_with_context(root, &split_built, false);
+            assert_eq!(built, scan_built_name_calls_with_context(root, &joined_built, false), "{}", path.display());
+            found += defclasses.len() + built.len();
+        }
+        assert!(found > 20, "the fixture exercises the call scans: {found} classes found");
+
+        // The reverse-dependency graph: the index's edges joined with the workspace's.
+        let joined_rev = crate::annotations::reverse_dependencies(
+            stubs.classes.iter().chain(&own.classes), std::iter::empty(), stubs.globals.iter().chain(&own.globals),
+        );
+        let own_rev = crate::annotations::reverse_dependencies(&own.classes, std::iter::empty(), &own.globals);
+        for (name, referrers) in &joined_rev {
+            let split_referrers: HashSet<&str> = own_rev.get(name).into_iter().flatten().map(String::as_str)
+                .chain(index.referrers.of(name))
+                .collect();
+            assert_eq!(split_referrers, referrers.iter().map(String::as_str).collect::<HashSet<_>>(), "{name}");
+        }
+
+        // Type hierarchy reads each stub class's first recorded declaration.
+        let sites = index.class_sites();
+        for class in &stubs.classes {
+            if let (Some(path), Some((start, end))) = (&class.def_path, class.def_range) {
+                let first = stubs.classes.iter().find(|c| c.name == class.name && c.def_path.is_some() && c.def_range.is_some()).unwrap();
+                if std::ptr::eq(first, class) {
+                    assert_eq!(sites.get(class.name.as_str()), Some(&(path.as_path(), start, end)), "{}", class.name);
+                }
+            }
+        }
     }
 
     #[test]

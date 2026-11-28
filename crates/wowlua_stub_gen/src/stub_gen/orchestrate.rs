@@ -776,7 +776,7 @@ pub fn regenerate_stubs() {
     let mut paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
 
     phase!("write generated stubs + enum/constants merge");
-    let scan_result = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &[], &[], &crate::annotations::CreatesGlobalMap::default());
+    let scan_result = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &crate::annotations::StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default());
     note_unreadable_stubs(&scan_result.unreadable, &mut source_errors);
     let (mut classes, mut aliases, mut globals, stub_events) =
         (scan_result.classes, scan_result.aliases, scan_result.globals, scan_result.events);
@@ -857,7 +857,7 @@ pub fn regenerate_stubs() {
         log::info!("Re-scanning stubs with inferred returns (pass 2)...");
         paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
 
-        let scan_result2 = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &[], &[], &crate::annotations::CreatesGlobalMap::default());
+        let scan_result2 = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &crate::annotations::StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default());
         note_unreadable_stubs(&scan_result2.unreadable, &mut source_errors);
         let (classes2, aliases2, globals2, stub_events2) =
             (scan_result2.classes, scan_result2.aliases, scan_result2.globals, scan_result2.events);
@@ -893,11 +893,13 @@ pub fn regenerate_stubs() {
         pre_globals.event_types.len(),
         pre_globals.event_types.values().map(|m| m.len()).sum::<usize>());
 
+    // The blob keeps only what the workspace scans read of the declarations.
+    let (global_count, class_count) = (globals.len(), classes.len());
     let mut blob = crate::pre_globals::PrecomputedStubs {
         pre_globals,
-        stub_classes: classes,
-        stub_globals: globals,
+        scan_index: crate::annotations::StubScanIndex::new(&globals, &classes),
     };
+    drop((globals, classes));
 
     // Step 7: Embed every stub file the blob references for go-to-def, and rewrite
     // each path to its embedded-file key so no path from this machine (clone cache,
@@ -955,8 +957,8 @@ pub fn regenerate_stubs() {
         blob.pre_globals.functions_len(),
         blob.pre_globals.tables_len(),
         file_count,
-        blob.stub_globals.len(),
-        blob.stub_classes.len(),
+        global_count,
+        class_count,
     );
 
     // Step 8a: Serialize both blobs, and refuse to write them if either still holds

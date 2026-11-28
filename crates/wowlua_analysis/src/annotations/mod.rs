@@ -2548,6 +2548,7 @@ pub mod function_locals;
 pub mod scan_defclass;
 pub mod scan_built_name;
 pub mod scan_callback;
+pub mod scan_index;
 
 pub use annotation_types::{
     collect_annotation_string_literals,
@@ -2592,6 +2593,7 @@ pub use scan_defclass::{DefclassContext, scan_defclass_calls_with_context};
 pub use scan_built_name::scan_built_name_calls;
 pub use scan_built_name::{BuiltNameContext, scan_built_name_calls_with_context};
 pub use scan_callback::{scan_callback_registries, build_generates_events_methods, build_generates_events_methods_iter};
+pub use scan_index::{StubScanIndex, ScanDecls, ClassView, Referrers, read_by_scans, reverse_dependencies};
 
 #[cfg(test)]
 mod tests {

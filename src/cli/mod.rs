@@ -296,15 +296,13 @@ pub(crate) fn load_workspace(
     } else {
         None
     };
-    let (stub_globals_ref, stub_classes_ref): (&[_], &[_]) = match &stubs {
-        Some(s) => (&s.stub_globals, &s.stub_classes),
-        None => (&[], &[]),
-    };
-    let creates_global_specs = annotations::build_creates_global_map(stub_globals_ref);
+    let no_stubs = annotations::StubScanIndex::default();
+    let stub_scan = stubs.as_ref().map_or(&no_stubs, |s| &s.scan_index);
+    let creates_global_specs = annotations::build_creates_global_map(&stub_scan.annotated);
     let mut scan = if scan_dirs.is_empty() {
         lsp::WorkspaceScanResult::default()
     } else {
-        lsp::scan_workspace_with_stubs(scan_dirs, project_configs, stub_globals_ref, stub_classes_ref, &creates_global_specs)
+        lsp::scan_workspace_with_stubs(scan_dirs, project_configs, stub_scan, &creates_global_specs)
     };
     for file in &scan.unreadable {
         let path = scan_dirs.iter().find_map(|dir| file.path.strip_prefix(dir).ok()).unwrap_or(&file.path);
@@ -323,7 +321,7 @@ pub(crate) fn load_workspace(
             );
             pg.merge_events(&scan.events);
             pg.merge_callback_registries(&scan.callback_registries, &scan.string_consts);
-            pg.register_callback_consumer_methods(&s.stub_globals);
+            pg.register_callback_consumer_methods(&s.scan_index.annotated);
             pg.register_callback_consumer_methods(&scan.globals);
             build_per_addon_tables(&mut pg, &scan, project_configs);
             if store_project_configs {

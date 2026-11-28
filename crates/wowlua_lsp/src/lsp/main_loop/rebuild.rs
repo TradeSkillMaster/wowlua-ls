@@ -231,57 +231,15 @@ pub(super) fn aliases_changed_names(old: &[AliasDecl], new: &[AliasDecl]) -> Has
     diff_changed_names(old, new, |a| a.name.as_str(), alias_semantic_eq)
 }
 
-/// Build a reverse-dependency graph: maps a type name → the set of declaration
-/// names that reference it. E.g. a class `Foo` with a field typed `Bar` produces
-/// an edge `Bar → Foo`, so when `Bar` changes we know `Foo` is affected even
-/// though `Foo`'s own source may not mention `Bar` by name in a way the textual
-/// filter would catch. Used to expand the set of changed declarations into the
-/// full set of declarations whose resolved types could shift.
-pub(super) fn build_reverse_dep_graph<'a>(
-    classes: impl IntoIterator<Item = &'a ClassDecl>,
-    aliases: impl IntoIterator<Item = &'a AliasDecl>,
-    globals: impl IntoIterator<Item = &'a ExternalGlobal>,
-) -> HashMap<String, HashSet<String>> {
-    let mut rev: HashMap<String, HashSet<String>> = HashMap::default();
-    for c in classes {
-        let mut names = HashSet::default();
-        crate::annotations::class_referenced_names(c, &mut names);
-        for r in names {
-            if r != c.name {
-                rev.entry(r).or_default().insert(c.name.clone());
-            }
-        }
-    }
-    for a in aliases {
-        let mut names = HashSet::default();
-        crate::annotations::collect_referenced_type_names(&a.typ, &mut names);
-        for r in names {
-            if r != a.name {
-                rev.entry(r).or_default().insert(a.name.clone());
-            }
-        }
-    }
-    // Globals: if a global function's @param/@return references a class/alias,
-    // files calling that global (mentioning its name) must be re-analyzed when
-    // the referenced declaration changes.
-    for g in globals {
-        let mut names = HashSet::default();
-        crate::annotations::global_referenced_names(g, &mut names);
-        for r in names {
-            if r != g.name {
-                rev.entry(r).or_default().insert(g.name.clone());
-            }
-        }
-    }
-    rev
-}
-
-/// Transitive closure of `seed` over the reverse-dependency graph: every name that
-/// is reachable from a changed name by following "is referenced by" edges. The
-/// result is the full set of declaration names whose diagnostics could change.
+/// Transitive closure of `seed` over the reverse-dependency graph — the
+/// workspace's (`rev`, from [`crate::annotations::reverse_dependencies`]) joined
+/// with the stubs' (`stubs`): every name that is reachable from a changed name by
+/// following "is referenced by" edges. The result is the full set of declaration
+/// names whose diagnostics could change.
 pub(super) fn expand_affected_names(
     seed: HashSet<String>,
     rev: &HashMap<String, HashSet<String>>,
+    stubs: &crate::annotations::Referrers,
 ) -> HashSet<String> {
     let mut result: HashSet<String> = HashSet::default();
     let mut stack: Vec<String> = seed.into_iter().collect();
@@ -289,11 +247,10 @@ pub(super) fn expand_affected_names(
         if !result.insert(name.clone()) {
             continue;
         }
-        if let Some(deps) = rev.get(&name) {
-            for d in deps {
-                if !result.contains(d) {
-                    stack.push(d.clone());
-                }
+        let deps = rev.get(&name).into_iter().flatten().map(String::as_str).chain(stubs.of(&name));
+        for d in deps {
+            if !result.contains(d) {
+                stack.push(d.to_string());
             }
         }
     }
@@ -550,12 +507,13 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
             }
         } else {
             let mut discovered = Vec::new();
+            let decls = ws.scan_decls();
             if text_has_defclass {
                 let addon_name = ws.configs.addon_name_for(&file_path);
-                discovered.extend(scan_defclass_calls(root, &ws.cached_all_globals, &ws.cached_all_classes, ipp, addon_name.as_deref()));
+                discovered.extend(scan_defclass_calls(root, &decls, ipp, addon_name.as_deref()));
             }
             if text_has_built_name {
-                discovered.extend(scan_built_name_calls(root, &ws.cached_all_globals, ipp));
+                discovered.extend(scan_built_name_calls(root, &decls, ipp));
             }
             for decl in &mut discovered {
                 if decl.def_range.is_some() || !decl.field_ranges.is_empty() {
@@ -573,11 +531,12 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
         // on `setmetatable` instances). Quick text check: only scan a file that has either.
         let self_fields_changed = if !has_syntax_errors && (source.contains("self.") || source.contains("setmetatable")) {
             use crate::annotations::{scan_method_typed_self_fields, scan_method_funcall_self_fields, scan_method_bare_self_fields};
-            let known_classes: HashSet<String> = ws.cached_all_classes.iter().map(|c| c.name.clone()).collect();
+            let decls = ws.scan_decls();
+            let known_classes: HashSet<String> = decls.class_names();
             if known_classes.is_empty() {
                 false
             } else {
-                let typed_field_names = collect_typed_field_names(ws.cached_all_classes.iter());
+                let typed_field_names = collect_typed_field_names(decls.classes());
                 let typed = scan_method_typed_self_fields(root, &known_classes, ipp);
                 let funcall = scan_method_funcall_self_fields(
                     root, &known_classes, ipp, &typed_field_names, Some(file_path.clone()),

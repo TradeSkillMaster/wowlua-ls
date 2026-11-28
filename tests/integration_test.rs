@@ -120,7 +120,7 @@ fn run_annotation_tests_against(config: &TestConfig, globals: Globals) {
             // to keep defclass/built-name scan behavior unchanged) so that named
             // globals from e.g. `CreateFrame(type, "Name")` are detected — mirroring
             // the LSP, which scans with stubs available.
-            let scan = lsp::scan_workspace_with_stubs(std::slice::from_ref(dir), &mut project_configs, &[], &[], STUB_GLOBALS.creates_global_specs());
+            let scan = lsp::scan_workspace_with_stubs(std::slice::from_ref(dir), &mut project_configs, &annotations::StubScanIndex::default(), STUB_GLOBALS.creates_global_specs());
             let (sc, mut sa, sg, ans, se, ws_callable) = (scan.classes, scan.aliases, scan.globals, scan.addon_ns_class_files, scan.events, scan.callable_classes);
             wowlua_ls::annotations::register_event_type_aliases(&mut sa, &se);
             let stub_pre = &*STUB_GLOBALS;
@@ -1286,7 +1286,7 @@ fn scan_with_stub_decls(dir: &std::path::Path) -> (Arc<PreResolvedGlobals>, Arc<
     let stubs = lsp::load_precomputed_stubs().expect("precomputed stubs");
     let mut project_configs = ProjectConfigs::default();
     let scan = lsp::scan_workspace_with_stubs(
-        &[dir.to_path_buf()], &mut project_configs, &stubs.stub_globals, &stubs.stub_classes,
+        &[dir.to_path_buf()], &mut project_configs, &stubs.scan_index,
         STUB_GLOBALS.creates_global_specs(),
     );
     let mut sa = scan.aliases;
@@ -4971,7 +4971,7 @@ fn crossfile_partial_class_field_types() {
 fn crossfile_pre_globals_with_stubs(dir: &str) -> Arc<PreResolvedGlobals> {
     let mut project_configs = ProjectConfigs::default();
     let scan = lsp::scan_workspace_with_stubs(
-        &[std::path::PathBuf::from(dir)], &mut project_configs, &[], &[], STUB_GLOBALS.creates_global_specs(),
+        &[std::path::PathBuf::from(dir)], &mut project_configs, &annotations::StubScanIndex::default(), STUB_GLOBALS.creates_global_specs(),
     );
     let (sc, mut sa, sg, ans, se, ws_callable) =
         (scan.classes, scan.aliases, scan.globals, scan.addon_ns_class_files, scan.events, scan.callable_classes);
@@ -5054,7 +5054,7 @@ end
 fn fresh_workspace_globals(dir: &std::path::Path) -> Arc<PreResolvedGlobals> {
     let mut project_configs = ProjectConfigs::default();
     let scan = lsp::scan_workspace_with_stubs(
-        &[dir.to_path_buf()], &mut project_configs, &[], &[], STUB_GLOBALS.creates_global_specs(),
+        &[dir.to_path_buf()], &mut project_configs, &annotations::StubScanIndex::default(), STUB_GLOBALS.creates_global_specs(),
     );
     let (sc, mut sa, sg, ans, se, ws_callable) =
         (scan.classes, scan.aliases, scan.globals, scan.addon_ns_class_files, scan.events, scan.callable_classes);

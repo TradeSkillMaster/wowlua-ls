@@ -494,8 +494,7 @@ pub fn scan_paths_with_overrides(
     paths: &[PathBuf],
     override_paths: &crate::collections::HashSet<PathBuf>,
     configs: Option<&crate::config::ProjectConfigs>,
-    stub_globals: &[ExternalGlobal],
-    stub_classes: &[ClassDecl],
+    stubs: &StubScanIndex,
     creates_global_specs: &crate::annotations::CreatesGlobalMap,
 ) -> WorkspaceScanResult {
     use rayon::prelude::*;
@@ -546,25 +545,19 @@ pub fn scan_paths_with_overrides(
     }
 
     // Pass 2+3: defclass + built-name scans.
-    // Include stub globals/classes so the context matches what the LSP uses after
+    // Include the stubs so the context matches what the LSP uses after
     // rebuild_caches (which includes stubs + workspace globals).
     // `@generates-events` detection rides the defclass scan (same context/flow).
-    let needs_defclass = stub_globals.iter().any(|g| g.defclass.is_some() || g.generates_events.is_some())
-        || globals.iter().any(|g| g.defclass.is_some() || g.generates_events.is_some());
-    let needs_built_name = stub_globals.iter().any(|g| g.built_name.is_some())
-        || globals.iter().any(|g| g.built_name.is_some());
+    let (needs_defclass, needs_built_name) = {
+        let decls = ScanDecls::new(stubs, &globals, &classes);
+        (
+            decls.annotated().any(|g| g.defclass.is_some() || g.generates_events.is_some()),
+            decls.annotated().any(|g| g.built_name.is_some()),
+        )
+    };
     if needs_defclass || needs_built_name {
-        let all_globals: Vec<ExternalGlobal> = stub_globals.iter()
-            .chain(globals.iter())
-            .cloned()
-            .collect();
-
         if needs_defclass {
-            let all_classes: Vec<ClassDecl> = stub_classes.iter()
-                .chain(classes.iter())
-                .cloned()
-                .collect();
-            let defclass_ctx = DefclassContext::new(&all_globals, &all_classes);
+            let defclass_ctx = DefclassContext::new(&ScanDecls::new(stubs, &globals, &classes));
             let defclass_classes: Vec<ClassDecl> = paths.par_iter()
                 .filter_map(|p| {
                     let text = crate::syntax::read_source_file(p).ok()?;
@@ -593,7 +586,7 @@ pub fn scan_paths_with_overrides(
         // merge the built fields into the overlay (overlay @field types take precedence).
         if needs_built_name {
             let class_names: HashSet<String> = classes.iter().map(|c| c.name.clone()).collect();
-            let built_ctx = BuiltNameContext::new(&all_globals);
+            let built_ctx = BuiltNameContext::new(&ScanDecls::new(stubs, &globals, &classes));
             let built_classes: Vec<ClassDecl> = paths.par_iter()
                 .filter_map(|p| {
                     let text = crate::syntax::read_source_file(p).ok()?;
@@ -657,7 +650,7 @@ pub fn scan_paths_with_overrides(
         // Pre-collect @field names so funcall/bare scans can skip fields already declared.
         // Typed self-fields from other files aren't included yet, so a small number of
         // redundant funcall entries may be emitted — build_on_stubs deduplicates them.
-        let typed_field_names = collect_typed_field_names(classes.iter());
+        let typed_field_names = collect_typed_field_names(classes.iter().map(ClassView::from));
         if !known_classes.is_empty() {
             let per_file: Vec<_> = paths.par_iter()
                 .filter_map(|p| {
@@ -729,8 +722,9 @@ pub fn scan_paths_with_overrides(
     // string-array constants their event lists reference. Annotation-driven via
     // `@generates-events` (stub + workspace), keyed by canonical receiver path.
     let (callback_registries, string_consts) = {
-        let mut events_methods = crate::annotations::build_generates_events_methods(stub_globals);
-        events_methods.extend(crate::annotations::build_generates_events_methods(&globals));
+        let events_methods = crate::annotations::build_generates_events_methods_iter(
+            ScanDecls::new(stubs, &globals, &classes).annotated(),
+        );
         if events_methods.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -855,14 +849,13 @@ pub(super) fn scan_xml_paths_into(xml_paths: &[PathBuf], result: &mut WorkspaceS
 }
 
 pub fn scan_workspace(dirs: &[PathBuf], configs: &mut crate::config::ProjectConfigs) -> WorkspaceScanResult {
-    scan_workspace_with_stubs(dirs, configs, &[], &[], &crate::annotations::CreatesGlobalMap::default())
+    scan_workspace_with_stubs(dirs, configs, &StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default())
 }
 
 pub fn scan_workspace_with_stubs(
     dirs: &[PathBuf],
     configs: &mut crate::config::ProjectConfigs,
-    stub_globals: &[ExternalGlobal],
-    stub_classes: &[ClassDecl],
+    stubs: &StubScanIndex,
     creates_global_specs: &crate::annotations::CreatesGlobalMap,
 ) -> WorkspaceScanResult {
     let mut paths = Vec::new();
@@ -882,7 +875,7 @@ pub fn scan_workspace_with_stubs(
     // so each is scanned once — mirrors `scan_directory_pass1`.
     dedup_paths_in_place(&mut paths);
     dedup_paths_in_place(&mut xml_paths);
-    let mut result = scan_paths_with_overrides(&paths, &crate::collections::HashSet::default(), Some(configs), stub_globals, stub_classes, creates_global_specs);
+    let mut result = scan_paths_with_overrides(&paths, &crate::collections::HashSet::default(), Some(configs), stubs, creates_global_specs);
     scan_xml_paths_into(&xml_paths, &mut result);
     result.unreadable.splice(0..0, configs.unreadable_files().iter().cloned());
     // Apply detected dynamic global prefixes to configs so that reads of
@@ -1011,8 +1004,7 @@ struct Pass2Found {
 /// Complete workspace scanning: process Pass 1 results and run Pass 2 (defclass/built-name).
 pub(super) fn complete_directory_scan(
     pass1: ScanPass1Result,
-    stub_classes: &[ClassDecl],
-    stub_globals: &[ExternalGlobal],
+    stubs: &StubScanIndex,
     creates_global_specs: &crate::annotations::CreatesGlobalMap,
     configs: &crate::config::ProjectConfigs,
 ) -> DirectoryScanResult {
@@ -1062,21 +1054,12 @@ pub(super) fn complete_directory_scan(
     // this only included workspace Lua globals from pass1.results, missing XML
     // globals and stubs, which could cause defclass/built-name discoveries to
     // differ between the initial scan and later incremental rebuilds.
-    let needs_defclass = stub_globals.iter().any(|g| g.defclass.is_some() || g.generates_events.is_some())
-        || out.file_globals.values().flatten().any(|g| g.defclass.is_some() || g.generates_events.is_some());
-    let needs_built_name = stub_globals.iter().any(|g| g.built_name.is_some())
-        || out.file_globals.values().flatten().any(|g| g.built_name.is_some());
-    let (all_globals_owned, all_classes): (Vec<ExternalGlobal>, Vec<ClassDecl>) = if needs_defclass || needs_built_name {
-        (
-            stub_globals.iter().chain(out.file_globals.values().flatten()).cloned().collect(),
-            stub_classes.iter().chain(out.file_classes.values().flatten()).cloned().collect(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let decls = ScanDecls::new(stubs, out.file_globals.values().flatten(), out.file_classes.values().flatten());
+    let needs_defclass = decls.annotated().any(|g| g.defclass.is_some() || g.generates_events.is_some());
+    let needs_built_name = decls.annotated().any(|g| g.built_name.is_some());
     // Pre-build lookup contexts once, shared across all files in par_iter
     let class_contexts = (needs_defclass || needs_built_name)
-        .then(|| (DefclassContext::new(&all_globals_owned, &all_classes), BuiltNameContext::new(&all_globals_owned)));
+        .then(|| (DefclassContext::new(&decls), BuiltNameContext::new(&decls)));
 
     // Named-global detection (e.g. `CreateFrame(type, "Name")` → `_G.Name`),
     // annotation-driven via `@creates-global`. Done here (pass 2) rather than in
@@ -1091,23 +1074,17 @@ pub(super) fn complete_directory_scan(
     // for completion + `unknown-callback-event`. The globals the named-global
     // detection adds never declare `@generates-events`, so they don't change
     // this.
-    let events_methods = crate::annotations::build_generates_events_methods_iter(
-        stub_globals.iter().chain(out.file_globals.values().flatten()),
-    );
+    let events_methods = crate::annotations::build_generates_events_methods_iter(decls.annotated());
 
     // Self-field scan (typed, funcall, bare): discovers `self.field = expr`
     // assignments inside methods and adds them to the per-file self-field maps
     // for merging during rebuild().
     use crate::annotations::{scan_method_typed_self_fields, scan_method_funcall_self_fields, scan_method_bare_self_fields};
-    let known_classes: HashSet<String> = out.file_classes.values()
-        .flatten()
-        .map(|c| c.name.clone())
-        .chain(stub_classes.iter().map(|c| c.name.clone()))
-        .collect();
+    let known_classes: HashSet<String> = decls.class_names();
     let typed_field_names = if known_classes.is_empty() {
         HashSet::default()
     } else {
-        collect_typed_field_names(out.file_classes.values().flatten().chain(stub_classes.iter()))
+        collect_typed_field_names(decls.classes())
     };
 
     let any_scan = class_contexts.is_some() || !creates_global_specs.is_empty()
@@ -1205,12 +1182,11 @@ pub(super) fn scan_directory_tracked(
     dirs: &[PathBuf],
     configs: &mut crate::config::ProjectConfigs,
     open_buffers: &HashMap<PathBuf, String>,
-    stub_classes: &[ClassDecl],
-    stub_globals: &[ExternalGlobal],
+    stubs: &StubScanIndex,
     creates_global_specs: &crate::annotations::CreatesGlobalMap,
 ) -> DirectoryScanResult {
     let pass1 = scan_directory_pass1(dirs, configs, open_buffers);
-    let result = complete_directory_scan(pass1, stub_classes, stub_globals, creates_global_specs, configs);
+    let result = complete_directory_scan(pass1, stubs, creates_global_specs, configs);
     let all_prefixes: Vec<String> = collect_all_dynamic_prefixes(&result.file_dynamic_prefixes);
     if !all_prefixes.is_empty() {
         configs.set_dynamic_global_prefixes(all_prefixes);

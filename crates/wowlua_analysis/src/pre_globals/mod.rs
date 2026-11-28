@@ -168,19 +168,18 @@ fn substitute_annotation_type_inner(
 // ── Precomputed stubs blob ────────────────────────────────────────────────────
 
 /// Magic number + version for the precomputed stubs blob.
-/// Increment BLOB_VERSION when PreResolvedGlobals, ClassDecl, ExternalGlobal,
+/// Increment BLOB_VERSION when PreResolvedGlobals, StubScanIndex, ExternalGlobal,
 /// or any serialized type changes shape — or when serialized data changes
 /// meaning, like a new flavor bit in the `flavors` masks.
 pub const BLOB_MAGIC: u32 = 0x574F575F; // "WOW_"
-pub const BLOB_VERSION: u32 = 48;
+pub const BLOB_VERSION: u32 = 49;
 
-/// Wrapper for the precomputed stubs blob, including the PreResolvedGlobals
-/// plus the raw scan data needed for workspace rebuild (defclass resolution).
+/// Wrapper for the precomputed stubs blob: the PreResolvedGlobals, plus what the
+/// workspace scans read of the stub declarations it was built from.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PrecomputedStubs {
     pub pre_globals: PreResolvedGlobals,
-    pub stub_classes: Vec<ClassDecl>,
-    pub stub_globals: Vec<crate::annotations::ExternalGlobal>,
+    pub scan_index: crate::annotations::StubScanIndex,
 }
 
 impl PrecomputedStubs {
@@ -199,12 +198,7 @@ impl PrecomputedStubs {
         for loc in locations {
             f(&mut loc.path);
         }
-        for class in &mut self.stub_classes {
-            class.def_path.iter_mut().chain(class.field_paths.values_mut()).for_each(&mut f);
-        }
-        for global in &mut self.stub_globals {
-            global.source_path.iter_mut().for_each(&mut f);
-        }
+        self.scan_index.for_each_path_mut(f);
     }
 }
 
@@ -395,7 +389,7 @@ pub struct PreResolvedGlobals {
     /// Class names that originated from precomputed WoW API stubs (not workspace).
     /// Used by the `class-shadows-builtin` diagnostic to detect workspace `@class`
     /// declarations that collide with built-in WoW API class names. Runtime only —
-    /// populated from `PrecomputedStubs.stub_classes` at load time.
+    /// populated from `PrecomputedStubs.scan_index` at load time.
     #[serde(skip)]
     pub stub_class_names: HashSet<String>,
     /// Event types: event_type_name → event_name → payload.

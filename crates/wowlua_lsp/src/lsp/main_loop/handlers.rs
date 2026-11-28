@@ -2088,8 +2088,7 @@ pub(super) fn rescan_workspace_from_disk(
         &ws.roots,
         &mut new_configs,
         &open_buffers,
-        ws.stub_classes(),
-        ws.stub_globals(),
+        &ws.stub_scan,
         ws.stub_pre_globals.creates_global_specs(),
     );
     ws.configs = Arc::new(new_configs);

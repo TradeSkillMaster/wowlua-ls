@@ -22,17 +22,16 @@ pub fn run(dir: PathBuf) -> CliResult {
     // Phase 1: Load precomputed WoW API stubs
     let t = std::time::Instant::now();
     let stubs = lsp::load_precomputed_stubs_or_exit();
-    let stub_classes = stubs.stub_classes;
-    let stub_globals = stubs.stub_globals;
+    let stub_scan = stubs.scan_index;
     let stubs_load_dur = t.elapsed();
-    info!("stubs load:        {:>8.1?}  ({} classes, {} globals)",
-        stubs_load_dur, stub_classes.len(), stub_globals.len());
+    info!("stubs load:        {:>8.1?}  ({} classes, {} functions)",
+        stubs_load_dur, stub_scan.classes.len(), stub_scan.returns.len());
 
     // Phase 2: Scan workspace directory (discovers configs hierarchically)
     let mut project_configs = config::ProjectConfigs::default();
-    let creates_global_specs = annotations::build_creates_global_map(&stub_globals);
+    let creates_global_specs = annotations::build_creates_global_map(&stub_scan.annotated);
     let t = std::time::Instant::now();
-    let scan = lsp::scan_workspace_with_stubs(std::slice::from_ref(&dir), &mut project_configs, &stub_globals, &stub_classes, &creates_global_specs);
+    let scan = lsp::scan_workspace_with_stubs(std::slice::from_ref(&dir), &mut project_configs, &stub_scan, &creates_global_specs);
     let (ws_classes, ws_aliases, ws_globals, addon_ns_class_files, ws_events, ws_callable_classes) =
         (scan.classes, scan.aliases, scan.globals, scan.addon_ns_class_files, scan.events, scan.callable_classes);
     let ws_scan_dur = t.elapsed();
@@ -146,8 +145,7 @@ pub fn run(dir: PathBuf) -> CliResult {
     let slowest_text = syntax::read_source_file(slowest).unwrap();
     let slowest_name = slowest.strip_prefix(&dir).unwrap_or(slowest);
 
-    let all_globals: Vec<_> = stub_globals.iter().chain(ws_globals.iter()).cloned().collect();
-    let all_classes: Vec<_> = stub_classes.iter().chain(ws_classes.iter()).cloned().collect();
+    let decls = annotations::ScanDecls::new(&stub_scan, &ws_globals, &ws_classes);
 
     // Measure scan_defclass_calls + scan_built_name_calls cost
     {
@@ -155,8 +153,8 @@ pub fn run(dir: PathBuf) -> CliResult {
         let root = syntax::SyntaxNode::new_root(&tree);
         let t = std::time::Instant::now();
         for _ in 0..10 {
-            let _ = annotations::scan_defclass_calls(root, &all_globals, &all_classes, false, None);
-            let _ = annotations::scan_built_name_calls(root, &all_globals, false);
+            let _ = annotations::scan_defclass_calls(root, &decls, false, None);
+            let _ = annotations::scan_built_name_calls(root, &decls, false);
         }
         let dur = t.elapsed() / 10;
         info!("  scan_defclass+built_name: {:>8.1?} avg (file: {})", dur, slowest_name.display());
@@ -193,8 +191,8 @@ pub fn run(dir: PathBuf) -> CliResult {
             let root = syntax::SyntaxNode::new_root(&tree);
             let _ = annotations::scan_file_globals(root, Some(slowest));
             let _ = annotations::scan_all_annotations(root);
-            let _ = annotations::scan_defclass_calls(root, &all_globals, &all_classes, false, None);
-            let _ = annotations::scan_built_name_calls(root, &all_globals, false);
+            let _ = annotations::scan_defclass_calls(root, &decls, false, None);
+            let _ = annotations::scan_built_name_calls(root, &decls, false);
             let config = AnalysisConfig { file_path: Some(slowest.clone()), ..AnalysisConfig::default() };
             let mut analysis = Analysis::new_with_tree(&tree, Arc::clone(&pre_globals), config);
             analysis.resolve_types();
