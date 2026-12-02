@@ -6605,6 +6605,80 @@ fn multi_addon_ns_field_type_isolation_shared_v() {
     });
 }
 
+// One addon root types a namespace field (a `@class` local, an inline `---@class`,
+// a `---@type`) that its sibling writes a plain table, in both directions. The
+// combined namespace table holds the typed write's type; the sibling's copy must be
+// typed by its own writes, or its write is checked against the other addon's type
+// (`field-type-mismatch`, `missing-fields`) and its reads take that type. A sibling
+// filling its own same-named table from other files (`util.lua`, `more.lua`) keeps
+// those members, which stay off the typed addon's class; two declarations in one
+// addon keep what it writes through the field; a nested addon root (`Plugin/`)
+// types only its own copy. The `data.lua`/`util.lua`/`more.lua` files are
+// diagnostic-checked (their writes), the `user.lua` files' hovers check each addon
+// reads its own types.
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_a_data() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonA/data.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_a_user() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonA/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_b_data() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonB/data.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_b_user() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonB/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_a_more() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonA/more.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_b_util() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonB/util.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
+#[test]
+fn multi_addon_ns_field_literal_beside_typed_nested_root() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/multi-addon-nsfield-literal/AddonB/Plugin/list.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/multi-addon-nsfield-literal"),
+    });
+}
+
 // A pure `@class`/`@field` addon (no runtime `ns.x = ...` writes) emits no
 // global, so its root must be seeded into the per-addon set from the declared
 // class names — otherwise it gets no isolated table and re-leaks the combined one.

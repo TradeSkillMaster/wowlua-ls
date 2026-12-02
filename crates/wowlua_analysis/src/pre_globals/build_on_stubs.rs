@@ -110,6 +110,8 @@ struct BuildOnStubsContext<'a> {
     deferred_returns: HashSet<FunctionIndex>,
     deferred_params: HashSet<FunctionIndex>,
     addon_ns_methods: Vec<FunctionIndex>,
+    // `PreResolvedGlobals::addon_ns_field_tables`.
+    addon_ns_field_tables: HashMap<String, Vec<TableIndex>>,
     // Functions with multiple cross-file definitions disagreeing on arity (e.g.
     // flavor-split namespaced functions). `call_arity` skips arity checks for these.
     conflicting_arity_funcs: HashSet<FunctionIndex>,
@@ -183,6 +185,7 @@ impl<'a> BuildOnStubsContext<'a> {
             deferred_returns: HashSet::default(),
             deferred_params: HashSet::default(),
             addon_ns_methods: Vec::new(),
+            addon_ns_field_tables: HashMap::default(),
             conflicting_arity_funcs: HashSet::default(),
             deferred_call_globals: HashMap::default(),
             deferred_call_fields: HashMap::default(),
@@ -767,6 +770,11 @@ impl<'a> BuildOnStubsContext<'a> {
                         let sub_idx = *sub_idx;
                         let class_idx = *class_idx;
                         if sub_idx != class_idx {
+                            // What was defined through a top-level namespace field, kept
+                            // as it was for its addon: a class takes only what it lacks.
+                            if g.name == crate::annotations::ADDON_NS_NAME && path.is_empty() {
+                                self.addon_ns_field_tables.entry(field_name.clone()).or_default().push(sub_idx);
+                            }
                             let path = format!("{leaf_parent_name}.{field_name}");
                             merge_walked_fields(sub_idx, class_idx, &path, &mut self.tables, &self.exprs, &mut self.sub_tables, 0);
                             // The methods defined through the field (`function T.Field:M()`)
@@ -804,6 +812,15 @@ impl<'a> BuildOnStubsContext<'a> {
                     } else {
                         None
                     };
+                    // A constructor's table at a top-level namespace field, kept for
+                    // its addon should a sibling's write replace it here.
+                    if g.name == crate::annotations::ADDON_NS_NAME && path.is_empty()
+                        && matches!(value_kind, FieldValueKind::Table(_))
+                        && let Some(ValueType::Table(Some(t))) = &annotation
+                        && self.tables[t.ext_offset()].class_name.is_none()
+                    {
+                        self.addon_ns_field_tables.entry(field_name.clone()).or_default().push(*t);
+                    }
                     let mut field = super::shared::scan_literal_field(expr_idx, field_name, annotation, g.flavor_guard, self.implicit_protected_prefix, g.visibility);
                     field.annotation_text = super::shared::declared_type_text(g);
                     self.tables[local_idx].fields.insert(field_name.clone(), field);
@@ -1887,6 +1904,7 @@ impl<'a> BuildOnStubsContext<'a> {
             deferred_returns: self.deferred_returns,
             deferred_params: self.deferred_params,
             addon_ns_methods: self.addon_ns_methods,
+            addon_ns_field_tables: self.addon_ns_field_tables,
             conflicting_arity_funcs: self.conflicting_arity_funcs,
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),

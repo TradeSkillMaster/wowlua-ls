@@ -435,6 +435,14 @@ pub struct PreResolvedGlobals {
     /// of the table (`build_per_addon_tables`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub addon_ns_methods: Vec<FunctionIndex>,
+    /// Top-level addon namespace field → the anonymous tables the constructors
+    /// written there built (`ns.Util = {}`, with what is defined through the field
+    /// merged in) and the tables walked through it that a class write absorbed,
+    /// each kept although a later write replaces it in the combined table: an
+    /// addon whose field a sibling types reads its own members from them
+    /// (`build_per_addon_tables`). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub addon_ns_field_tables: HashMap<String, Vec<TableIndex>>,
     /// Reverse index: path → the `deferred_returns` and `deferred_params` functions
     /// defined in that file, so each harvest only visits its own.
     #[serde(skip)]
@@ -632,6 +640,15 @@ impl std::fmt::Debug for SourceTexts {
         let texts = self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_set().entries(texts.keys()).finish()
     }
+}
+
+/// The type an addon gives a top-level namespace field (`build_per_addon_tables`):
+/// `text` the declared type as written, `materialized` when `vt` was built for this
+/// addon's copy alone rather than naming a shared table (a class).
+struct AddonFieldType {
+    vt: ValueType,
+    text: Option<String>,
+    materialized: bool,
 }
 
 /// The top-level field name an addon-namespace global contributes to the ns
@@ -3716,6 +3733,7 @@ impl BuildContext {
             deferred_returns: self.deferred_returns,
             deferred_params: self.deferred_params,
             addon_ns_methods: self.addon_ns_methods,
+            addon_ns_field_tables: HashMap::default(),
             conflicting_arity_funcs: self.conflicting_arity_funcs,
             deferred_harvests: Default::default(),
             narrowing_methods: Default::default(),
@@ -4213,6 +4231,7 @@ impl PreResolvedGlobals {
             deferred_returns: HashSet::default(),
             deferred_params: HashSet::default(),
             addon_ns_methods: Vec::new(),
+            addon_ns_field_tables: HashMap::default(),
             deferred_sigs_by_path: HashMap::default(),
             workspace_functions_by_path: HashMap::default(),
             conflicting_arity_funcs: HashSet::default(),
@@ -4550,6 +4569,9 @@ impl PreResolvedGlobals {
             .map(|p| p.as_path())
             .chain(per_addon_class_names.keys().map(|p| p.as_path()))
             .collect();
+        // A file's addon root: the deepest one holding it
+        // (`ProjectConfigs::addon_root_for`), never the root a nested one sits in.
+        let root_of = |src: &Path| file_addon_roots.get(src).map(PathBuf::as_path);
 
         // (a) Runtime writes / methods each addon contributes — the clean,
         // authoritative signal. `runtime_owned[root]` = top-level ns field names
@@ -4560,10 +4582,8 @@ impl PreResolvedGlobals {
         for g in all_globals {
             if g.name != crate::annotations::ADDON_NS_NAME { continue; }
             let (Some(field), Some(src)) = (addon_ns_top_field(&g.kind), &g.source_path) else { continue };
-            for root in &addon_roots {
-                if src.starts_with(root) {
-                    runtime_owned.get_mut(root).unwrap().insert(field.to_string());
-                }
+            if let Some(owned) = root_of(src).and_then(|root| runtime_owned.get_mut(root)) {
+                owned.insert(field.to_string());
             }
         }
 
@@ -4577,12 +4597,37 @@ impl PreResolvedGlobals {
         // addon's own field type from its own ns-field global's explicit annotation
         // (`@class`/`@type`/class-typed RHS → `g.returns[0]`), resolved here —
         // before the mutable arena borrows below — into owned `ValueType`s keyed by
-        // (addon root, field name).
-        let mut addon_field_types: HashMap<&Path, HashMap<String, ValueType>> = HashMap::default();
+        // (addon root, field name), with the text of a declared type as written and
+        // whether the type was materialized for this addon alone (its own table).
+        // `addon_typed_fields` holds every field an addon types: these, and the
+        // declared structured types the combined table holds as this addon wrote them.
+        let mut addon_field_types: HashMap<&Path, HashMap<String, AddonFieldType>> = HashMap::default();
+        let mut addon_typed_fields: HashMap<&Path, HashSet<String>> = HashMap::default();
+        // The types each addon declares on its writes of each field, as written.
+        let mut addon_declared_texts: HashMap<(&Path, &str), HashSet<String>> = HashMap::default();
+        for g in all_globals {
+            use crate::annotations::ExternalGlobalKind::TableField;
+            if g.name != crate::annotations::ADDON_NS_NAME { continue; }
+            let (Some(src), TableField(path, field, _)) = (&g.source_path, &g.kind) else { continue };
+            if let (true, Some(root), Some(text)) = (path.is_empty(), root_of(src), shared::declared_type_text(g)) {
+                addon_declared_texts.entry((root, field.as_str())).or_default().insert(text);
+            }
+        }
+        // A bare `table`/`any` is what an inferred `{}`/unknown RHS resolves to —
+        // not a meaningful *explicit* per-addon type. Capturing it would override
+        // the combined table's richer `@type`/`@class` annotation with a
+        // less-specific one (e.g. an `@type Foo[]` field written `ns.x = {}`
+        // degrading to bare `table`). Leave such fields to the combined-annotation
+        // copy in the else-branch below.
+        let bare = |vt: &ValueType| match vt {
+            ValueType::Table(None) | ValueType::Any => true,
+            ValueType::Union(members) => members.iter().any(|m| matches!(m, ValueType::Table(None) | ValueType::Any)),
+            _ => false,
+        };
         for g in all_globals {
             use crate::annotations::ExternalGlobalKind::TableField;
             if g.name != crate::annotations::ADDON_NS_NAME || g.returns.is_empty() { continue; }
-            let Some(src) = &g.source_path else { continue };
+            let Some(root) = g.source_path.as_deref().and_then(root_of) else { continue };
             // Only whole-field data writes (`ns.Field = <typed>`); a deep
             // `ns.A.Field = …` types the leaf, not the top-level field. A `Method`
             // kind (`function ns:Foo()` / `ns.foo = function() end`) is excluded:
@@ -4592,23 +4637,62 @@ impl PreResolvedGlobals {
                 TableField(path, name, _) if path.is_empty() => name,
                 _ => continue,
             };
-            let Some(vt) = Self::resolve_annotation(
-                &g.returns[0], &self.classes, &self.aliases, &self.parameterized_aliases,
-            ) else { continue };
-            // A bare `table`/`any` is what an inferred `{}`/unknown RHS resolves to —
-            // not a meaningful *explicit* per-addon type. Capturing it would override
-            // the combined table's richer `@type`/`@class` annotation with a
-            // less-specific one (e.g. an `@type Foo[]` field written `ns.x = {}`
-            // degrading to bare `table`). Leave such fields to the combined-annotation
-            // copy in the else-branch below.
-            if matches!(vt, ValueType::Table(None) | ValueType::Any) { continue; }
-            for root in &addon_roots {
-                if src.starts_with(root) {
-                    addon_field_types.entry(*root).or_default()
-                        .entry(field.clone()).or_insert_with(|| vt.clone());
+            let text = shared::declared_type_text(g);
+            let named = Self::resolve_annotation(&g.returns[0], &self.classes, &self.aliases, &self.parameterized_aliases)
+                .filter(|vt| !bare(vt));
+            let (vt, materialized) = match named {
+                Some(vt) => (vt, false),
+                // A declared structured type (`string[]`, `table<K, V>`, `{a: T}`,
+                // `T[]?`), which only the whole resolver types. A combined table
+                // holding one this addon declares holds its own (that copy keeps what
+                // other writes add to it); else it holds a sibling's, and this
+                // addon's own is materialized for its copy.
+                None if g.declared_type => {
+                    let combined = self.tables[combined_idx.ext_offset()].fields.get(field);
+                    let own_text = combined.and_then(|fi| fi.annotation_text.as_ref())
+                        .is_some_and(|t| addon_declared_texts.get(&(root, field.as_str())).is_some_and(|texts| texts.contains(t)));
+                    if own_text {
+                        if combined.and_then(|fi| fi.annotation.as_ref()).is_some_and(|vt| !bare(vt)) {
+                            addon_typed_fields.entry(root).or_default().insert(field.clone());
+                        }
+                        continue;
+                    }
+                    let Some(vt) = self.resolve_declared_type(&g.returns[0]).filter(|vt| !bare(vt)) else { continue };
+                    (vt, true)
                 }
+                None => continue,
+            };
+            addon_typed_fields.entry(root).or_default().insert(field.clone());
+            addon_field_types.entry(root).or_default()
+                .entry(field.clone()).or_insert(AddonFieldType { vt, text, materialized });
+        }
+
+        // The files of each addon writing a top-level namespace field whole
+        // (`ns.Field = …`), sorted. A field another addon types (`addon_typed_fields`)
+        // while this one has no type of its own for it (`ns.data = { … }` beside a
+        // sibling's `---@class SiblingData` write) holds the sibling's type in the
+        // combined table, which this addon's write would be checked against: this
+        // addon's copy is instead its own (a slot of these files' writes, or the
+        // table its files fill; see the copy below).
+        let mut addon_field_writers: HashMap<&Path, HashMap<String, Vec<PathBuf>>> = HashMap::default();
+        for g in all_globals {
+            use crate::annotations::ExternalGlobalKind::TableField;
+            if g.name != crate::annotations::ADDON_NS_NAME { continue; }
+            let Some(src) = &g.source_path else { continue };
+            let TableField(path, field, _) = &g.kind else { continue };
+            let (true, Some(root)) = (path.is_empty(), root_of(src)) else { continue };
+            let writers = addon_field_writers.entry(root).or_default().entry(field.clone()).or_default();
+            if !writers.contains(src) {
+                writers.push(src.clone());
             }
         }
+        for writers in addon_field_writers.values_mut().flat_map(|m| m.values_mut()) {
+            writers.sort();
+        }
+        let foreign_typed = |root: &Path, field: &str| {
+            !addon_typed_fields.get(root).is_some_and(|fields| fields.contains(field))
+                && addon_typed_fields.iter().any(|(other, fields)| *other != root && fields.contains(field))
+        };
 
         // Per-addon go-to-definition location for each top-level namespace field,
         // taken from that addon's OWN whole-field write (`ns.Field = ...`). The
@@ -4626,14 +4710,12 @@ impl PreResolvedGlobals {
                 TableField(path, name, _) | Method(path, name, _) if path.is_empty() => name,
                 _ => continue,
             };
-            for root in &addon_roots {
-                if src.starts_with(root) {
-                    addon_field_locs.entry(*root).or_default()
-                        .entry(field.clone())
-                        .or_insert_with(|| ExternalLocation {
-                            path: src.clone(), start: g.def_start, end: g.def_end, ..Default::default()
-                        });
-                }
+            if let Some(root) = root_of(src) {
+                addon_field_locs.entry(root).or_default()
+                    .entry(field.clone())
+                    .or_insert_with(|| ExternalLocation {
+                        path: src.clone(), start: g.def_start, end: g.def_end, ..Default::default()
+                    });
             }
         }
 
@@ -4709,10 +4791,8 @@ impl PreResolvedGlobals {
                 }
                 _ => continue,
             };
-            for root in &addon_roots {
-                if src.starts_with(root) {
-                    owned_paths.get_mut(root).unwrap().insert(chain.clone());
-                }
+            if let Some(paths) = root_of(src).and_then(|root| owned_paths.get_mut(root)) {
+                paths.insert(chain);
             }
         }
         // Union across all addons — a sub-field is *foreign* (safe to strip from an
@@ -4735,6 +4815,11 @@ impl PreResolvedGlobals {
         let mut copies_by_root: HashMap<&Path, HashMap<TableIndex, TableIndex>> = HashMap::default();
         for addon_root in &addon_roots {
             let owned_set = &owned[*addon_root];
+            // The fields this addon's copy types by its own writes instead of the
+            // combined table's (a sibling's) type: its explicit types and its slots.
+            let mut own_typed: HashSet<String> = addon_field_types.get(*addon_root)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
             let mut copies: HashMap<TableIndex, TableIndex> = HashMap::default();
             let table_idx = TableIndex(EXT_BASE + self.tables.len());
             copies.insert(combined_idx, table_idx);
@@ -4749,14 +4834,73 @@ impl PreResolvedGlobals {
                 if !owned_set.contains(field_name) { continue; }
                 // Prefer this addon's own explicit write type over the combined
                 // table's cross-addon-merged type (see `addon_field_types`).
-                let fi = if let Some(vt) = addon_field_types.get(*addon_root).and_then(|m| m.get(field_name)) {
+                let fi = if let Some(own) = addon_field_types.get(*addon_root).and_then(|m| m.get(field_name)) {
+                    // A table materialized for this addon holds what its files write
+                    // through the field, which the combined build put on the table
+                    // there (a sibling's).
+                    if own.materialized
+                        && let (ValueType::Table(Some(t)), Some(paths_this)) = (&own.vt, paths_this)
+                        && self.tables[t.ext_offset()].class_name.is_none()
+                    {
+                        let sources: Vec<TableIndex> = self.field_subtable(field_info).into_iter().collect();
+                        self.copy_owned_children(*t, field_name, &sources, paths_this);
+                    }
                     let expr_idx = ExprId(EXT_BASE + self.exprs.len());
-                    self.exprs.push(Expr::Literal(vt.clone()));
+                    self.exprs.push(Expr::Literal(own.vt.clone()));
                     self.rekey_call_field(field_info.expr, expr_idx);
                     let mut fi = field_info.clone();
                     fi.expr = expr_idx;
-                    fi.annotation = Some(vt.clone());
+                    fi.annotation = Some(own.vt.clone());
+                    // The type as this addon writes it, not a sibling's declared text.
+                    fi.annotation_text = own.text.clone();
                     fi
+                } else if foreign_typed(addon_root, field_name)
+                    && let Some(writers) = addon_field_writers.get(*addon_root).and_then(|m| m.get(field_name))
+                {
+                    // A sibling addon's type: this addon's copy is its own, a slot
+                    // its writes there type, or — when its files write members
+                    // through the field (`function ns.Util.Clamp()`) — the table
+                    // holding them, as the field of an addon alone would be.
+                    own_typed.insert(field_name.clone());
+                    let fills = paths_this.is_some_and(|paths| paths.iter().any(|p| p.len() > 1 && p[0] == *field_name));
+                    let (expr_value, annotation) = match paths_this.filter(|_| fills) {
+                        Some(paths_this) => {
+                            let ctors: Vec<&[(String, crate::annotations::FieldValueKind)]> = all_globals.iter()
+                                .filter(|g| g.name == crate::annotations::ADDON_NS_NAME
+                                    && g.source_path.as_deref().and_then(root_of) == Some(*addon_root))
+                                .filter_map(|g| match &g.kind {
+                                    crate::annotations::ExternalGlobalKind::TableField(path, name, crate::annotations::FieldValueKind::Table(entries))
+                                        if path.is_empty() && name == field_name => Some(entries.as_slice()),
+                                    _ => None,
+                                })
+                                .collect();
+                            let sources: Vec<TableIndex> = self.addon_ns_field_tables.get(field_name).into_iter().flatten().copied()
+                                .chain(self.field_subtable(field_info))
+                                .collect();
+                            let own = self.own_field_table(field_name, &ctors, &sources, addon_root, paths_this, &owned_all, &mut copies);
+                            (ValueType::Table(Some(own)), Some(ValueType::Table(Some(own))))
+                        }
+                        None => (ValueType::Any, None),
+                    };
+                    let expr_idx = ExprId(EXT_BASE + self.exprs.len());
+                    self.exprs.push(Expr::Literal(expr_value));
+                    if annotation.is_none() {
+                        self.deferred_slot_fields.insert(expr_idx, crate::analysis::deferred::DeferredSlot {
+                            writers: writers.clone(),
+                            in_namespace: true,
+                        });
+                    }
+                    FieldInfo {
+                        expr: expr_idx,
+                        extra_exprs: Vec::new(),
+                        from_scan: annotation.is_some(),
+                        annotation,
+                        annotation_text: None,
+                        annotation_type_raw: None,
+                        lateinit: false,
+                        description: None,
+                        ..field_info.clone()
+                    }
                 } else {
                     let mut fi = field_info.clone();
                     // If the field's value is a sub-table (`ns.db = {...}` accreted
@@ -4805,25 +4949,73 @@ impl PreResolvedGlobals {
                         self.tables[addon_local].fields.entry(name).or_insert(fi);
                     }
                     // Forward: namespace fields → class (@type access sees runtime fields).
-                    // For a field this addon writes with its own explicit type,
+                    // For a field this addon types itself (`own_typed`),
                     // OVERWRITE any cross-addon-leaked type already folded onto this
                     // shared-by-name class table (a sibling addon's `XXX_Util` routed
                     // here by `merge_addon_ns_into_classes`' single-location match).
                     // A genuine `@field` of the class still wins (never overwritten).
                     let genuine = self.addon_ns_class_own_fields.get(class_name.as_str()).cloned().unwrap_or_default();
-                    let authoritative = addon_field_types.get(*addon_root);
                     let addon_fields: Vec<(String, FieldInfo)> = self.tables[addon_local]
                         .fields.iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     for (name, fi) in addon_fields {
-                        if !genuine.contains(&name) && authoritative.is_some_and(|m| m.contains_key(&name)) {
+                        if !genuine.contains(&name) && own_typed.contains(&name) {
                             self.tables[class_local].fields.insert(name, fi);
                         } else {
                             self.tables[class_local].fields.entry(name).or_insert(fi);
                         }
                     }
                 }
+            }
+        }
+
+        // A class an addon types a namespace field with holds what other addons
+        // write through their own same-named field (the combined build walks their
+        // `ns.Util.count = 3` onto it): those members are theirs, not the class's,
+        // which keeps its declared fields, what its own addons write there, and
+        // what is defined in their files (`function Util.Bar()` through the class's
+        // local, whose name another addon's field may share).
+        let mut field_classes: HashMap<(&str, TableIndex), Vec<&Path>> = HashMap::default();
+        for (root, types) in &addon_field_types {
+            for (field, own) in types {
+                if let ValueType::Table(Some(cls)) = own.vt
+                    && !own.materialized
+                    && self.tables[cls.ext_offset()].class_name.is_some()
+                {
+                    field_classes.entry((field.as_str(), cls)).or_default().push(*root);
+                }
+            }
+        }
+        // The members each addon defines or writes on a class directly (`function
+        // Util.Bar()`, `Util.count = 1` through its local), by class name.
+        let class_names: HashSet<&str> = field_classes.keys()
+            .filter_map(|(_, cls)| self.tables[cls.ext_offset()].class_name.as_deref())
+            .collect();
+        let mut class_members: HashSet<(&str, &str, &Path)> = HashSet::default();
+        for g in all_globals {
+            use crate::annotations::ExternalGlobalKind::{Method, TableField};
+            if !class_names.contains(g.name.as_str()) { continue; }
+            let (TableField(path, name, _) | Method(path, name, _)) = &g.kind else { continue };
+            if let (true, Some(root)) = (path.is_empty(), g.source_path.as_deref().and_then(root_of)) {
+                class_members.insert((g.name.as_str(), name.as_str(), root));
+            }
+        }
+        for ((field, cls), claimants) in field_classes {
+            let Some(class_name) = self.tables[cls.ext_offset()].class_name.clone() else { continue };
+            let foreign: Vec<String> = self.tables[cls.ext_offset()].fields.iter()
+                .filter(|(child, fi)| {
+                    let chain = [field.to_string(), (*child).clone()];
+                    let written = |paths: &HashSet<Vec<String>>| paths.iter().any(|p| p.starts_with(&chain));
+                    fi.annotation_text.is_none() && fi.annotation_type_raw.is_none()
+                        && written(&owned_all)
+                        && !claimants.iter().any(|root| owned_paths.get(root).is_some_and(written)
+                            || class_members.contains(&(class_name.as_str(), child.as_str(), *root)))
+                })
+                .map(|(child, _)| child.clone())
+                .collect();
+            for child in foreign {
+                self.tables[cls.ext_offset()].fields.remove(&child);
             }
         }
 
@@ -4843,6 +5035,76 @@ impl PreResolvedGlobals {
                 self.retype_method_receiver(func, receiver, copy);
             }
         }
+    }
+
+    /// The table an addon's namespace field `field` holds when a sibling addon types
+    /// the field and this addon's files write members through it: the entries of
+    /// its constructors there (`ctors`), and the members it writes, taken from the
+    /// tables the combined build put them on (`sources`), sub-tables rebuilt as
+    /// `rebuild_owned_subtable` does. Each source is this addon's copy's in
+    /// `copies`, for the receivers of its methods.
+    #[allow(clippy::too_many_arguments)] // the per-addon state `rebuild_owned_subtable` threads
+    fn own_field_table(
+        &mut self,
+        field: &str,
+        ctors: &[&[(String, crate::annotations::FieldValueKind)]],
+        sources: &[TableIndex],
+        addon_root: &Path,
+        owned_this: &HashSet<Vec<String>>,
+        owned_all: &HashSet<Vec<String>>,
+        copies: &mut HashMap<TableIndex, TableIndex>,
+    ) -> TableIndex {
+        let raw = TableIndex(EXT_BASE + self.tables.len());
+        self.tables.push(TableInfo::default());
+        // Its constructors' entries are its own, though no path records them.
+        let mut owned_this = owned_this.clone();
+        for entries in ctors {
+            populate_table_fields(
+                raw.ext_offset(), entries, &mut self.tables, &mut self.exprs,
+                &mut self.number_literals, &mut self.string_literals, &mut Vec::new(),
+            );
+            owned_this.extend(entries.iter().map(|(name, _)| vec![field.to_string(), name.clone()]));
+        }
+        self.copy_owned_children(raw, field, sources, &owned_this);
+        let own = self.rebuild_owned_subtable(raw, &[field.to_string()], addon_root, &owned_this, owned_all, 0, copies);
+        for &source in sources {
+            copies.insert(source, own);
+        }
+        own
+    }
+
+    /// Put on `to` the members an addon writes through its namespace field `field`
+    /// (`owned_this`), each from the first of `sources` holding it, with its location.
+    fn copy_owned_children(&mut self, to: TableIndex, field: &str, sources: &[TableIndex], owned_this: &HashSet<Vec<String>>) {
+        let children: HashSet<&String> = owned_this.iter()
+            .filter(|p| p.len() > 1 && p[0] == field)
+            .map(|p| &p[1])
+            .collect();
+        for child in children {
+            let Some((source, fi)) = sources.iter()
+                .find_map(|&source| Some((source, self.tables[source.ext_offset()].fields.get(child)?.clone())))
+            else { continue };
+            self.tables[to.ext_offset()].fields.insert(child.clone(), fi);
+            if let Some(loc) = self.field_locations.get(&source).and_then(|locs| locs.get(child)).cloned() {
+                self.field_locations.entry_or_default(to).insert(child.clone(), loc);
+            }
+        }
+    }
+
+    /// A write's declared type (`---@type`, `---@class`), its structure
+    /// (`T[]`, `table<K, V>`, `{field: type}`, `fun(...)`) materialized.
+    fn resolve_declared_type(&mut self, at: &AnnotationType) -> Option<ValueType> {
+        Self::resolve_annotation_gen(at, &[], &mut FnBuildCtx {
+            scopes: &mut self.scopes,
+            symbols: &mut self.symbols,
+            functions: &mut self.functions,
+            tables: &mut self.tables,
+            exprs: &mut self.exprs,
+            classes: &self.classes,
+            aliases: &self.aliases,
+            parameterized_aliases: &self.parameterized_aliases,
+            instantiations: Default::default(),
+        })
     }
 
     /// Point a field at a freshly-rebuilt sub-table (the per-addon isolation copy),
