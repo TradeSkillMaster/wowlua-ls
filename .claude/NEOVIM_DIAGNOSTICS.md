@@ -12,7 +12,7 @@ Since Neovim PR #37938 (Feb 2026, v0.12.2+), push (`publishDiagnostics`) and pul
 
 The server detects the client via `clientInfo.name` and sets `workspace_diagnostics` accordingly:
 - **Neovim**: `false` — see below for why.
-- **VS Code / other clients**: `true` — required to populate the Problems panel for unopened files via `workspace/diagnostic` pulls.
+- **VS Code / other clients**: `true` — required to populate the Problems panel for unopened files via `workspace/diagnostic` pulls. Those clients pull again soon after every answer (VS Code 2 s later, LSP4IJ ≥ 0.30 1 s later), so each closed file's report carries a content-hash `resultId`, a pull is answered with only the files whose diagnostics differ from the `previousResultIds` it sent, and a pull with nothing new is **held** (`HeldPull` in `diagnostics_handlers.rs`) until a warm, a cross-file conversion or a `didClose` changes one, or the client cancels or replaces it. A file the client had open is sent once more whatever id it holds (`workspace_resend`, set on `didClose` and on a `textDocument/diagnostic` for a file that isn't open): VS Code records a workspace report's id without showing it while it tracks the file as a document, and drops its last document pull after the tab closes. Answering every pull with every closed file kept an idle IntelliJ re-applying the whole workspace's diagnostics every second.
 
 In Neovim's `diagnostic.lua`, the `on_refresh()` handler (triggered by `workspace/diagnostic/refresh`) has a branch:
 

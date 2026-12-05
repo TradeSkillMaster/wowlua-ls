@@ -525,6 +525,8 @@ impl WorkspaceState {
             ws_generation: 0,
             cached_ws_diagnostics: None,
             workspace_reported: HashSet::default(),
+            held_workspace_pull: None,
+            workspace_resend: HashSet::default(),
             cached_crossfile_diagnostics: HashMap::default(),
             crossfile: CrossfileState::default(),
             warm_in_flight: false,

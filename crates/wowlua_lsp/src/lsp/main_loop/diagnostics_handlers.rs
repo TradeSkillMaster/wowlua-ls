@@ -374,8 +374,84 @@ pub(super) fn handle_document_diagnostic(
     ))
 }
 
-/// Handle a `workspace/diagnostic` pull request (LSP 3.17).
-/// Returns diagnostics for workspace files that are NOT currently open.
+/// A `workspace/diagnostic` request the server holds open until it has
+/// something new to report (LSP 3.17's long poll). A client pulls again soon
+/// after each answer — LSP4IJ a second later, VS Code two — so answering every
+/// pull at once had the editor re-apply every closed file's diagnostics around
+/// the clock while nothing changed, the IDE's CPU climbing with the workspace.
+pub(super) struct HeldPull {
+    id: RequestId,
+    /// The `resultId` of each closed file's report the client holds.
+    previous: HashMap<String, String>,
+}
+
+/// Answer a `workspace/diagnostic` request with the closed files whose
+/// diagnostics differ from the ones the client holds, or hold it until some do
+/// ([`answer_held_pull`]).
+pub(super) fn pull_workspace_diagnostics(
+    connection: &Connection,
+    documents: &HashMap<String, Document>,
+    ws: &mut WorkspaceState,
+    id: RequestId,
+    params: lsp_types::WorkspaceDiagnosticParams,
+) {
+    // A client has one pull in flight: a new one replaces any it gave up on.
+    if let Some(held) = ws.held_workspace_pull.take() {
+        reply_cancelled(connection, held.id);
+    }
+    let previous = params.previous_result_ids.into_iter()
+        .map(|previous| (previous.uri.to_string(), previous.value))
+        .collect();
+    ws.held_workspace_pull = Some(HeldPull { id, previous });
+    answer_held_pull(connection, documents, ws);
+}
+
+/// Answer the held `workspace/diagnostic` request if a closed file's
+/// diagnostics now differ from the ones its client holds. Called wherever they
+/// can change: a warm landing, a cross-file conversion, a file closing.
+pub(super) fn answer_held_pull(connection: &Connection, documents: &HashMap<String, Document>, ws: &mut WorkspaceState) {
+    let Some(held) = ws.held_workspace_pull.take() else { return };
+    let task = Task::Other("answering a workspace diagnostic pull".to_string());
+    match contain(None, task, || handle_workspace_diagnostic(documents, ws, &held.previous)) {
+        Some(report) if report.items.is_empty() => ws.held_workspace_pull = Some(held),
+        Some(report) => send_response(connection, held.id, &WorkspaceDiagnosticReportResult::Report(report)),
+        None => {
+            let code = lsp_server::ErrorCode::RequestFailed as i32;
+            let message = "wowlua_ls hit an internal error answering workspace/diagnostic; see the language server's log";
+            let _ = connection.sender.send(Message::Response(Response::new_err(held.id, code, message.to_string())));
+        }
+    }
+}
+
+/// The client cancelled request `id` (`$/cancelRequest`): if it is the held
+/// pull, answer it as cancelled. Every other request was answered already.
+pub(super) fn cancel_held_pull(connection: &Connection, ws: &mut WorkspaceState, id: &RequestId) {
+    if ws.held_workspace_pull.as_ref().is_some_and(|held| held.id == *id)
+        && let Some(held) = ws.held_workspace_pull.take()
+    {
+        reply_cancelled(connection, held.id);
+    }
+}
+
+fn reply_cancelled(connection: &Connection, id: RequestId) {
+    let code = lsp_server::ErrorCode::RequestCanceled as i32;
+    let _ = connection.sender.send(Message::Response(Response::new_err(id, code, "cancelled".to_string())));
+}
+
+/// A closed file's report's `resultId`: a hash of the diagnostics it carries,
+/// so the client is sent them again only once they differ from the ones it holds.
+fn report_result_id(items: &[lsp_types::Diagnostic]) -> String {
+    use std::hash::{Hash, Hasher};
+    // Fixed keys: the same diagnostics hash the same in every process.
+    let mut hasher = std::hash::DefaultHasher::new();
+    serde_json::to_vec(items).unwrap_or_default().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The `workspace/diagnostic` report for a client holding `previous` (each
+/// closed file's `resultId`, by URI): the closed files whose diagnostics differ
+/// from those, and an empty report for each file it may hold diagnostics for
+/// that has left the workspace.
 /// Open documents are served exclusively by `handle_document_diagnostic`
 /// (via `textDocument/diagnostic`) to avoid duplicate diagnostics — editors
 /// display workspace and document diagnostic results as separate entries.
@@ -387,7 +463,8 @@ pub(super) fn handle_document_diagnostic(
 pub(super) fn handle_workspace_diagnostic(
     documents: &HashMap<String, Document>,
     ws: &mut WorkspaceState,
-) -> WorkspaceDiagnosticReportResult {
+    previous: &HashMap<String, String>,
+) -> WorkspaceDiagnosticReport {
     let mut items: Vec<WorkspaceDocumentDiagnosticReport> = Vec::new();
 
     // Skip open documents — they are served by textDocument/diagnostic.
@@ -419,35 +496,46 @@ pub(super) fn handle_workspace_diagnostic(
         .filter(|(uri_str, _)| !per_file_uris.contains(uri_str.as_str()))
         .map(|(uri_str, _)| (uri_str, &[][..]));
     let files = per_file.iter().map(|(uri_str, diags)| (uri_str, diags.as_slice())).chain(crossfile_only);
-    let report = |uri, items| WorkspaceDocumentDiagnosticReport::Full(WorkspaceFullDocumentDiagnosticReport {
-        uri,
-        version: None,
-        full_document_diagnostic_report: FullDocumentDiagnosticReport { result_id: None, items },
-    });
+    // A file's report, unless the client holds the same diagnostics already
+    // and shows them.
+    let resend = &ws.workspace_resend;
+    let mut report = |uri_str: &str, diagnostics: Vec<lsp_types::Diagnostic>| {
+        let result_id = report_result_id(&diagnostics);
+        if previous.get(uri_str) == Some(&result_id) && !resend.contains(uri_str) {
+            return;
+        }
+        let Ok(uri) = lsp_types::Uri::from_str(uri_str) else { return };
+        items.push(WorkspaceDocumentDiagnosticReport::Full(WorkspaceFullDocumentDiagnosticReport {
+            uri,
+            version: None,
+            full_document_diagnostic_report: FullDocumentDiagnosticReport { result_id: Some(result_id), items: diagnostics },
+        }));
+    };
     let mut reported: HashSet<String> = HashSet::default();
     for (uri_str, diag_items) in files {
         // Skip files that are currently open — they are served by
         // textDocument/diagnostic instead.
-        if open_uri_strs.contains(uri_str.as_str()) {
+        if open_uri_strs.contains(uri_str.as_str()) || lsp_types::Uri::from_str(uri_str).is_err() {
             continue;
         }
-        if let Ok(uri) = lsp_types::Uri::from_str(uri_str) {
-            let mut diag_items = diag_items.to_vec();
-            append_crossfile_diagnostics(&mut diag_items, uri_str, ws, None);
-            items.push(report(uri, diag_items));
-            reported.insert(uri_str.clone());
-        }
+        let mut diag_items = diag_items.to_vec();
+        append_crossfile_diagnostics(&mut diag_items, uri_str, ws, None);
+        report(uri_str, diag_items);
+        reported.insert(uri_str.clone());
     }
-    // Clear what the client was told about closed files no longer in the workspace.
-    for uri_str in &ws.workspace_reported {
-        if !reported.contains(uri_str)
-            && !open_uri_strs.contains(uri_str.as_str())
-            && let Ok(uri) = lsp_types::Uri::from_str(uri_str)
-        {
-            items.push(report(uri, Vec::new()));
-        }
+    // Clear what the client may hold for closed files no longer in the
+    // workspace: those it was told about, and those it says it holds — once a
+    // warm has said which files the workspace has.
+    let claimed = previous.keys().filter(|_| ws.cached_ws_diagnostics.is_some());
+    let left: HashSet<&String> = ws.workspace_reported.iter().chain(claimed)
+        .filter(|uri_str| !reported.contains(*uri_str) && !open_uri_strs.contains(uri_str.as_str()))
+        .collect();
+    for uri_str in left {
+        report(uri_str, Vec::new());
     }
     ws.workspace_reported = reported;
+    // Each was reported, or isn't a closed file of the workspace.
+    ws.workspace_resend.clear();
 
-    WorkspaceDiagnosticReportResult::Report(WorkspaceDiagnosticReport { items })
+    WorkspaceDiagnosticReport { items }
 }

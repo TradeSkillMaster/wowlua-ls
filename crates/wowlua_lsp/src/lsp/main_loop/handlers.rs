@@ -1229,14 +1229,20 @@ pub(super) fn handle_request(
                 let uri = params.text_document.uri;
                 let result = handle_document_diagnostic(&uri, documents, ws);
                 send_response(connection, id, &result);
+                // A client's last pull of a file it closed, whose answer VS Code
+                // drops: it shows the workspace report from here on, so send it.
+                let uri_str = uri.to_string();
+                if !documents.contains_key(&uri_str) && !is_stub_path(&uri) {
+                    ws.workspace_resend.insert(uri_str);
+                    answer_held_pull(connection, documents, ws);
+                }
             }
         }
         "workspace/diagnostic" => {
-            if let Ok((id, _params)) = cast_req::<request::WorkspaceDiagnosticRequest>(req) {
+            if let Ok((id, params)) = cast_req::<request::WorkspaceDiagnosticRequest>(req) {
                 // Never recompute synchronously — serve from cache (possibly
                 // stale) and let the background warm populate fresh results.
-                let result = handle_workspace_diagnostic(documents, ws);
-                send_response(connection, id, &result);
+                pull_workspace_diagnostics(connection, documents, ws, id, params);
             }
         }
         "textDocument/onTypeFormatting" => {
@@ -1702,6 +1708,16 @@ pub(super) fn handle_notification(
                 change_workspace_folders(connection, documents, ws, analysis_token, client, &params.event);
             }
         }
+        // Only a held `workspace/diagnostic` pull is still unanswered.
+        "$/cancelRequest" => {
+            if let Ok(params) = cast_not::<notification::Cancel>(not) {
+                let id = match params.id {
+                    NumberOrString::Number(id) => RequestId::from(id),
+                    NumberOrString::String(id) => RequestId::from(id),
+                };
+                cancel_held_pull(connection, ws, &id);
+            }
+        }
         "textDocument/didClose" => {
             if let Ok(params) = cast_not::<notification::DidCloseTextDocument>(not) {
                 let uri = params.text_document.uri;
@@ -1821,6 +1837,7 @@ pub(super) fn handle_notification(
                 // Update cached workspace diagnostics with the document's
                 // last-known diagnostics so the Problems panel stays accurate
                 // after the file is closed.
+                ws.workspace_resend.insert(uri_str.clone());
                 if let (Some(diags), Some((_, cached))) = (&doc_diags, ws.cached_ws_diagnostics.as_mut()) {
                     if let Some(entry) = cached.iter_mut().find(|(u, _)| *u == uri_str) {
                         entry.1 = diags.clone();
@@ -1828,6 +1845,7 @@ pub(super) fn handle_notification(
                         cached.push((uri_str, diags.clone()));
                     }
                 }
+                answer_held_pull(connection, documents, ws);
                 // Tell the client to re-pull workspace diagnostics so the
                 // Problems panel reflects the updated cache for this file.
                 if client.diagnostic_refresh {

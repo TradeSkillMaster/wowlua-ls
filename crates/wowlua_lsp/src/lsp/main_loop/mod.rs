@@ -406,11 +406,21 @@ struct WorkspaceState {
     /// Populated lazily on first `workspace/diagnostic` request and invalidated
     /// when `ws_generation` changes (i.e. workspace is rebuilt).
     cached_ws_diagnostics: Option<CachedWsDiagnostics>,
-    /// The closed files the last `workspace/diagnostic` response reported on. A
-    /// client keeps what it was told about a file a later response leaves out, so
-    /// one that has left the workspace (deleted, ignored, or in a folder removed
-    /// from it) is sent an empty report.
+    /// The closed files the client's `workspace/diagnostic` pulls hold a report
+    /// for. A client keeps what it was told about a file a later response leaves
+    /// out, so one that has left the workspace (deleted, ignored, or in a folder
+    /// removed from it) is sent an empty report.
     workspace_reported: HashSet<String>,
+    /// The `workspace/diagnostic` request held until a closed file's diagnostics
+    /// differ from the ones the client holds (see [`HeldPull`]).
+    held_workspace_pull: Option<HeldPull>,
+    /// Closed files whose next `workspace/diagnostic` report is sent whatever
+    /// `resultId` the client holds for them, because what it shows may not be
+    /// that report: a file it had open. VS Code records a workspace report's id
+    /// without showing the report while it tracks the file as a document, and
+    /// drops its last document pull once the tab has closed, so it can go on
+    /// showing the diagnostics of an edit discarded on close.
+    workspace_resend: HashSet<String>,
     /// Cross-file-only diagnostics (`unused-function`), keyed by URI string.
     /// Separate from `cached_ws_diagnostics`, which holds per-file ones only, so
     /// both kinds of file append them without duplicating per-file diagnostics
@@ -1092,6 +1102,8 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
         ws_generation: 0,
         cached_ws_diagnostics: None,
         workspace_reported: HashSet::default(),
+        held_workspace_pull: None,
+        workspace_resend: HashSet::default(),
         cached_crossfile_diagnostics: HashMap::default(),
         crossfile: CrossfileState::default(),
         warm_in_flight: false,
@@ -1420,6 +1432,7 @@ fn main_loop(
                     None => ws.cached_ws_diagnostics.take().map(|(_, entries)| entries).unwrap_or_default(),
                 };
                 ws.cached_ws_diagnostics = Some((res.generation, diagnostics));
+                answer_held_pull(&connection, &documents, &mut ws);
                 // The files it analyzed (every one, for a full warm) replace their
                 // references; the cross-file check reruns once the loop is idle.
                 if let Some(references) = res.references {
@@ -1480,11 +1493,22 @@ fn main_loop(
 
         // Show the cross-file `unused-function` diagnostics a conversion produced.
         while let Ok(conversion) = crossfile_rx.try_recv() {
-            if install_crossfile_conversion(&mut ws, conversion) && client.diagnostic_refresh {
-                queue_refresh(&mut owed_refresh, false, false, false, true);
+            if install_crossfile_conversion(&mut ws, conversion) {
+                answer_held_pull(&connection, &documents, &mut ws);
+                if client.diagnostic_refresh {
+                    queue_refresh(&mut owed_refresh, false, false, false, true);
+                }
             }
         }
 
+        // A held pull waits on a warm of the current workspace, which no further
+        // pull would ask for.
+        if ws.held_workspace_pull.is_some()
+            && !ws.warm_in_flight
+            && ws.cached_ws_diagnostics.as_ref().is_none_or(|(generation, _)| *generation != ws.ws_generation)
+        {
+            ws.pending_lazy_warm = true;
+        }
         // Spawn a background warm if handle_workspace_diagnostic deferred one.
         // This replaces the old synchronous warm_ws_diagnostic_cache() call that
         // blocked the main loop for 10+ seconds on large workspaces.
@@ -4820,9 +4844,7 @@ end
         );
         let lib_uri = abs_path_to_uri(&dir.join("Lib.lua")).unwrap();
         let reported = |ws: &mut WorkspaceState| -> Vec<String> {
-            let WorkspaceDiagnosticReportResult::Report(report) = handle_workspace_diagnostic(&HashMap::default(), ws) else {
-                panic!("expected a full report");
-            };
+            let report = handle_workspace_diagnostic(&HashMap::default(), ws, &HashMap::default());
             report.items.into_iter()
                 .filter_map(|item| match item {
                     WorkspaceDocumentDiagnosticReport::Full(full) if full.uri == lib_uri => Some(full),
@@ -6356,6 +6378,342 @@ end
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each closed file's report in a `workspace/diagnostic` response, by URI:
+    /// its `resultId` and its diagnostics' messages.
+    fn reports_by_uri(report: &WorkspaceDiagnosticReport) -> HashMap<String, (String, Vec<String>)> {
+        report.items.iter()
+            .map(|item| match item {
+                WorkspaceDocumentDiagnosticReport::Full(full) => {
+                    let report = &full.full_document_diagnostic_report;
+                    let messages = report.items.iter().map(|d| d.message.clone()).collect();
+                    (full.uri.to_string(), (report.result_id.clone().expect("a resultId"), messages))
+                }
+                WorkspaceDocumentDiagnosticReport::Unchanged(unchanged) => panic!("unexpected unchanged report for {:?}", unchanged.uri),
+            })
+            .collect()
+    }
+
+    /// A `workspace/diagnostic` report gives each closed file's diagnostics a
+    /// `resultId`, and leaves out the files whose diagnostics a client holds
+    /// already. A client pulls again a second or two after each answer (LSP4IJ,
+    /// VS Code), and was sent every closed file's diagnostics every time, which it
+    /// re-applied around the clock: an idle IDE's CPU climbed to 100%.
+    #[test]
+    fn workspace_report_leaves_out_what_the_client_holds() {
+        let dir = std::env::temp_dir().join(format!("wowlua_ws_report_ids_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.lua"), dir.join("b.lua"), dir.join("c.lua"));
+        std::fs::write(&a, "return UNDEFINED_A\n").unwrap();
+        std::fs::write(&b, "return UNDEFINED_B\n").unwrap();
+        std::fs::write(&c, "local x = 1\nreturn x\n").unwrap();
+        let [a_uri, b_uri, c_uri] = [&a, &b, &c].map(|path| abs_path_to_uri(path).unwrap().to_string());
+        let mut ws = build_ws_for_dir(&dir);
+        warm_workspace(&mut ws, None);
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        let ids = |reports: &HashMap<String, (String, Vec<String>)>| -> HashMap<String, String> {
+            reports.iter().map(|(uri, (id, _))| (uri.clone(), id.clone())).collect()
+        };
+
+        // A client holding nothing is sent every closed file, a clean one too.
+        let first = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &HashMap::default()));
+        assert_eq!(first.len(), 3, "{first:?}");
+        assert_eq!(first[&a_uri].1, vec!["undefined global 'UNDEFINED_A'".to_string()]);
+        assert!(first[&c_uri].1.is_empty());
+        let mut held = ids(&first);
+        assert_ne!(held[&a_uri], held[&b_uri], "different diagnostics, different ids");
+        // Then nothing, while nothing changes, warm after warm.
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &held).items.is_empty());
+        warm_workspace(&mut ws, None);
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &held).items.is_empty(), "the same diagnostics, the same ids");
+        // A file the client had open is sent once whatever it holds.
+        ws.workspace_resend.insert(a_uri.clone());
+        let resent = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &held));
+        assert_eq!(resent.keys().collect::<Vec<_>>(), vec![&a_uri]);
+        assert_eq!(resent[&a_uri], first[&a_uri]);
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &held).items.is_empty());
+        // A client holding some of them is sent the rest.
+        let partial: HashMap<String, String> = held.iter().filter(|(uri, _)| **uri != b_uri).map(|(u, i)| (u.clone(), i.clone())).collect();
+        let rest = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &partial));
+        assert_eq!(rest.keys().collect::<Vec<_>>(), vec![&b_uri]);
+        // And a stale id is replaced.
+        let stale: HashMap<String, String> = held.iter().map(|(u, i)| (u.clone(), if *u == c_uri { "stale".to_string() } else { i.clone() })).collect();
+        let replaced = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &stale));
+        assert_eq!(replaced.keys().collect::<Vec<_>>(), vec![&c_uri]);
+        assert_eq!(replaced[&c_uri].0, held[&c_uri]);
+
+        // A file whose diagnostics change is sent alone, with a new id.
+        std::fs::write(&a, "local UNDEFINED_A = 1\nreturn UNDEFINED_A\n").unwrap();
+        rescan_workspace_from_disk(&mut documents, &mut ws);
+        warm_workspace(&mut ws, None);
+        let changed = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &held));
+        assert_eq!(changed.keys().collect::<Vec<_>>(), vec![&a_uri], "{changed:?}");
+        assert!(changed[&a_uri].1.is_empty());
+        assert_ne!(changed[&a_uri].0, held[&a_uri]);
+        held.extend(ids(&changed));
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &held).items.is_empty());
+
+        // An open file is the document pull's, whatever the client holds.
+        let (_, doc) = open_doc(&ws, &b);
+        documents.insert(b_uri.clone(), doc);
+        let without_b: HashMap<String, String> = held.iter().filter(|(uri, _)| **uri != b_uri).map(|(u, i)| (u.clone(), i.clone())).collect();
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &without_b).items.is_empty());
+        documents.clear();
+
+        // A file that leaves the workspace is cleared once; a clean one needs no
+        // clearing.
+        std::fs::remove_file(&b).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        rescan_workspace_from_disk(&mut documents, &mut ws);
+        warm_workspace(&mut ws, None);
+        let cleared = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &held));
+        assert_eq!(cleared.keys().collect::<Vec<_>>(), vec![&b_uri], "{cleared:?}");
+        assert!(cleared[&b_uri].1.is_empty());
+        assert_eq!(cleared[&b_uri].0, held[&c_uri], "an empty report's id");
+        held.extend(ids(&cleared));
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &held).items.is_empty());
+        // So is one only the client says it holds diagnostics for (it was told by
+        // an earlier server), until it holds the empty report.
+        let gone_uri = abs_path_to_uri(&dir.join("gone.lua")).unwrap().to_string();
+        held.insert(gone_uri.clone(), "from another server".to_string());
+        let gone = reports_by_uri(&handle_workspace_diagnostic(&documents, &mut ws, &held));
+        assert_eq!(gone.keys().collect::<Vec<_>>(), vec![&gone_uri], "{gone:?}");
+        assert!(gone[&gone_uri].1.is_empty());
+        held.extend(ids(&gone));
+        assert!(handle_workspace_diagnostic(&documents, &mut ws, &held).items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before a warm has said which files the workspace has, none that a client
+    /// says it holds diagnostics for is cleared: the Problems panel would empty
+    /// until the warm lands.
+    #[test]
+    fn workspace_report_clears_nothing_before_a_warm() {
+        let dir = std::env::temp_dir().join(format!("wowlua_ws_report_unwarmed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.lua"), "return UNDEFINED_A\n").unwrap();
+        let a_uri = abs_path_to_uri(&dir.join("a.lua")).unwrap().to_string();
+        let mut ws = build_ws_for_dir(&dir);
+        let held: HashMap<String, String> = [(a_uri, "from before".to_string())].into_iter().collect();
+        assert!(handle_workspace_diagnostic(&HashMap::default(), &mut ws, &held).items.is_empty());
+        assert!(ws.pending_lazy_warm, "and a warm is asked for");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real main loop holds a `workspace/diagnostic` pull with nothing new
+    /// for its client — an answer would only have the client pull again — and
+    /// answers it once a closed file's diagnostics change, with that file alone.
+    /// A held pull the client cancels, or replaces, is answered as cancelled.
+    #[test]
+    fn workspace_pull_is_held_until_a_closed_file_changes() {
+        held_workspace_pull_scenario("refresh", true);
+    }
+
+    /// As [`workspace_pull_is_held_until_a_closed_file_changes`], for a client
+    /// that can't be sent `workspace/diagnostic/refresh`: nothing warms the
+    /// workspace for it after a change but its pull, which is held.
+    #[test]
+    fn held_pull_warms_for_a_client_without_refresh() {
+        held_workspace_pull_scenario("no_refresh", false);
+    }
+
+    fn held_workspace_pull_scenario(name: &str, diagnostic_refresh: bool) {
+        let dir = std::env::temp_dir().join(format!("wowlua_ws_pull_held_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.lua"), dir.join("b.lua"));
+        std::fs::write(&a, "return UNDEFINED_A\n").unwrap();
+        std::fs::write(&b, "return UNDEFINED_B\n").unwrap();
+        let [a_uri, b_uri] = [&a, &b].map(|path| abs_path_to_uri(path).unwrap().to_string());
+        let ws = build_ws_for_dir(&dir);
+        let (server, client) = Connection::memory();
+        let driver = {
+            let (a, b, a_uri, b_uri) = (a.clone(), b.clone(), a_uri.clone(), b_uri.clone());
+            std::thread::spawn(move || {
+                let next_id = std::cell::Cell::new(0);
+                let send = |method: &str, params: serde_json::Value| {
+                    next_id.set(next_id.get() + 1);
+                    let id = RequestId::from(next_id.get());
+                    client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
+                    id
+                };
+                let notify = |method: &str, params: serde_json::Value| {
+                    client.sender.send(Message::Notification(Notification::new(method.to_string(), params))).unwrap();
+                };
+                // The server's response to `id` within `wait`, if it sends one.
+                let response = |id: &RequestId, wait: Duration| -> Option<Response> {
+                    let deadline = Instant::now() + wait;
+                    loop {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        match client.receiver.recv_timeout(left) {
+                            Ok(Message::Response(r)) if r.id == *id => return Some(r),
+                            Ok(Message::Response(r)) => panic!("an answer to {:?} while waiting for {id:?}: {r:?}", r.id),
+                            Ok(_) => {}
+                            Err(_) => return None,
+                        }
+                    }
+                };
+                let pull = |held: &HashMap<String, String>| {
+                    let previous: Vec<_> = held.iter().map(|(uri, id)| serde_json::json!({ "uri": uri, "value": id })).collect();
+                    send("workspace/diagnostic", serde_json::json!({ "previousResultIds": previous }))
+                };
+                let report = |r: Response| -> WorkspaceDiagnosticReport {
+                    serde_json::from_value(r.result.unwrap_or_else(|| panic!("a report: {:?}", r.error))).unwrap()
+                };
+                let cancelled = |r: Option<Response>| r.and_then(|r| r.error).map(|e| e.code) == Some(lsp_server::ErrorCode::RequestCanceled as i32);
+                let quiet = Duration::from_millis(500);
+                let ids = |reports: &HashMap<String, (String, Vec<String>)>| -> HashMap<String, String> {
+                    reports.iter().map(|(uri, (id, _))| (uri.clone(), id.clone())).collect()
+                };
+
+                // Held until the startup warm lands, then answered with both files.
+                let first = pull(&HashMap::default());
+                let first = reports_by_uri(&report(response(&first, Duration::from_secs(30)).expect("the warm's report")));
+                assert_eq!(first[&a_uri].1, vec!["undefined global 'UNDEFINED_A'".to_string()]);
+                assert_eq!(first[&b_uri].1, vec!["undefined global 'UNDEFINED_B'".to_string()]);
+                let mut held = ids(&first);
+
+                // Pulled again holding them, nothing new: held, until cancelled.
+                let id = pull(&held);
+                assert!(response(&id, quiet).is_none(), "a pull with nothing new is held");
+                notify("$/cancelRequest", serde_json::json!({ "id": next_id.get() }));
+                assert!(cancelled(response(&id, quiet)), "a cancelled held pull is answered as cancelled");
+
+                // One that replaces it ends it too.
+                let replaced = pull(&held);
+                let id = pull(&held);
+                assert!(cancelled(response(&replaced, quiet)), "a replaced held pull is answered as cancelled");
+                assert!(response(&id, quiet).is_none(), "the new one is held");
+
+                // A closed file changing on disk answers it, with that file alone.
+                std::fs::write(&b, "local UNDEFINED_B = 1\nreturn UNDEFINED_B\n").unwrap();
+                notify("workspace/didChangeWatchedFiles", serde_json::json!({ "changes": [{ "uri": b_uri, "type": 2 }] }));
+                let changed = reports_by_uri(&report(response(&id, Duration::from_secs(30)).expect("the changed file's report")));
+                assert_eq!(changed.keys().collect::<Vec<_>>(), vec![&b_uri], "{changed:?}");
+                assert!(changed[&b_uri].1.is_empty());
+                held.extend(ids(&changed));
+
+                // So does a file closing on new diagnostics.
+                let id = pull(&held);
+                assert!(response(&id, quiet).is_none(), "held again");
+                let fixed = "local UNDEFINED_A = 1\nreturn UNDEFINED_A\n";
+                std::fs::write(&a, fixed).unwrap();
+                notify("textDocument/didOpen", serde_json::json!({
+                    "textDocument": { "uri": a_uri, "languageId": "lua", "version": 1, "text": fixed },
+                }));
+                notify("textDocument/didClose", serde_json::json!({ "textDocument": { "uri": a_uri } }));
+                let closed = reports_by_uri(&report(response(&id, Duration::from_secs(30)).expect("the closed file's report")));
+                assert_eq!(closed.keys().collect::<Vec<_>>(), vec![&a_uri], "{closed:?}");
+                assert!(closed[&a_uri].1.is_empty());
+                held.extend(ids(&closed));
+
+                let id = pull(&held);
+                assert!(response(&id, quiet).is_none(), "held again");
+                let shutdown = send("shutdown", serde_json::Value::Null);
+                let _ = response(&shutdown, Duration::from_secs(30));
+            })
+        };
+        let client_support = ClientSupport { diagnostic_refresh, ..ClientSupport::default() };
+        main_loop(server, ws, client_support).unwrap();
+        driver.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file a client had open gets its workspace report again once closed,
+    /// even when the client sends that report's `resultId` back: VS Code records
+    /// a workspace report's id without showing it while it still tracks the file
+    /// as a document, and drops its last document pull once the tab is gone, so
+    /// what it shows can be the buffer's diagnostics of an edit discarded on close.
+    #[test]
+    fn closed_file_is_reported_again_whatever_the_client_holds() {
+        let dir = std::env::temp_dir().join(format!("wowlua_ws_pull_close_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.lua");
+        const SAVED: &str = "return UNDEFINED_A\n";
+        std::fs::write(&a, SAVED).unwrap();
+        std::fs::write(dir.join("b.lua"), "return UNDEFINED_B\n").unwrap();
+        let a_uri = abs_path_to_uri(&a).unwrap().to_string();
+        let ws = build_ws_for_dir(&dir);
+        let (server, client) = Connection::memory();
+        let driver = {
+            let a_uri = a_uri.clone();
+            std::thread::spawn(move || {
+                let next_id = std::cell::Cell::new(0);
+                let send = |method: &str, params: serde_json::Value| {
+                    next_id.set(next_id.get() + 1);
+                    let id = RequestId::from(next_id.get());
+                    client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
+                    id
+                };
+                let notify = |method: &str, params: serde_json::Value| {
+                    client.sender.send(Message::Notification(Notification::new(method.to_string(), params))).unwrap();
+                };
+                let response = |id: &RequestId, wait: Duration| -> Option<Response> {
+                    let deadline = Instant::now() + wait;
+                    loop {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        match client.receiver.recv_timeout(left) {
+                            Ok(Message::Response(r)) if r.id == *id => return Some(r),
+                            Ok(Message::Response(r)) => panic!("an answer to {:?} while waiting for {id:?}: {r:?}", r.id),
+                            Ok(_) => {}
+                            Err(_) => return None,
+                        }
+                    }
+                };
+                let pull = |held: &HashMap<String, String>| {
+                    let previous: Vec<_> = held.iter().map(|(uri, id)| serde_json::json!({ "uri": uri, "value": id })).collect();
+                    send("workspace/diagnostic", serde_json::json!({ "previousResultIds": previous }))
+                };
+                let report = |r: Response| reports_by_uri(&serde_json::from_value(r.result.expect("a report")).unwrap());
+                let quiet = Duration::from_millis(500);
+
+                let first = pull(&HashMap::default());
+                let first = report(response(&first, Duration::from_secs(30)).expect("the warm's report"));
+                let held: HashMap<String, String> = first.iter().map(|(uri, (id, _))| (uri.clone(), id.clone())).collect();
+                let id = pull(&held);
+                assert!(response(&id, quiet).is_none(), "held");
+
+                // Opened, edited, closed without saving: the closed file's diagnostics
+                // are the ones the client holds an id for, yet it's sent again.
+                notify("textDocument/didOpen", serde_json::json!({
+                    "textDocument": { "uri": a_uri, "languageId": "lua", "version": 1, "text": SAVED },
+                }));
+                notify("textDocument/didChange", serde_json::json!({
+                    "textDocument": { "uri": a_uri, "version": 2 },
+                    "contentChanges": [{ "text": "return UNDEFINED_A, UNDEFINED_Z\n" }],
+                }));
+                let shown = send("textDocument/diagnostic", serde_json::json!({ "textDocument": { "uri": a_uri } }));
+                assert!(response(&shown, Duration::from_secs(30)).is_some());
+                notify("textDocument/didClose", serde_json::json!({ "textDocument": { "uri": a_uri } }));
+                let closed = report(response(&id, Duration::from_secs(30)).expect("the closed file's report"));
+                assert_eq!(closed.keys().collect::<Vec<_>>(), vec![&a_uri], "{closed:?}");
+                assert_eq!(closed[&a_uri], first[&a_uri], "the saved file's diagnostics, under the id the client holds");
+
+                // VS Code's last document pull after the close: the next workspace
+                // answer carries the file again, for a client that showed neither.
+                let id = pull(&held);
+                assert!(response(&id, quiet).is_none(), "held");
+                let last = send("textDocument/diagnostic", serde_json::json!({ "textDocument": { "uri": a_uri } }));
+                assert!(response(&last, Duration::from_secs(30)).is_some());
+                let again = report(response(&id, Duration::from_secs(30)).expect("the closed file's report, again"));
+                assert_eq!(again.keys().collect::<Vec<_>>(), vec![&a_uri], "{again:?}");
+
+                // Once.
+                let id = pull(&held);
+                assert!(response(&id, quiet).is_none(), "held");
+                let shutdown = send("shutdown", serde_json::Value::Null);
+                let _ = response(&shutdown, Duration::from_secs(30));
+            })
+        };
+        let client_support = ClientSupport { diagnostic_refresh: true, ..ClientSupport::default() };
+        main_loop(server, ws, client_support).unwrap();
+        driver.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn crossfile_diagnostics_separated_from_per_file() {
         // A warm returns per-file diagnostics only; the cross-file
@@ -7506,9 +7864,7 @@ end
         warm_workspace(&mut ws, None);
         let b_uri = abs_path_to_uri(&b.join("b.lua")).unwrap();
         let reported = |documents: &HashMap<String, Document>, ws: &mut WorkspaceState| -> Vec<(lsp_types::Uri, usize)> {
-            let WorkspaceDiagnosticReportResult::Report(report) = handle_workspace_diagnostic(documents, ws) else {
-                panic!("expected a full report");
-            };
+            let report = handle_workspace_diagnostic(documents, ws, &HashMap::default());
             report.items.into_iter()
                 .filter_map(|item| match item {
                     WorkspaceDocumentDiagnosticReport::Full(full) => Some((full.uri, full.full_document_diagnostic_report.items.len())),
