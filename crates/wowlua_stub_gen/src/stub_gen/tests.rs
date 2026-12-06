@@ -3934,14 +3934,12 @@ fn inferred_returns_read_local_derived_mixins_as_their_stub_class() {
 ---@generic ...M
 ---@param ... ...M
 ---@return & ...M
----@returns-new
 function CreateFromMixins(...) end
 
 ---@generic T
 ---@param mixin T
 ---@param ... any
 ---@return T
----@returns-new
 function CreateAndInitFromMixin(mixin, ...) end
 "#,
     ).unwrap();

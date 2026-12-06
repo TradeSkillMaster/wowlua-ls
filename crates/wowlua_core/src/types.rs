@@ -1595,13 +1595,6 @@ pub struct Function {
     /// (`try_returns_enum`); cross-file sites are synthesized in `pre_globals`.
     #[serde(default)]
     pub returns_enum: bool,
-    /// `@returns-new` — each call returns a new table holding the fields of the
-    /// tables its arguments bind (`CreateFromMixins(Base)`), not one of them: a
-    /// method or field defined through the result (`local Derived =
-    /// CreateFromMixins(Base)`, `function Derived:Init()`) is the new table's,
-    /// which reads the rest from those tables (`Ir::new_objects`).
-    #[serde(default)]
-    pub returns_new: bool,
     /// `@secret-when` / `@secret-args` / `@secret-aspect` / `@secret-guard`
     /// metadata (retail secret values). Secret *returns* live in the return
     /// types themselves (`secret<T>`).

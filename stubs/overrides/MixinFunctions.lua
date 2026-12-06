@@ -15,12 +15,10 @@
 function Mixin(object, ...) end
 
 -- CreateFromMixins(...) creates a new empty table and copies from N mixins.
--- The return type is mixin1 & mixin2 & ...; @returns-new keeps what is
--- defined through the result (`function Derived:Init()`) off the mixins.
+-- The return type is mixin1 & mixin2 & ...
 ---@generic ...M
 ---@param ... ...M
 ---@return & ...M
----@returns-new
 function CreateFromMixins(...) end
 
 -- CreateAndInitFromMixin(mixin, ...) creates from a single mixin, calls
@@ -29,5 +27,4 @@ function CreateFromMixins(...) end
 ---@param mixin T
 ---@param ... any
 ---@return T
----@returns-new
 function CreateAndInitFromMixin(mixin, ...) end

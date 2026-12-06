@@ -383,12 +383,11 @@ impl<'a> Analysis<'a> {
                         // so field accesses get re-evaluated. A table named after its
                         // metatable's class (a `setmetatable` instance or subclass)
                         // stays: it is no copy of the class, and holds the fields its
-                        // methods write through `self`. So does the new table a
-                        // `@returns-new` call returns (`Ir::new_objects`), holding
-                        // the methods defined through it.
+                        // methods write through `self`. So does a call's object
+                        // (`Ir::call_objects`), holding what is defined through it.
                         if let Some(ValueType::Table(Some(old_idx))) = &current_type
                             && self.table(*old_idx).metatable.is_none()
-                            && !self.ir.is_new_object(*old_idx)
+                            && !self.ir.is_call_object(*old_idx)
                             && let Some(class_name) = self.table(*old_idx).class_name.clone()
                                 && let Some(&new_idx) = self.ir.classes.get(&class_name)
                                     && new_idx != *old_idx {
@@ -3480,7 +3479,7 @@ impl<'a> Analysis<'a> {
                         annotation_text: assign.inline_annotation_text.clone(),
                         annotation_type_raw: assign.inline_type_raw.clone(),
                         lateinit: assign.inline_is_lateinit,
-                        def_range: None,
+                        def_range: Some((assign.ident_start, assign.ident_end)),
                         flavor_guard: 0,
                         description: None,
                         from_scan: false,
@@ -3660,8 +3659,17 @@ impl<'a> Analysis<'a> {
     /// deferred pass and `detect_colliding_instance_methods`.
     fn deferred_receiver_table_idx(&self, sym_idx: SymbolIndex, ver_idx: usize) -> Option<TableIndex> {
         let type_source = self.ir.sym(sym_idx).versions[ver_idx].type_source;
+        // A local holding a call's object (`local Derived = CreateFromMixins(Base)`
+        // with methods defined through it, `Ir::name_call_object`) holds what is
+        // written through it as well.
+        if let Some(&object) = type_source
+            .and_then(|ts| self.ir.value_call(ts))
+            .and_then(|call| self.ir.call_objects.get(&call))
+        {
+            return Some(object);
+        }
         type_source
-            .and_then(|ts| self.ir.new_object_copied_table(ts).or_else(|| self.ir.find_table_index(ts)))
+            .and_then(|ts| self.ir.find_table_index(ts))
             .or_else(|| {
                 // Don't inject fields into tables obtained from bracket access —
                 // the resolved_type points to the collection's value_type prototype,
@@ -3692,6 +3700,17 @@ impl<'a> Analysis<'a> {
                     // call can't type (`any`) or the function's own generic
                     // (`Mixin({}, mixin)` → `{} & T1`) — is that table.
                     Some(ValueType::Intersection(members)) => {
+                        // A call's object of this file (`Ir::call_object_type`: a frame
+                        // a function defines methods on, mixed into a class and
+                        // returned) is the value's own table, which no other value
+                        // shares.
+                        let mut objects = members.iter().filter_map(|m| match m {
+                            ValueType::Table(Some(idx)) if self.ir.is_call_object(*idx) => Some(*idx),
+                            _ => None,
+                        });
+                        if let (Some(object), None) = (objects.next(), objects.next()) {
+                            return Some(object);
+                        }
                         // What files write on a global a call creates isn't where this
                         // file's writes through the call's object land.
                         let mut known = members.iter().filter(|m| !matches!(m, ValueType::Any | ValueType::TypeVariable(_)))
@@ -5036,10 +5055,6 @@ impl<'a> Analysis<'a> {
                 let ty = self.resolve_function_call(expr_id, func, args, arg_ranges, ret_index, super::resolve_call::CallSiteInfo {
                     is_method_call: *is_method_call,
                 })?;
-                let ty = match self.ir.new_objects.get(&expr_id) {
-                    Some(&object) => self.ir.new_object_type(object, &ty),
-                    None => ty,
-                };
                 let ty = match self.ir.call_objects.get(&expr_id) {
                     Some(&object) => self.ir.call_object_type(object, &ty),
                     None => ty,

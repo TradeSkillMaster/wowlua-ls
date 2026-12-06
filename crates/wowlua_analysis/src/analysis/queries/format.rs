@@ -1890,8 +1890,14 @@ impl AnalysisResult {
                     let indent = "  ".repeat(depth + 1);
                     let mut seen: HashSet<&str> = HashSet::default();
                     let mut fields: Vec<String> = Vec::new();
-                    // This file's overlay first, as a read of the field sees it.
-                    for (name, field_info) in overlay.into_iter().flatten().chain(&table.fields) {
+                    // This file's overlay first, as a read of the field sees it. A
+                    // call's object (`Ir::call_object_type`) then reads the rest from
+                    // the tables it copies.
+                    let copied = self.ir.is_call_object(*table_idx).then_some(&table.parent_classes).into_iter().flatten();
+                    let copied_fields = copied.flat_map(|&parent| {
+                        self.ir.overlay_fields.get(&parent).into_iter().flatten().chain(&self.table(parent).fields)
+                    });
+                    for (name, field_info) in overlay.into_iter().flatten().chain(&table.fields).chain(copied_fields) {
                         if seen.insert(name.as_str()) {
                             let type_str = self.format_field_type(field_info, depth);
                             fields.push(format!("{}{}: {}", indent, name, type_str));
@@ -2629,11 +2635,16 @@ impl AnalysisResult {
             return vec![];
         }
         // An external class's instance carrying fields this file writes through it
-        // reads as `Class & { … }` in other files, so here too.
-        let ext_instance = |t: &ValueType| match t.strip_nil() {
-            ValueType::Table(Some(idx)) => idx.is_external(),
-            ValueType::Intersection(members) => members.iter().any(|m| matches!(m, ValueType::Table(Some(idx)) if idx.is_external())),
+        // reads as `Class & { … }` in other files, so here too; so does this file's
+        // call's object of one (`local f = CreateFrame(...)` + `function f:m()`).
+        let ext_member = |m: &ValueType| match m {
+            ValueType::Table(Some(idx)) => idx.is_external()
+                || matches!(self.ir.instance_class(m), Some(ValueType::Table(Some(class))) if class.is_external()),
             _ => false,
+        };
+        let ext_instance = |t: &ValueType| match t.strip_nil() {
+            ValueType::Intersection(members) => members.iter().any(ext_member),
+            other => ext_member(&other),
         };
         inferred.iter().enumerate().map(|(slot, rt)| match rt.as_ref() {
             Some(rt) => {

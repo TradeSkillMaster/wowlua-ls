@@ -1205,6 +1205,13 @@ impl<'a> Analysis<'a> {
 
                 let new_scope_idx = self.insert_function_definition(func, scope_idx, is_method);
                 let func_idx = FunctionIndex(self.ir.functions.len() - 1);
+                // `local Derived = CreateFromMixins(Base)` + `function Derived:Init()`:
+                // the function is the call's object's, which the lookups below find.
+                // A deeper path (`function Derived.Handlers.OnClick()`) defines it on
+                // a table the copy shares with the one it copies.
+                if names.len() == 2 {
+                    self.ir.name_call_object(root_name, scope_idx);
+                }
                 // For methods on a class, pass the class name so @return ClassName
                 // is treated as @return self and class-level generics are inherited.
                 // Prefer the name immediately before the method (e.g. "Widget" in
@@ -3794,7 +3801,6 @@ impl<'a> Analysis<'a> {
             type_narrows_class: None,
             returns_class_name: false,
             returns_enum: false,
-            returns_new: false,
             // A wrapper around a guard (`return issecretvalue(v)`) is one; an
             // `@secret-*` annotation replaces this below.
             secret: self.infer_secret_guard(func, inject_self, scope_idx)
@@ -4217,9 +4223,6 @@ impl<'a> Analysis<'a> {
         if annotations.returns_enum {
             self.ir.functions[func_idx.val()].returns_enum = true;
         }
-        if annotations.returns_new {
-            self.ir.functions[func_idx.val()].returns_new = true;
-        }
 
         // Apply @secret-* annotations (retail secret values).
         if let Some(mut meta) = annotations.secret_meta() {
@@ -4613,7 +4616,7 @@ impl<'a> Analysis<'a> {
     /// the fields its tables hold. `None` for a method call, a local bound to
     /// another value (`local Copy = CreateFromMixins`), or a callee only
     /// resolution tells.
-    pub(super) fn named_callee(&self, call: &crate::ast::FunctionCall<'_>, scope_idx: ScopeIndex) -> Option<FunctionIndex> {
+    fn named_callee(&self, call: &crate::ast::FunctionCall<'_>, scope_idx: ScopeIndex) -> Option<FunctionIndex> {
         let ident = call.identifier()?;
         if ident.is_call_to_self() {
             return None;

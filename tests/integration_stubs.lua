@@ -640,9 +640,9 @@ do
     function frameB:Configure(label) end
 
     frameA:Configure(1)
-    --     ^ hover: (method) function Frame:Configure(count: number)  def: local 636:5
+    --     ^ hover: (method) function Frame:Configure(count: number)  def: local 636:14
     frameB:Configure("x")
-    --     ^ hover: (method) function Frame:Configure(label: string)  def: local 640:5
+    --     ^ hover: (method) function Frame:Configure(label: string)  def: local 640:14
     --               ^ sig: fun(label: string)
 
     -- Argument type-checking (a fixpoint-resolved diagnostic, distinct from the
@@ -1339,6 +1339,23 @@ local function useConstrainedMixin(widget)
   return cr
   --     ^ hover: (local) cr: Frame & StyleHookMixin
 end
+
+-- A `@narrows-arg` helper reached through a field of a local table narrows a
+-- bare call's argument too.
+local MixKit = {}
+---@generic T, M
+---@narrows-arg 1
+---@param object T
+---@param mixin M
+---@return T & M
+function MixKit.Apply(object, mixin)
+  return Mixin(object, mixin)
+end
+
+local kitFrame = CreateFrame("Frame")
+MixKit.Apply(kitFrame, StyleHookMixin)
+kitFrame:ApplyStyle()
+--       ^ hover: (method) function StyleHookMixin:ApplyStyle()
 
 -- ── A helper mixing its parameter into a frame it returns ───────────────────
 -- An unannotated parameter a returned call's generic binds (`Mixin(f, mixin)`

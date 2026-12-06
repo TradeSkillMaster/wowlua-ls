@@ -2222,7 +2222,6 @@ impl<'a> Analysis<'a> {
             type_narrows_class: None,
             returns_class_name: false,
             returns_enum: false,
-            returns_new: false,
             secret: None,
             has_vararg_return: tuple_has_vararg_tail || non_tuple_vararg_return,
             see: Vec::new(),

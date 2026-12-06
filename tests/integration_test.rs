@@ -1054,26 +1054,6 @@ fn overlay_param_reassign() {
 }
 
 #[test]
-fn returns_new() {
-    run_annotation_tests(&TestConfig {
-        lua_file: "tests/returns-new.lua",
-        with_stubs: true,
-        scan_dir: None,
-    });
-}
-
-#[test]
-fn returns_new_crossfile() {
-    // A local copy exported to other files crosses with its own methods and the
-    // ones it copies (the language server's build harvests the namespace slot).
-    run_annotation_tests(&TestConfig {
-        lua_file: "tests/returns-new-crossfile/user.lua",
-        with_stubs: true,
-        scan_dir: Some("tests/returns-new-crossfile"),
-    });
-}
-
-#[test]
 fn mixin_data_params() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/mixin-data-params.lua",
@@ -2131,6 +2111,37 @@ fn returns_enum_crossfile() {
         lua_file: "tests/returns-enum/user.lua",
         with_stubs: true,
         scan_dir: Some("tests/returns-enum"),
+    });
+}
+
+#[test]
+fn local_call_object() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/local-call-object.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn local_call_object_crossfile() {
+    // A local derived mixin exported to other files crosses with what is defined
+    // through it and what it copies (the language server's build harvests the
+    // namespace slot).
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/local-call-object-crossfile/user.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/local-call-object-crossfile"),
+    });
+}
+
+#[test]
+fn local_call_object_defining_file() {
+    // The defining file reads its own exports as other files do.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/local-call-object-crossfile/defs.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/local-call-object-crossfile"),
     });
 }
 

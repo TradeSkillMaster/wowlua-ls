@@ -936,12 +936,6 @@ pub struct Ir {
     /// (`R.f = Call()` + `function R.f:m()`), by that call. See
     /// [`Self::call_object_table`].
     pub call_objects: HashMap<ExprId, TableIndex>,
-    /// The new table each call of a `@returns-new` function returns
-    /// (`local Derived = CreateFromMixins(Base)`), by that call: a method defined
-    /// through the call's value lands on it (`find_receiver_table_index`), and
-    /// once one has, the call resolves to it, reading the rest from the table it
-    /// copies ([`Self::new_object_type`]).
-    pub new_objects: HashMap<ExprId, TableIndex>,
     /// The table holding what files write on the global a call creates by name
     /// (`PreResolvedGlobals::call_global_instances`), by that call: the call's
     /// object is the global's, so a local it initializes reads those members as
@@ -2409,15 +2403,11 @@ impl Ir {
             // build time, as one through `t` itself does. Deferred past the fixpoint,
             // `Child.__index = Child` would come after the fixpoint has read
             // `Child.__index` for `setmetatable({}, Child)` (through `Base`).
-            // A method defined through a `@returns-new` call's value (`local Derived =
-            // CreateFromMixins(Base)`, `function Derived:Init()`) is the new table's,
-            // not the mixin's it would replace; a field written through it stays
-            // where it went before, the data the mixin's methods read through `self`
-            // (`obj.count = 0` after `local obj = CreateFromMixins(Base)`, landed by
-            // `Ir::new_object_copied_table`).
+            // A call whose object holds what is defined through it
+            // ([`Self::call_object_table`]) receives it there.
             Expr::FunctionCall { .. } => match self.setmetatable_target(expr_id) {
                 Some(target) => self.find_receiver_table_index(target, follow_declared, depth + 1),
-                None => match self.new_objects.get(&expr_id) {
+                None => match self.call_objects.get(&expr_id) {
                     Some(&object) if !follow_declared => Some(object),
                     _ => self.find_written_table(expr_id),
                 },
@@ -3358,6 +3348,24 @@ impl Ir {
         Some(object)
     }
 
+    /// [`Self::call_object_table`] for a function defined through the name
+    /// `root_name` (`function Derived:Init()`) whose value where `scope_idx` reads
+    /// it is a call's result (`local Derived = CreateFromMixins(Base)`): what is
+    /// defined through it belongs to the object the call returns, not to the
+    /// table the call's type names, as through a field holding the call.
+    pub(super) fn name_call_object(&mut self, root_name: &str, scope_idx: ScopeIndex) -> Option<TableIndex> {
+        let symbol_idx = self.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx)?;
+        if symbol_idx.is_external() {
+            return None;
+        }
+        let ver = &self.sym(symbol_idx).versions[self.version_for_scope(symbol_idx, scope_idx)];
+        let call = self.value_call(ver.type_source?)?;
+        if self.setmetatable_target(call).is_some() || self.find_written_table(call).is_some() {
+            return None;
+        }
+        self.call_object_table(call)
+    }
+
     /// The call whose result the value `expr` is: the call itself, through
     /// parentheses and the locals it initializes.
     pub(super) fn value_call(&self, expr: ExprId) -> Option<ExprId> {
@@ -3378,14 +3386,42 @@ impl Ir {
     /// `ty`, the type of a call whose object holds methods (`object`, see
     /// [`Self::call_object_table`]), as that object: a class it is an instance of
     /// replaced by `object` made an instance of that class — as the workspace
-    /// build keeps a field's methods (`keep_call_field_methods`) — or, without a
-    /// class, `object` added. A call that may return nil still may. A type that
-    /// is the object already (a call of a function returning the result of a call
-    /// it is the object of) stays.
+    /// build keeps a field's methods (`keep_call_field_methods`) — and else its
+    /// first table replaced by `object` reading the rest from it, as a copy of it
+    /// (`CreateFromMixins(A, B)` is `object & B`, its own `Init` over `A`'s). A
+    /// union of tables (`CreateFromMixins(cond and A or B)`) makes `object` read
+    /// from each, in order; an intersection without a table, or a table of a type
+    /// unknown here (`any`, a generic, a shape), has `object` added. A call that
+    /// may return nil still may. A type that is the object already (a call of a
+    /// function returning the result of a call it is the object of) stays, and
+    /// any other type (not a table) too.
     pub(super) fn call_object_type(&mut self, object: TableIndex, ty: &ValueType) -> ValueType {
+        let with_nil = |object_ty: ValueType| {
+            if ty.contains_nil() { ValueType::make_union(vec![object_ty, ValueType::Nil]) } else { object_ty }
+        };
         let mut members = match ty.strip_nil() {
             ValueType::Intersection(members) => members,
             table @ ValueType::Table(_) => vec![table],
+            ValueType::Union(members) if members.iter().all(|m| matches!(m, ValueType::Table(Some(_)))) => {
+                if !members.contains(&ValueType::Table(Some(object))) && self.tables[object.val()].parent_classes.is_empty() {
+                    let mut parents: Vec<TableIndex> = Vec::new();
+                    for m in &members {
+                        let ValueType::Table(Some(table)) = m else { continue };
+                        for parent in std::iter::once(*table).chain(self.table(*table).parent_classes.iter().copied()) {
+                            if parent != object && !parents.contains(&parent) {
+                                parents.push(parent);
+                            }
+                        }
+                    }
+                    self.tables[object.val()].parent_classes = parents;
+                }
+                return with_nil(ValueType::Table(Some(object)));
+            }
+            // A table whose type is unknown here (`CreateFromMixins(base)` of a
+            // parameter, a generic's `T`, another file's record): the object beside it.
+            other @ (ValueType::Any | ValueType::TypeVariable(_) | ValueType::TableShape(_)) => {
+                return with_nil(ValueType::Intersection(vec![ValueType::Table(Some(object)), other]));
+            }
             _ => return ty.clone(),
         };
         if members.contains(&ValueType::Table(Some(object))) {
@@ -3393,6 +3429,10 @@ impl Ir {
         }
         let class = members.iter().enumerate().find_map(|(i, m)| match m {
             ValueType::Table(Some(idx)) if *idx != object && self.table(*idx).class_name.is_some() => Some((i, *idx)),
+            _ => None,
+        });
+        let copied = members.iter().enumerate().find_map(|(i, m)| match m {
+            ValueType::Table(Some(idx)) if *idx != object => Some((i, *idx)),
             _ => None,
         });
         if let Some((i, class_idx)) = class {
@@ -3407,97 +3447,22 @@ impl Ir {
                 t.metatable_index = Some(class_idx);
             }
             members[i] = ValueType::Table(Some(object));
+        } else if let Some((i, copied)) = copied {
+            if self.tables[object.val()].parent_classes.is_empty() {
+                let mut parents = vec![copied];
+                parents.extend(self.table(copied).parent_classes.iter().copied().filter(|&p| p != copied && p != object));
+                self.tables[object.val()].parent_classes = parents;
+            }
+            members[i] = ValueType::Table(Some(object));
         } else {
             members.push(ValueType::Table(Some(object)));
         }
-        let object_ty = if members.len() == 1 { members.remove(0) } else { ValueType::Intersection(members) };
-        if ty.contains_nil() { ValueType::make_union(vec![object_ty, ValueType::Nil]) } else { object_ty }
-    }
-
-    /// `ty`, the type of a call of a `@returns-new` function, as the new table
-    /// `object` it returns, once a method is defined through it: its first table
-    /// replaced by `object` made a copy of that table — its parent, read where
-    /// `object` lacks a field, and its class, as a call's object is an instance of
-    /// its class ([`Self::call_object_type`]) — beside the rest
-    /// (`CreateFromMixins(A, B)` is `object & B`). A union of tables (`cond and A
-    /// or B`) makes `object` a copy of each, read in order; any other type (`any`)
-    /// is kept beside it. Until a method is, `ty` stays: the object is the tables
-    /// it copies.
-    pub(super) fn new_object_type(&mut self, object: TableIndex, ty: &ValueType) -> ValueType {
-        if self.tables[object.val()].fields.is_empty() {
-            return ty.clone();
-        }
-        let stripped = ty.strip_nil();
-        let with_nil = |object_ty: ValueType| {
-            if ty.contains_nil() { ValueType::make_union(vec![object_ty, ValueType::Nil]) } else { object_ty }
-        };
-        let mut members = match stripped {
-            ValueType::Intersection(members) => members,
-            table @ ValueType::Table(_) => vec![table],
-            ValueType::Union(members) if members.iter().all(|m| matches!(m, ValueType::Table(Some(_)))) => {
-                let copied: Vec<TableIndex> = members.iter().filter_map(|m| match m {
-                    ValueType::Table(Some(idx)) if *idx != object => Some(*idx),
-                    _ => None,
-                }).collect();
-                let mut parents: Vec<TableIndex> = Vec::new();
-                for &table in &copied {
-                    for parent in std::iter::once(table).chain(self.table(table).parent_classes.iter().copied()) {
-                        if parent != object && !parents.contains(&parent) {
-                            parents.push(parent);
-                        }
-                    }
-                }
-                self.tables[object.val()].parent_classes = parents;
-                return with_nil(ValueType::Table(Some(object)));
-            }
-            other => return with_nil(ValueType::Intersection(vec![ValueType::Table(Some(object)), other])),
-        };
-        if members.contains(&ValueType::Table(Some(object))) {
-            return ty.clone();
-        }
-        let Some((i, copied)) = members.iter().enumerate().find_map(|(i, m)| match m {
-            ValueType::Table(Some(idx)) => Some((i, *idx)),
-            _ => None,
-        }) else {
-            members.insert(0, ValueType::Table(Some(object)));
-            return with_nil(ValueType::Intersection(members));
-        };
-        let copied_table = self.table(copied);
-        let class_name = copied_table.class_name.clone();
-        let mut parents = vec![copied];
-        parents.extend(copied_table.parent_classes.iter().copied().filter(|&p| p != copied && p != object));
-        let t = &mut self.tables[object.val()];
-        t.parent_classes = parents;
-        t.class_name = class_name;
-        members[i] = ValueType::Table(Some(object));
         with_nil(if members.len() == 1 { members.remove(0) } else { ValueType::Intersection(members) })
     }
 
-    /// The table a field written through the value `expr` lands on when that
-    /// value is the new table of a `@returns-new` call ([`Self::new_object_type`]),
-    /// through the locals it initializes and `self` in the methods defined on it:
-    /// the table it copies, and that one's own when it is a copy too — where the
-    /// field went before. The copy holds the methods defined through it; the data
-    /// is read through `self` by the methods it copies as well (`obj.count = 0`
-    /// after `local obj = CreateFromMixins(Counter)`, `self.content = …` in a
-    /// copy's `Init` read by its base's `Refresh`).
-    pub(super) fn new_object_copied_table(&self, expr: ExprId) -> Option<TableIndex> {
-        let call = self.value_call(expr)?;
-        let &object = self.new_objects.get(&call)?;
-        let mut copied = object;
-        for _ in 0..8 {
-            if copied.is_external() || !self.is_new_object(copied) || self.tables[copied.val()].fields.is_empty() {
-                break;
-            }
-            copied = *self.tables[copied.val()].parent_classes.first()?;
-        }
-        (copied != object).then_some(copied)
-    }
-
-    /// Whether `table` is the new table a `@returns-new` call returns
-    /// ([`Self::new_objects`]).
-    pub(super) fn is_new_object(&self, table: TableIndex) -> bool {
-        self.new_objects.values().any(|&object| object == table)
+    /// Whether `table` stands for a call's object ([`Self::call_object_table`]).
+    pub(super) fn is_call_object(&self, table: TableIndex) -> bool {
+        self.call_objects.values().any(|&object| object == table)
     }
 
     pub fn get_field(&self, table_idx: TableIndex, field_name: &str) -> Option<&FieldInfo> {
@@ -5337,7 +5302,6 @@ impl<'a> Analysis<'a> {
                 annotated_targets: HashSet::default(),
                 field_write_targets: Vec::new(),
                 call_objects: HashMap::default(),
-                new_objects: HashMap::default(),
                 created_global_instances: HashMap::default(),
                 bound_field_reads: HashMap::default(),
                 bound_field_type_args: HashMap::default(),

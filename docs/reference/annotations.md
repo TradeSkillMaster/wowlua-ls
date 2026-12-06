@@ -112,7 +112,6 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 | `@creates-global N` | Calling this function with a string literal at param `N` creates a named global. The global's type is taken from the call's return type. |
 | `@generates-events N [Field]` | Calling this method with an array table at param `N` synthesizes an enum-like `Field` table (default `Event`) on the receiver class, one member per array entry. |
 | `@returns-enum` | A call passing only string literals returns an enum-like table: each argument becomes a member numbered by its position (`EnumUtil.MakeEnum`). |
-| `@returns-new` | Each call returns a new table holding its arguments' fields (`CreateFromMixins`): methods defined through the result belong to it, not to the tables it copies. |
 | `@callback-event-arg N` | Marks a callback-registry consumer method (`RegisterCallback`/`TriggerEvent`/…) whose argument `N` is an event name, enabling event-name completion and the `unknown-callback-event` diagnostic. |
 
 The LuaLS tags `@operator`, `@vararg`, `@package`, `@public`, `@async`, `@module`, `@source`, `@version`, and `@nodoc` are accepted without a diagnostic but have no effect.
@@ -258,37 +257,6 @@ An enum assigned to a global or a table field (`addon.State = EnumUtil.MakeEnum(
 keeps its members in other files. A call with any other argument
 (`EnumUtil.MakeEnum(unpack(names))`) returns the function's declared type. The
 built-in stubs annotate `EnumUtil.MakeEnum`.
-
-### `@returns-new`
-
-World of Warcraft's `CreateFromMixins(Base)` returns a new table with copies of
-`Base`'s fields, not `Base` itself. Mark such a function with `@returns-new`, and
-the methods you define through the result belong to the new table: the base
-keeps only its own, and the new table has both its own methods and the base's.
-
-```lua
----@generic ...M
----@param ... ...M
----@return & ...M
----@returns-new
-function CreateFromMixins(...) end
-
-local LayoutBase = {}
-function LayoutBase:Init(kind) self.kind = kind end
-function LayoutBase:GetKind() return self.kind end
-
-local ListLayout = CreateFromMixins(LayoutBase)
-function ListLayout:Init() self.items = {} end  -- ListLayout's own Init
-function ListLayout:GetItems() return self.items end
-
-ListLayout:GetKind()   -- OK: from LayoutBase
-LayoutBase:GetItems()  -- not a LayoutBase method
-```
-
-Fields written onto the new table (`obj.count = 0`, or `self.items = {}` in its
-methods) stay where they went before: they are the data the base's methods read
-through `self`. The built-in stubs annotate `CreateFromMixins` and
-`CreateAndInitFromMixin`.
 
 ### `@meta` and overriding built-in stubs
 

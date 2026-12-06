@@ -3020,7 +3020,7 @@ fn harvest_sigs(
                         .into_iter()
                         .enumerate()
                         .map(|(slot, t)| {
-                            let lifted = lift_signature_type(&t, ir, ext, Some(result), Some(path), globals, &type_vars);
+                            let lifted = lift_return_type(&t, ir, ext, Some(result), Some(path), globals, &type_vars);
                             // An `any` member of an intersection (`Frame & any`, a template the
                             // call couldn't type) is the defining file's type as much as the rest.
                             if matches!(&lifted, ValueType::Any) || matches!(&lifted, ValueType::Union(m) if m.contains(&ValueType::Any)) {
@@ -4224,7 +4224,10 @@ fn wrap_overlay_shape(
             crate::types::ExternalLocation::analyzed(def_path.to_path_buf(), fa.ident_start, fa.ident_end, ir.source_hash)
         });
     }
-    carried.onto(lifted, ext, None)
+    // With the file's `ir`, its own call's object (`Ir::call_object_table`) counts as
+    // its class: the defining file's display reads the value unlifted
+    // ([`carried_return_type`]).
+    carried.onto(lifted, ext, Some(ir))
 }
 
 /// True when ext class `idx` (or any ancestor) declares `field`. `parent_classes`
@@ -4363,11 +4366,20 @@ struct LiftGuard<'a> {
     /// The generics of the function whose signature is lifted ([`DeferredSig::generics`]),
     /// which keep their names; any other type variable means nothing elsewhere.
     type_vars: &'a [String],
+    /// Whether a call's object of a class carries its own members ([`lift_instance`]):
+    /// in a function's return type (`return frame` after `function frame.Close()`),
+    /// as its file shows it ([`carried_return_type`]); a parameter's (a method's
+    /// `self`) is the class, as there.
+    /// A field written such a value takes them from the call-field harvest
+    /// (`with_call_object`, `CarriedFields`) where that types the field; a copy of
+    /// a class written to a field (`ns.D = D` after `local D = CreateFromMixins(C)`
+    /// and `function D:m()`) still crosses as the class alone.
+    returned: bool,
 }
 
 impl<'a> LiftGuard<'a> {
     fn new(globals: &'a GlobalTables, path: Option<&'a Path>) -> Self {
-        Self { globals, path, tables_on_path: Vec::new(), funcs_on_path: Vec::new(), budget: LIFT_MEMBER_BUDGET, type_vars: &[] }
+        Self { globals, path, tables_on_path: Vec::new(), funcs_on_path: Vec::new(), budget: LIFT_MEMBER_BUDGET, type_vars: &[], returned: false }
     }
 
     /// Take `n` members from the budget; takes nothing and returns `false` when
@@ -4418,6 +4430,22 @@ fn lift_signature_type(
     lift_local_type_to_ext_depth(ty, ir, ext, 0, res, &mut guard)
 }
 
+/// [`lift_signature_type`] for a function's return type ([`LiftGuard::returned`]).
+fn lift_return_type(
+    ty: &ValueType,
+    ir: &Ir,
+    ext: &PreResolvedGlobals,
+    res: Option<&crate::analysis::AnalysisResult>,
+    path: Option<&Path>,
+    globals: &GlobalTables,
+    type_vars: &[String],
+) -> ValueType {
+    let mut guard = LiftGuard::new(globals, path);
+    guard.type_vars = type_vars;
+    guard.returned = true;
+    lift_local_type_to_ext_depth(ty, ir, ext, 0, res, &mut guard)
+}
+
 /// Depth-, cycle- and budget-guarded core of [`lift_local_type_to_ext_with`].
 ///
 /// Named (class) tables map by `class_name` through `ext.classes`, a `setmetatable`
@@ -4451,7 +4479,12 @@ fn lift_local_type_to_ext_depth(
             if let Some(name) = &info.class_name
                 && let Some(&ext_idx) = ext.classes.get(name)
             {
-                if info.metatable.is_some() && ir.classes.get(name) != Some(idx) {
+                // An instance carries its own members: a `setmetatable` one, or in
+                // a return type a call's object a file defines members through
+                // (`local g = CreateFrame(...)` + `function g.Close()`, returned).
+                if (info.metatable.is_some() || (guard.returned && ir.is_call_object(*idx)))
+                    && ir.classes.get(name) != Some(idx)
+                {
                     lift_instance(*idx, ext_idx, ir, ext, depth, res, guard)
                 } else {
                     ValueType::Table(Some(ext_idx))
@@ -4525,22 +4558,23 @@ fn lift_local_type_to_ext_depth(
                 let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
                 shape.closed = ir.is_closed_record(*idx);
                 let own = ValueType::TableShape(Box::new(shape));
-                // The new table a `@returns-new` call returns (`local Derived =
-                // CreateFromMixins(Base)` with methods of its own) holds those
-                // methods and reads the rest from the table it copies: it crosses
-                // as both, as its file reads it.
-                match info.parent_classes.first() {
-                    Some(&copied) if ir.is_new_object(*idx) => {
-                        guard.tables_on_path.push(*idx);
-                        let copied = lift_local_type_to_ext_depth(&ValueType::Table(Some(copied)), ir, ext, depth + 1, res, guard);
-                        guard.tables_on_path.pop();
-                        match copied {
-                            ValueType::Any | ValueType::Table(None) => own,
-                            copied => ValueType::Intersection(vec![own, copied]),
-                        }
-                    }
-                    _ => own,
+                // A classless call's object (`local Derived = CreateFromMixins(Base)`
+                // with methods of its own, `Ir::call_object_type`) holds what is
+                // defined through it and reads the rest from the tables it copies:
+                // it crosses as all of them, as its file reads it.
+                if !ir.is_call_object(*idx) || info.parent_classes.is_empty() {
+                    return own;
                 }
+                guard.tables_on_path.push(*idx);
+                let mut members = vec![own];
+                for &parent in &info.parent_classes {
+                    match lift_local_type_to_ext_depth(&ValueType::Table(Some(parent)), ir, ext, depth + 1, res, guard) {
+                        ValueType::Any | ValueType::Table(None) => {}
+                        lifted => members.push(lifted),
+                    }
+                }
+                guard.tables_on_path.pop();
+                if members.len() == 1 { members.remove(0) } else { ValueType::Intersection(members) }
             } else if info.is_shapeless() {
                 ValueType::Table(None)
             } else {
@@ -4565,15 +4599,28 @@ fn lift_local_type_to_ext_depth(
             ValueType::make_union(lifted)
         }
         // An instance member lifts to an intersection of its own; keep it flat.
-        ValueType::Intersection(members) => ValueType::Intersection(
-            members
-                .iter()
-                .flat_map(|m| match lift_local_type_to_ext_depth(m, ir, ext, depth, res, guard) {
-                    ValueType::Intersection(inner) => inner,
-                    lifted => vec![lifted],
-                })
-                .collect(),
-        ),
+        ValueType::Intersection(members) => {
+            // A call's object of a class lifts as `Class & { own }` ([`lift_instance`]);
+            // beside other members its own ones go last, as its file shows them
+            // (`Frame & Template & { … }`, `CarriedFields::onto`).
+            let mut lifted = Vec::new();
+            let mut own = Vec::new();
+            for m in members {
+                let instance = matches!(m, ValueType::Table(Some(idx))
+                    if !idx.is_external() && ir.is_call_object(*idx) && ir.table(*idx).class_name.is_some());
+                match lift_local_type_to_ext_depth(m, ir, ext, depth, res, guard) {
+                    ValueType::Intersection(inner) if instance => {
+                        for member in inner {
+                            if matches!(member, ValueType::TableShape(_)) { own.push(member) } else { lifted.push(member) }
+                        }
+                    }
+                    ValueType::Intersection(inner) => lifted.extend(inner),
+                    other => lifted.push(other),
+                }
+            }
+            lifted.extend(own);
+            ValueType::Intersection(lifted)
+        }
         ValueType::OpaqueAlias(name, inner) => {
             ValueType::OpaqueAlias(name.clone(), Box::new(lift_local_type_to_ext_depth(inner, ir, ext, depth, res, guard)))
         }
@@ -4638,7 +4685,8 @@ fn lift_field_type(
 }
 
 /// A `setmetatable` instance of ext class `class_idx` (`local h = setmetatable({},
-/// Holder)` then `h.count = 0`), lifted as `Holder & { count: number }`: the fields
+/// Holder)` then `h.count = 0`), or in a return type a call's object
+/// (`Ir::call_object_type`), lifted as `Holder & { count: number }`: the fields
 /// set on it that the class doesn't declare are typed like a record's and defined
 /// where they are set, so other files read the instance as its own file does.
 /// Past the depth cap, on a cycle, or over budget it is the bare class.

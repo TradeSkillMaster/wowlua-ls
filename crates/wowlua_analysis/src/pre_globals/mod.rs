@@ -172,7 +172,7 @@ fn substitute_annotation_type_inner(
 /// or any serialized type changes shape — or when serialized data changes
 /// meaning, like a new flavor bit in the `flavors` masks.
 pub const BLOB_MAGIC: u32 = 0x574F575F; // "WOW_"
-pub const BLOB_VERSION: u32 = 50;
+pub const BLOB_VERSION: u32 = 51;
 
 /// Wrapper for the precomputed stubs blob: the PreResolvedGlobals, plus what the
 /// workspace scans read of the stub declarations it was built from.
@@ -1810,7 +1810,6 @@ pub struct FnMeta<'a> {
     pub type_narrows_class_raw: Option<String>,
     pub returns_class_name_raw: bool,
     pub returns_enum_raw: bool,
-    pub returns_new_raw: bool,
     pub secret_raw: Option<Box<crate::secrets::SecretMeta>>,
     pub narrows_arg_raw: Option<usize>,
     pub stores_into_raw: Option<usize>,
@@ -1858,7 +1857,6 @@ impl<'a> FnMeta<'a> {
             type_narrows_class_raw: None,
             returns_class_name_raw: false,
             returns_enum_raw: false,
-            returns_new_raw: false,
             secret_raw: None,
             narrows_arg_raw: None,
             stores_into_raw: None,
@@ -1905,7 +1903,6 @@ impl<'a> FnMeta<'a> {
             type_narrows_class_raw: g.type_narrows_class.clone(),
             returns_class_name_raw: g.returns_class_name,
             returns_enum_raw: g.returns_enum,
-            returns_new_raw: g.returns_new,
             secret_raw: g.secret.clone(),
             narrows_arg_raw: g.narrows_arg,
             stores_into_raw: g.stores_into,
@@ -5598,7 +5595,6 @@ impl PreResolvedGlobals {
             type_narrows_class: None,
             returns_class_name: false,
             returns_enum: false,
-            returns_new: false,
             secret: None,
             has_vararg_return,
             see: Vec::new(),
@@ -5643,7 +5639,6 @@ impl PreResolvedGlobals {
             type_narrows_class_raw,
             returns_class_name_raw,
             returns_enum_raw,
-            returns_new_raw,
             secret_raw,
             narrows_arg_raw,
             stores_into_raw,
@@ -6011,7 +6006,6 @@ impl PreResolvedGlobals {
             type_narrows_class: type_narrows_class_raw,
             returns_class_name: returns_class_name_raw,
             returns_enum: returns_enum_raw,
-            returns_new: returns_new_raw,
             secret: secret_raw,
             has_vararg_return: non_self_returns.last().is_some_and(|r| matches!(r, AnnotationType::VarArgs(_)))
                 || tuple_ret.has_vararg_tail,

@@ -1247,7 +1247,6 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             mixin_parents: Vec::new(),
             returns_class_name: false,
             returns_enum: false,
-            returns_new: false,
             secret: None,
             inferred_guard: None,
         });
@@ -1314,7 +1313,6 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             mixin_parents: Vec::new(),
             returns_class_name: false,
             returns_enum: false,
-            returns_new: false,
             secret: None,
             inferred_guard: None,
         });

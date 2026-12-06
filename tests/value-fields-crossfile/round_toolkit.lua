@@ -104,7 +104,7 @@ end
 -- methods through too.
 local button = CreateFrame("Button", "RoundToggleButton", UIParent, "UIPanelCloseButton")
 function button:UpdateTip()
-    --          ^ hover: (method) function UIPanelCloseButton:UpdateTip()
+    --          ^ hover: (method) function Button:UpdateTip()
 end
 Addon.ToggleButton = button
 --    ^ hover: (field) ToggleButton: UIPanelCloseButton {

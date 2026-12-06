@@ -70,7 +70,7 @@ const KNOWN_TAGS: &[&str] = &[
     "class", "field", "alias", "param", "return", "type", "enum",
     "meta", "overload", "defclass", "deprecated", "nodiscard", "noreturn", "constructor",
     "generic", "private", "protected", "accessor", "diagnostic",
-    "builds-field", "built-name", "built-extends", "type-narrows", "returns-class-name", "returns-enum", "returns-new", "narrows-arg", "stores-into",
+    "builds-field", "built-name", "built-extends", "type-narrows", "returns-class-name", "returns-enum", "narrows-arg", "stores-into",
     "creates-global", "generates-events", "callback-event-arg", "correlated", "flavor-narrows", "event", "requires",
     "secret-when", "secret-args", "secret-aspect", "secret-guard", "secret-unless",
     "secret-clears", "secret-restriction-guard", "secret-precondition", "secret-satisfies",

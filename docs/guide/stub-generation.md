@@ -103,7 +103,7 @@ Hand-written override files in `stubs/overrides/` take precedence over vendor st
 | `LibSharedMedia-3.0.lua` | Full replacement of the vendored LibSharedMedia annotations: `mediatype` is `string` (not a closed enum) so custom media types registered via `:Register` type-check |
 | `LibStub.lua` | Library version management |
 | `loadstring.lua` | `loadstring` return tuple (compiled chunk, or nil + error message) |
-| `MixinFunctions.lua` | Variadic generics for `Mixin`/`CreateFromMixins`/`CreateAndInitFromMixin`: `(T, ...M) → T & ...M`, and `@returns-new` on the two that return a new table |
+| `MixinFunctions.lua` | Variadic generics for `Mixin`/`CreateFromMixins`/`CreateAndInitFromMixin`: `(T, ...M) → T & ...M` |
 | `NamePlateBaseMixin.lua` | Base mixin for name plates |
 | `newproxy.lua` | Userdata proxy creation |
 | `next.lua` | Generic next iterator with `K!, V!` |

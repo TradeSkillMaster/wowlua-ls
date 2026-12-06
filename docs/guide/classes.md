@@ -382,13 +382,24 @@ local obj = CreateFromMixins(DraggableMixin, TooltipMixin)
 -- obj: DraggableMixin & TooltipMixin
 ```
 
-The new object is a copy, so methods you define on it are its own. A derived
-mixin kept in a local doesn't change the mixin it copies:
+The new object is a copy, so a derived mixin kept in a local doesn't change the
+mixin it copies. Once you define a method on it (`function ListLayout:Init()`),
+it holds that method and the fields written through it, and reads the rest from
+the mixin:
 
 ```lua
 local ListLayout = CreateFromMixins(LayoutBase)
-function ListLayout:Init() end  -- ListLayout's Init; LayoutBase keeps its own
+function ListLayout:Init()  -- ListLayout's Init; LayoutBase keeps its own
+    self.items = {}         -- ListLayout's field, not LayoutBase's
+end
+ListLayout:GetKind()        -- OK: from LayoutBase
 ```
+
+This works like declaring `---@class ListLayout : LayoutBase` on the local, and
+the same goes for a function defined on the result of any other call. A method of
+the base that reads a field only the copy sets (`self.items` in a `LayoutBase`
+method) doesn't see it; declare the field on the base (`---@field items table?`)
+if every copy has it.
 
 A helper that applies a mixin it takes as a parameter and returns the result is generic in that parameter, without annotations. Each call gets the mixin it passes:
 
