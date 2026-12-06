@@ -3913,6 +3913,127 @@ end
     assert!(!out.contains("function CreateTypedObject"), "{out}");
 }
 
+#[test]
+fn inferred_returns_read_local_derived_mixins_as_their_stub_class() {
+    // wow-ui-source declares some derived mixins as file locals
+    // (`local Derived = CreateFromMixins(Base)`), which the stubs declare as a
+    // global class: the annotated copy of the file `@class Derived : Base`, the
+    // generated utilities its methods. The raw local is typed as its base, so a
+    // factory returning `CreateAndInitFromMixin(Derived)` must still read
+    // `Derived` as the stubs' class, not the base. A local the stubs declare no
+    // class for stays the file's own.
+    let root = std::env::temp_dir().join("wowlua-ls-test-inferred-returns-local-mixins");
+    let _ = std::fs::remove_dir_all(&root);
+    let stub_dir = root.join("stubs");
+    let iface = root.join("ui/Interface/AddOns/Blizzard_Test");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(
+        stub_dir.join("Mixin.lua"),
+        r#"---@meta _
+---@generic ...M
+---@param ... ...M
+---@return & ...M
+---@returns-new
+function CreateFromMixins(...) end
+
+---@generic T
+---@param mixin T
+---@param ... any
+---@return T
+---@returns-new
+function CreateAndInitFromMixin(mixin, ...) end
+"#,
+    ).unwrap();
+    std::fs::write(
+        stub_dir.join("Layouts.lua.annotated.lua"),
+        r#"--- @class LayoutBaseMixin
+LayoutBaseMixin = {};
+
+function LayoutBaseMixin:Init(kind)
+	self.kind = kind;
+end
+
+local ListLayoutMixin = CreateFromMixins(LayoutBaseMixin);--- @class ListLayoutMixin : LayoutBaseMixin
+
+function ListLayoutMixin:Init()
+	LayoutBaseMixin.Init(self, 1);
+	self.items = {};
+end
+
+function ListLayoutMixin:GetItems()
+	return self.items;
+end
+
+function CreateListLayout()
+	return CreateAndInitFromMixin(ListLayoutMixin);
+end
+"#,
+    ).unwrap();
+    std::fs::write(
+        stub_dir.join("Utilities.lua"),
+        r#"---@meta _
+---@class LayoutBaseMixin
+LayoutBaseMixin = {}
+function LayoutBaseMixin:Init(kind) end
+
+---@class ListLayoutMixin
+ListLayoutMixin = {}
+function ListLayoutMixin:GetItems() end
+function ListLayoutMixin:Init() end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("Layouts.lua"),
+        r#"LayoutBaseMixin = {};
+
+function LayoutBaseMixin:Init(kind)
+	self.kind = kind;
+end
+
+local ListLayoutMixin = CreateFromMixins(LayoutBaseMixin);
+
+function ListLayoutMixin:Init()
+	LayoutBaseMixin.Init(self, 1);
+	self.items = {};
+end
+
+function ListLayoutMixin:GetItems()
+	return self.items;
+end
+
+function CreateListLayout()
+	return CreateAndInitFromMixin(ListLayoutMixin);
+end
+
+local PrivateLayoutMixin = CreateFromMixins(LayoutBaseMixin);
+
+function CreatePrivateLayout()
+	return CreateAndInitFromMixin(PrivateLayoutMixin);
+end
+"#,
+    ).unwrap();
+
+    let scan = crate::lsp::scan_paths_with_overrides(
+        &["Mixin.lua", "Layouts.lua.annotated.lua", "Utilities.lua"].map(|f| stub_dir.join(f)),
+        &HashSet::default(),
+        None,
+        &crate::annotations::StubScanIndex::default(),
+        &crate::annotations::CreatesGlobalMap::default(),
+    );
+    let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
+    let inferred = infer_fxml_return_types(
+        &root.join("ui"),
+        std::sync::Arc::new(pg),
+        &HashSet::from_iter(["CreateListLayout", "CreatePrivateLayout"].map(String::from)),
+        &HashSet::default(),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let returns = |name: &str| inferred.get(name).map(|r| r.returns.clone());
+    assert_eq!(returns("CreateListLayout"), Some(vec!["ListLayoutMixin".to_string()]));
+    assert_eq!(returns("CreatePrivateLayout"), Some(vec!["LayoutBaseMixin".to_string()]));
+}
+
 /// What the test server does with a connection once it has read the request.
 enum Reply {
     /// Send these bytes and close the connection.

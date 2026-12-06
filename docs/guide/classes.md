@@ -382,6 +382,14 @@ local obj = CreateFromMixins(DraggableMixin, TooltipMixin)
 -- obj: DraggableMixin & TooltipMixin
 ```
 
+The new object is a copy, so methods you define on it are its own. A derived
+mixin kept in a local doesn't change the mixin it copies:
+
+```lua
+local ListLayout = CreateFromMixins(LayoutBase)
+function ListLayout:Init() end  -- ListLayout's Init; LayoutBase keeps its own
+```
+
 A helper that applies a mixin it takes as a parameter and returns the result is generic in that parameter, without annotations. Each call gets the mixin it passes:
 
 ```lua

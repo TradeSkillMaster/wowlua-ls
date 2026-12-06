@@ -556,6 +556,11 @@ pub struct ExternalGlobal {
     /// `EnumUtil.MakeEnum` override is the canonical source).
     #[serde(default)]
     pub returns_enum: bool,
+    /// `@returns-new` — each call returns a new table holding its arguments'
+    /// fields. Rides the stub blob (the `CreateFromMixins` override is the
+    /// canonical source).
+    #[serde(default)]
+    pub returns_new: bool,
     /// `@secret-*` metadata (retail secret values). Rides the stub blob.
     #[serde(default)]
     pub secret: Option<Box<crate::secrets::SecretMeta>>,
@@ -632,6 +637,7 @@ impl ExternalGlobal {
             mixin_parents: Vec::new(),
             returns_class_name: false,
             returns_enum: false,
+            returns_new: false,
             secret: None,
             inferred_guard: None,
         }
@@ -1742,6 +1748,7 @@ pub fn scan_method_funcall_self_fields(
             mixin_parents: Vec::new(),
             returns_class_name: false,
             returns_enum: false,
+            returns_new: false,
             secret: None,
             inferred_guard: None,
         });

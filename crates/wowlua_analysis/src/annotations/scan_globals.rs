@@ -1323,6 +1323,7 @@ impl CtorEntryScan<'_> {
             mixin_parents: Vec::new(),
             returns_class_name: false,
             returns_enum: false,
+            returns_new: false,
             secret: None,
             inferred_guard: None,
         }
@@ -1523,6 +1524,7 @@ fn build_func_external(
         mixin_parents: Vec::new(),
         returns_class_name: annotations.returns_class_name,
         returns_enum: annotations.returns_enum,
+        returns_new: annotations.returns_new,
         secret,
         inferred_guard: crate::analysis::guard_functions::infer_guard(func, is_colon),
     }
@@ -2558,6 +2560,7 @@ pub fn scan_file_globals_with_synth(
                                 mixin_parents,
                                 returns_class_name: false,
                                 returns_enum: false,
+                                returns_new: false,
                                 secret: None,
                                 inferred_guard: None,
                             });
@@ -2827,6 +2830,7 @@ pub fn scan_file_globals_with_synth(
                                 mixin_parents: Vec::new(),
                                 returns_class_name: false,
                                 returns_enum: false,
+                                returns_new: false,
                                 secret: None,
                                 inferred_guard: None,
                             });
@@ -3146,6 +3150,7 @@ pub fn scan_file_globals_with_synth(
                     mixin_parents: Vec::new(),
                     returns_class_name: false,
                     returns_enum: false,
+                    returns_new: false,
                     secret: None,
                     inferred_guard: None,
                 });
@@ -3400,6 +3405,7 @@ pub fn scan_file_globals_with_synth(
                 mixin_parents: Vec::new(),
                 returns_class_name: false,
                 returns_enum: false,
+                returns_new: false,
                 secret: None,
                 inferred_guard: None,
             });
@@ -3905,6 +3911,7 @@ pub fn scan_created_globals(
                 mixin_parents: Vec::new(),
                 returns_class_name: false,
                 returns_enum: false,
+                returns_new: false,
                 secret: None,
                 inferred_guard: None,
             });

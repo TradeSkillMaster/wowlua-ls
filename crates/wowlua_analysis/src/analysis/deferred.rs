@@ -4524,7 +4524,23 @@ fn lift_local_type_to_ext_depth(
                 let field_defs = local_field_defs(ir, *idx, &names, guard.path);
                 let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
                 shape.closed = ir.is_closed_record(*idx);
-                ValueType::TableShape(Box::new(shape))
+                let own = ValueType::TableShape(Box::new(shape));
+                // The new table a `@returns-new` call returns (`local Derived =
+                // CreateFromMixins(Base)` with methods of its own) holds those
+                // methods and reads the rest from the table it copies: it crosses
+                // as both, as its file reads it.
+                match info.parent_classes.first() {
+                    Some(&copied) if ir.is_new_object(*idx) => {
+                        guard.tables_on_path.push(*idx);
+                        let copied = lift_local_type_to_ext_depth(&ValueType::Table(Some(copied)), ir, ext, depth + 1, res, guard);
+                        guard.tables_on_path.pop();
+                        match copied {
+                            ValueType::Any | ValueType::Table(None) => own,
+                            copied => ValueType::Intersection(vec![own, copied]),
+                        }
+                    }
+                    _ => own,
+                }
             } else if info.is_shapeless() {
                 ValueType::Table(None)
             } else {

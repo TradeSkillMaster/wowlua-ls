@@ -609,6 +609,7 @@ mod tests {
             type_narrows_class: None,
             returns_class_name: false,
             returns_enum: false,
+            returns_new: false,
             secret: None,
             has_vararg_return: false,
             see: Vec::new(),

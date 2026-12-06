@@ -1663,6 +1663,7 @@ impl AnalysisResult {
             ("type-narrows",   "Type guard that narrows target param",    F,         None),
             ("returns-class-name", "Return value names receiver's class (narrows on ==)", F, None),
             ("returns-enum",   "String arguments become members of the returned table", F, None),
+            ("returns-new",    "Each call returns a new table holding its arguments' fields", F, None),
             ("flavor-narrows", "Flavor guard that narrows WoW API availability", F,  None),
             ("narrows-arg",    "In-place argument type narrowing",        F,         Some("narrows-arg ${1:N}")),
             ("stores-into",    "Call stores its T arguments as elements of argument N", F, Some("stores-into ${1:N}")),
@@ -1746,7 +1747,7 @@ impl AnalysisResult {
                         let tag = after_at.split(|c: char| c.is_whitespace()).next().unwrap_or("");
                         match tag {
                             "param" | "return" | "generic" | "builds-field" | "built-name"
-                            | "built-extends" | "type-narrows" | "returns-class-name" | "returns-enum" | "defclass" | "flavor-narrows"
+                            | "built-extends" | "type-narrows" | "returns-class-name" | "returns-enum" | "returns-new" | "defclass" | "flavor-narrows"
                             | "narrows-arg" | "stores-into" | "creates-global" | "requires"
                             | "secret-args" | "secret-aspect" | "secret-guard" | "secret-unless" => {
                                 has_function_tag = true;

@@ -47,6 +47,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.mixin_parents == y.mixin_parents
         && x.returns_class_name == y.returns_class_name
         && x.returns_enum == y.returns_enum
+        && x.returns_new == y.returns_new
         && x.stores_into == y.stores_into
         && x.type_narrows == y.type_narrows
         && x.type_narrows_class == y.type_narrows_class

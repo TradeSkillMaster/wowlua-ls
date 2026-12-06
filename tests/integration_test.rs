@@ -1054,6 +1054,26 @@ fn overlay_param_reassign() {
 }
 
 #[test]
+fn returns_new() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/returns-new.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn returns_new_crossfile() {
+    // A local copy exported to other files crosses with its own methods and the
+    // ones it copies (the language server's build harvests the namespace slot).
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/returns-new-crossfile/user.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/returns-new-crossfile"),
+    });
+}
+
+#[test]
 fn mixin_data_params() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/mixin-data-params.lua",

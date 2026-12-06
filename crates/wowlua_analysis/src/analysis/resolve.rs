@@ -383,9 +383,12 @@ impl<'a> Analysis<'a> {
                         // so field accesses get re-evaluated. A table named after its
                         // metatable's class (a `setmetatable` instance or subclass)
                         // stays: it is no copy of the class, and holds the fields its
-                        // methods write through `self`.
+                        // methods write through `self`. So does the new table a
+                        // `@returns-new` call returns (`Ir::new_objects`), holding
+                        // the methods defined through it.
                         if let Some(ValueType::Table(Some(old_idx))) = &current_type
                             && self.table(*old_idx).metatable.is_none()
+                            && !self.ir.is_new_object(*old_idx)
                             && let Some(class_name) = self.table(*old_idx).class_name.clone()
                                 && let Some(&new_idx) = self.ir.classes.get(&class_name)
                                     && new_idx != *old_idx {
@@ -3658,7 +3661,7 @@ impl<'a> Analysis<'a> {
     fn deferred_receiver_table_idx(&self, sym_idx: SymbolIndex, ver_idx: usize) -> Option<TableIndex> {
         let type_source = self.ir.sym(sym_idx).versions[ver_idx].type_source;
         type_source
-            .and_then(|ts| self.ir.find_table_index(ts))
+            .and_then(|ts| self.ir.new_object_copied_table(ts).or_else(|| self.ir.find_table_index(ts)))
             .or_else(|| {
                 // Don't inject fields into tables obtained from bracket access —
                 // the resolved_type points to the collection's value_type prototype,
@@ -5033,6 +5036,10 @@ impl<'a> Analysis<'a> {
                 let ty = self.resolve_function_call(expr_id, func, args, arg_ranges, ret_index, super::resolve_call::CallSiteInfo {
                     is_method_call: *is_method_call,
                 })?;
+                let ty = match self.ir.new_objects.get(&expr_id) {
+                    Some(&object) => self.ir.new_object_type(object, &ty),
+                    None => ty,
+                };
                 let ty = match self.ir.call_objects.get(&expr_id) {
                     Some(&object) => self.ir.call_object_type(object, &ty),
                     None => ty,

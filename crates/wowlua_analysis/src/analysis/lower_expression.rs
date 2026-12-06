@@ -1487,6 +1487,13 @@ impl<'a> Analysis<'a> {
         if let Some(instance) = self.created_global_instance(call) {
             self.ir.created_global_instances.insert(call_expr, instance);
         }
+        if ret_index == 0 && !discarded
+            && self.named_callee(call, scope_idx).is_some_and(|f| self.ir.func(f).returns_new)
+        {
+            let object = TableIndex(self.ir.tables.len());
+            self.ir.tables.push(TableInfo::default());
+            self.ir.new_objects.insert(call_expr, object);
+        }
         call_expr
     }
 

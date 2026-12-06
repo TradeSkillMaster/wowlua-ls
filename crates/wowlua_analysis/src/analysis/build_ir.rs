@@ -3794,6 +3794,7 @@ impl<'a> Analysis<'a> {
             type_narrows_class: None,
             returns_class_name: false,
             returns_enum: false,
+            returns_new: false,
             // A wrapper around a guard (`return issecretvalue(v)`) is one; an
             // `@secret-*` annotation replaces this below.
             secret: self.infer_secret_guard(func, inject_self, scope_idx)
@@ -4216,6 +4217,9 @@ impl<'a> Analysis<'a> {
         if annotations.returns_enum {
             self.ir.functions[func_idx.val()].returns_enum = true;
         }
+        if annotations.returns_new {
+            self.ir.functions[func_idx.val()].returns_new = true;
+        }
 
         // Apply @secret-* annotations (retail secret values).
         if let Some(mut meta) = annotations.secret_meta() {
@@ -4584,24 +4588,8 @@ impl<'a> Analysis<'a> {
         let ident = call.identifier()?;
         let names = ident.names();
         let name = names.last()?;
-        if names.len() == 1 && !ident.is_call_to_self()
-            && let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(name.clone()), scope_idx)
-        {
-            let func = if sym_idx.is_external() {
-                match self.ir.sym(sym_idx).versions.last().and_then(|v| v.resolved_type.as_ref()) {
-                    Some(ValueType::Function(Some(idx))) => Some(*idx),
-                    _ => None,
-                }
-            } else {
-                let ver = self.ir.version_for_scope(sym_idx, scope_idx);
-                match self.ir.sym(sym_idx).versions[ver].type_source.map(|ts| self.ir.expr(ts)) {
-                    Some(Expr::FunctionDef(idx)) => Some(*idx),
-                    _ => None,
-                }
-            };
-            if let Some(arg) = func.and_then(|f| self.ir.func(f).narrows_arg) {
-                return Some((arg, true));
-            }
+        if let Some(arg) = self.named_callee(call, scope_idx).and_then(|f| self.ir.func(f).narrows_arg) {
+            return Some((arg, true));
         }
         let mut found = match self.ir.ext.narrows_arg_by_name(name) {
             Some(None) => return None,
@@ -4618,6 +4606,50 @@ impl<'a> Analysis<'a> {
             }
         }
         found.map(|arg| (arg, false))
+    }
+
+    /// The function a call's callee holds where the call is built: a name or a
+    /// dotted path (`Lib.Copy`) whose root is an external global or a local, and
+    /// the fields its tables hold. `None` for a method call, a local bound to
+    /// another value (`local Copy = CreateFromMixins`), or a callee only
+    /// resolution tells.
+    pub(super) fn named_callee(&self, call: &crate::ast::FunctionCall<'_>, scope_idx: ScopeIndex) -> Option<FunctionIndex> {
+        let ident = call.identifier()?;
+        if ident.is_call_to_self() {
+            return None;
+        }
+        let names = ident.names();
+        let (root, fields) = names.split_first()?;
+        let sym_idx = self.get_symbol(&SymbolIdentifier::Name(root.clone()), scope_idx)?;
+        let mut value = if sym_idx.is_external() {
+            self.ir.sym(sym_idx).versions.last()?.resolved_type.clone()?
+        } else {
+            let ver = self.ir.version_for_scope(sym_idx, scope_idx);
+            self.built_value(self.ir.sym(sym_idx).versions[ver].type_source?)?
+        };
+        for field in fields {
+            let ValueType::Table(Some(table)) = value else { return None };
+            let fi = self.ir.get_field(table, field)?;
+            value = match &fi.annotation {
+                Some(annotation) => annotation.clone(),
+                None => self.built_value(fi.expr)?,
+            };
+        }
+        match value {
+            ValueType::Function(Some(idx)) => Some(idx),
+            _ => None,
+        }
+    }
+
+    /// The function or table `expr` holds where it is built
+    /// ([`Self::named_callee`]).
+    fn built_value(&self, expr: ExprId) -> Option<ValueType> {
+        match self.ir.expr(expr) {
+            Expr::FunctionDef(idx) => Some(ValueType::Function(Some(*idx))),
+            Expr::TableConstructor(idx) => Some(ValueType::Table(Some(*idx))),
+            Expr::Literal(vt @ (ValueType::Function(Some(_)) | ValueType::Table(Some(_)))) => Some(vt.clone()),
+            _ => None,
+        }
     }
 
     /// Narrow the argument a statement call's `@narrows-arg` callee names

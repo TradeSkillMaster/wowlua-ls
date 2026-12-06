@@ -3,8 +3,8 @@
 -- version, so the addon doesn't target Forever: this file runs on Retail alone
 -- and Retail APIs that Forever lacks don't warn.
 
-GetPetFoodTypes()
+C_MawBuffs.HasAnyMawBuffs()
 -- ^ def: external
 
-C_GameRules.GetForeverExperiencePreset()
+C_SwingTimer.IsTargetWithinSwingRange(Enum.PlayerSwingType.MainHand)
 -- ^ diag: wrong-flavor-api

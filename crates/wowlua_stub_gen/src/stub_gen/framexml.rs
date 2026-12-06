@@ -187,6 +187,60 @@ fn tail_call_vararg_elem(
     Some(elem.to_string())
 }
 
+/// The lines of wow-ui-source that shadow a stub declaration, commented out
+/// before the engine runs over the source against the stubs (`strip`), so it
+/// resolves those names from the stubs, which have their `@class` / `@return`
+/// annotations.
+struct StubShadowing {
+    /// A top-level global assignment: the source's
+    /// `TreeDataProviderMixin = CreateFromMixins(CallbackRegistryMixin)` would
+    /// collapse the stubs' class to the chain root, and
+    /// `AnchorUtil.CreateAnchor = GenerateClosure(CreateAndInitFromMixin, AnchorMixin)`
+    /// would shadow the stubs' typed `@return AnchorMixin`. Matches any column-0
+    /// uppercase assignment regardless of scope nesting, which is acceptable for
+    /// FrameXML: it indents code inside function bodies/do-end blocks, so a
+    /// column-0 uppercase assignment is reliably a top-level definition.
+    global_assign: regex_lite::Regex,
+    /// A file-local derived mixin, `local Derived = CreateFromMixins(Base);` on
+    /// one line, which the annotated copy of the file declares
+    /// `@class Derived : Base`. The engine types the local as its own copy of the
+    /// base, not the stubs' class, so `CreateAndInitFromMixin(Derived)` returned
+    /// the base. Only a name the stubs declare as a class and a global is
+    /// commented out; any other local stays the file's own.
+    local_mixin: regex_lite::Regex,
+}
+
+impl StubShadowing {
+    fn new(global_assign: &str) -> Self {
+        Self {
+            global_assign: regex_lite::Regex::new(global_assign).unwrap(),
+            local_mixin: regex_lite::Regex::new(
+                r"^local\s+([A-Za-z_]\w*)\s*=\s*CreateFromMixins\s*\([\w\s,.]*\)\s*;?\s*(?:--.*)?$",
+            ).unwrap(),
+        }
+    }
+
+    fn strip(&self, raw: &str, pre_globals: &crate::pre_globals::PreResolvedGlobals) -> String {
+        raw.lines()
+            .map(|line| {
+                if self.global_assign.is_match(line) || self.shadows_stub_mixin(line, pre_globals) {
+                    format!("--{line}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn shadows_stub_mixin(&self, line: &str, pre_globals: &crate::pre_globals::PreResolvedGlobals) -> bool {
+        let Some(cap) = self.local_mixin.captures(line) else { return false };
+        let name = &cap[1];
+        let id = crate::types::SymbolIdentifier::Name(name.to_string());
+        pre_globals.classes.contains_key(name)
+            && (pre_globals.scope0_symbols.contains_key(&id) || pre_globals.framexml_scope0_symbols.contains_key(&id))
+    }
+}
 
 /// Run the analysis engine on FrameXML Lua source files to infer return types
 /// for global functions that lack `@return` annotations in the vendor stubs.
@@ -218,18 +272,9 @@ pub(in crate::stub_gen) fn infer_fxml_return_types(
     let mut lua_files = Vec::new();
     collect_lua_paths(&interface_dir, &mut lua_files);
 
-    // Matches top-level global assignments: `GlobalName = expr` or dotted field
-    // assignments `GlobalName.Field = expr`.  Lines matching this regex are
-    // commented out before analysis, so the engine resolves these names from
-    // precomputed stubs (which have proper @class / @return annotations)
-    // instead of the source-level assignments.  Without this, source lines like
-    //   `AnchorUtil.CreateAnchor = GenerateClosure(CreateAndInitFromMixin, AnchorMixin)`
-    // shadow the stub's typed `@return AnchorMixin` definition.
-    // Limitation: matches any column-0 uppercase assignment regardless of scope
-    // nesting.  This is acceptable for Blizzard FrameXML which conventionally
-    // indents code inside function bodies/do-end blocks, so column-0 uppercase
-    // assignments are reliably top-level definitions.
-    let global_assign_re = regex_lite::Regex::new(r"^[A-Z]\w+(?:\.\w+)*\s*=\s").unwrap();
+    // Top-level global assignments `GlobalName = expr` and dotted field
+    // assignments `GlobalName.Field = expr`.
+    let shadowing = StubShadowing::new(r"^[A-Z]\w+(?:\.\w+)*\s*=\s");
 
     // Pre-filter regex: quickly check if a file contains any global function
     // or table method definition (column-0 `function Name(` or `function Name.`
@@ -248,21 +293,7 @@ pub(in crate::stub_gen) fn infer_fxml_return_types(
             return vec![];
         }
 
-        // Comment out top-level global assignments to prevent shadowing of
-        // precomputed stub classes. FrameXML source defines mixin globals via
-        // chains like `TreeDataProviderMixin = CreateFromMixins(CallbackRegistryMixin)`,
-        // which collapses class types to the chain root. By removing these, the
-        // analysis resolves mixin names from the stubs (where they have @class types).
-        let content: String = raw_content.lines()
-            .map(|line| {
-                if global_assign_re.is_match(line) {
-                    format!("--{line}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let content = shadowing.strip(&raw_content, &pre_globals);
 
         let tree = crate::syntax::parser::parse(&content);
         let mut analysis = Analysis::new_with_tree(&tree, pre_globals.clone(), AnalysisConfig::default());
@@ -429,9 +460,8 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
         .filter(|(_, fields)| fields.len() >= 3)
         .collect();
 
-    // Same source cleanup as infer_fxml_return_types: comment out top-level
-    // global assignments to prevent shadowing of precomputed stub class types.
-    let global_assign_re = regex_lite::Regex::new(r"^[A-Z]\w+\s*=\s").unwrap();
+    // Same source cleanup as infer_fxml_return_types, over undotted globals.
+    let shadowing = StubShadowing::new(r"^[A-Z]\w+\s*=\s");
 
     // Authoritative runtime-field writes onto a class-typed global, e.g.
     // `EncounterJournal.instanceID = ...`. The receiver is itself a known
@@ -445,16 +475,7 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
     let per_file: Vec<HashMap<String, HashSet<String>>> = lua_files.par_iter().map(|path| {
         let Ok(raw_content) = std::fs::read_to_string(path) else { return HashMap::default() };
 
-        let content: String = raw_content.lines()
-            .map(|line| {
-                if global_assign_re.is_match(line) {
-                    format!("--{line}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let content = shadowing.strip(&raw_content, &pre_globals);
 
         let tree = crate::syntax::parser::parse(&content);
         let mut analysis = Analysis::new_with_tree(&tree, pre_globals.clone(), AnalysisConfig::default());

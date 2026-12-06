@@ -7,7 +7,7 @@ use crate::syntax::stack::ensure_sufficient_stack;
 const FUNCTION_LEVEL_TAGS: &[&str] = &[
     "param", "return", "overload", "generic", "nodiscard", "noreturn", "deprecated",
     "constructor", "builds-field", "built-name", "built-extends",
-    "type-narrows", "returns-class-name", "returns-enum", "defclass", "narrows-arg", "stores-into", "creates-global", "generates-events",
+    "type-narrows", "returns-class-name", "returns-enum", "returns-new", "defclass", "narrows-arg", "stores-into", "creates-global", "generates-events",
     "callback-event-arg", "requires", "secret-when", "secret-args", "secret-aspect", "secret-guard", "secret-unless",
     "secret-clears", "secret-restriction-guard", "secret-precondition", "secret-satisfies",
 ];

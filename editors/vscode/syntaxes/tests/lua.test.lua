@@ -306,6 +306,10 @@ goto myLabel
 ---@returns-enum
 -- ^^^^^^^^^^^^^ storage.type.annotation.lua
 
+-- Annotation: @returns-new (one tag, not `@return` followed by a type `s-new`)
+---@returns-new
+-- ^^^^^^^^^^^^ storage.type.annotation.lua
+
 -- Annotation: @secret-when (description stays plain)
 ---@secret-when SecretWhenUnitRestricted Results are secret for other units.
 -- ^^^^^^^^^^^^ storage.type.annotation.lua

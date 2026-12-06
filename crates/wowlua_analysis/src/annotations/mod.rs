@@ -1115,6 +1115,9 @@ pub struct AnnotationBlock {
     /// `@returns-enum` — a call passing only string literals returns a table with
     /// one member per argument, valued by its position (`EnumUtil.MakeEnum`).
     pub returns_enum: bool,
+    /// `@returns-new` — each call returns a new table holding its arguments'
+    /// fields (`CreateFromMixins`): what is defined through the result is its own.
+    pub returns_new: bool,
     /// `@secret-when` / `@secret-args` / `@secret-aspect` / `@secret-guard`.
     pub secret: crate::secrets::SecretMeta,
     pub is_enum: bool,
@@ -2230,6 +2233,12 @@ fn parse_annotation_lines(lines: &[String]) -> AnnotationBlock {
             // `@returns-enum` — like `@returns-class-name`, must precede the greedy
             // `@return` arm. Takes no arguments; trailing text is ignored.
             block.returns_enum = true;
+        } else if content.strip_prefix("@returns-new")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            // `@returns-new` — like `@returns-class-name`, must precede the greedy
+            // `@return` arm. Takes no arguments; trailing text is ignored.
+            block.returns_new = true;
         } else if let Some(rest) = content.strip_prefix("@return") {
             let rest = rest.trim();
             if !rest.is_empty() {
