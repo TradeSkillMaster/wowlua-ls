@@ -3390,22 +3390,50 @@ impl Ir {
     /// first table replaced by `object` reading the rest from it, as a copy of it
     /// (`CreateFromMixins(A, B)` is `object & B`, its own `Init` over `A`'s). A
     /// union of tables (`CreateFromMixins(cond and A or B)`) makes `object` read
-    /// from each, in order; an intersection without a table, or a table of a type
-    /// unknown here (`any`, a generic, a shape), has `object` added. A call that
-    /// may return nil still may. A type that is the object already (a call of a
-    /// function returning the result of a call it is the object of) stays, and
-    /// any other type (not a table) too.
+    /// from each, in order, with the ones of a type unknown here (a bare `table`,
+    /// a shape, `any`) beside it; another file's `{}` beside an instance (the
+    /// empty shape the lift makes of it) has nothing to read, so a function
+    /// returning one or the instance returns, here, the instance. An intersection
+    /// without a table, or a table of a type unknown here (`any`, a generic, a
+    /// shape), has `object` added. A call that may return nil still may. A type
+    /// that is the object already (a call of a function returning the result of a
+    /// call it is the object of) stays, and any other type (not a table) too.
     pub(super) fn call_object_type(&mut self, object: TableIndex, ty: &ValueType) -> ValueType {
         let with_nil = |object_ty: ValueType| {
             if ty.contains_nil() { ValueType::make_union(vec![object_ty, ValueType::Nil]) } else { object_ty }
         };
-        let mut members = match ty.strip_nil() {
+        // Another file's `{}`. A bare `table` is not one: it can stand for a table
+        // whose members didn't cross (`{}` beside a frame the function writes
+        // fields on), whose reads stay unchecked.
+        let empty_record = |m: &ValueType| {
+            matches!(m, ValueType::TableShape(shape) if shape.fields.is_empty() && shape.value_type.is_none())
+        };
+        let stripped = match ty.strip_nil() {
+            ValueType::Union(members) => {
+                let mut readable: Vec<ValueType> = members.iter().filter(|m| !empty_record(m)).cloned().collect();
+                if readable.len() == 1 { readable.remove(0) } else { ValueType::Union(members) }
+            }
+            other => other,
+        };
+        let mut members = match stripped {
             ValueType::Intersection(members) => members,
             table @ ValueType::Table(_) => vec![table],
-            ValueType::Union(members) if members.iter().all(|m| matches!(m, ValueType::Table(Some(_)))) => {
-                if !members.contains(&ValueType::Table(Some(object))) && self.tables[object.val()].parent_classes.is_empty() {
+            ValueType::Union(members) => {
+                // Each member's tables: an instance (`Frame & { … }`) is its own.
+                let tables: Vec<&ValueType> = members.iter()
+                    .flat_map(|m| match m {
+                        ValueType::Intersection(inner) => inner.iter().collect(),
+                        other => vec![other],
+                    })
+                    .collect();
+                if !tables.iter().all(|m| matches!(m,
+                    ValueType::Table(_) | ValueType::TableShape(_) | ValueType::Any | ValueType::TypeVariable(_)))
+                {
+                    return ty.clone();
+                }
+                if !tables.contains(&&ValueType::Table(Some(object))) && self.tables[object.val()].parent_classes.is_empty() {
                     let mut parents: Vec<TableIndex> = Vec::new();
-                    for m in &members {
+                    for m in &tables {
                         let ValueType::Table(Some(table)) = m else { continue };
                         for parent in std::iter::once(*table).chain(self.table(*table).parent_classes.iter().copied()) {
                             if parent != object && !parents.contains(&parent) {
@@ -3415,7 +3443,15 @@ impl Ir {
                     }
                     self.tables[object.val()].parent_classes = parents;
                 }
-                return with_nil(ValueType::Table(Some(object)));
+                // A table of a type unknown here (a bare `table`, another file's
+                // record, `any`) can't be read from: it stays beside the object.
+                let mut object_ty = vec![ValueType::Table(Some(object))];
+                for m in tables {
+                    if !matches!(m, ValueType::Table(Some(_))) && !empty_record(m) && !object_ty.contains(m) {
+                        object_ty.push(m.clone());
+                    }
+                }
+                return with_nil(if object_ty.len() == 1 { object_ty.remove(0) } else { ValueType::Intersection(object_ty) });
             }
             // A table whose type is unknown here (`CreateFromMixins(base)` of a
             // parameter, a generic's `T`, another file's record): the object beside it.
@@ -3461,7 +3497,7 @@ impl Ir {
     }
 
     /// Whether `table` stands for a call's object ([`Self::call_object_table`]).
-    pub(super) fn is_call_object(&self, table: TableIndex) -> bool {
+    pub fn is_call_object(&self, table: TableIndex) -> bool {
         self.call_objects.values().any(|&object| object == table)
     }
 

@@ -21,6 +21,10 @@ impl DiagnosticPass for InjectField {
             // @class-annotated variables are class definitions — field assignments
             // on them define new class fields, not inject foreign fields.
             if fa.root_symbol.is_some_and(|s| analysis.ir.class_def_symbols.contains_key(&s)) { continue; }
+            // So is a call's object a function is defined through (`local mod =
+            // NewMod()` + `function mod:OnEvent()`, `Ir::call_object_table`): like
+            // a `---@class Mod : Base` local, it holds the fields written through it.
+            if !fa.table_idx.is_external() && analysis.ir.is_call_object(fa.table_idx) { continue; }
             // A field write on a multi-type union receiver (`---@type A|B|C` /
             // `---@param x A|B`) carries only a single `table_idx` — the *first*
             // union member (the deferred resolver picks the first `Table` in the

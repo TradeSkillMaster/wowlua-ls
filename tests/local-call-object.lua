@@ -217,3 +217,45 @@ local searchBox = BuildSearchBox(UIParent)
 searchBox.scrollable = true
 local scrollable = searchBox.scrollable
 --    ^ hover: (local) scrollable: true
+
+-- A function returning a placeholder table or a frame with a mixin: a method
+-- defined on its result stays on it, beside what the frame and mixin hold.
+local HighlightMixin = {}
+function HighlightMixin:Highlight() return "h" end
+local function BuildRow(parent)
+    if not parent then return {} end
+    return Mixin(CreateFrame("Frame", nil, parent), HighlightMixin)
+end
+local row = BuildRow(UIParent)
+function row:Select() return 2 end
+local selected = row:Select()
+--    ^ hover: (local) selected: number
+local highlighted = row:Highlight()
+--    ^ hover: (local) highlighted: string
+row:SetAlpha(0.5)
+-- A member none of the tables it reads from has is still a typo.
+row:SetAlphaa(0.5)
+--  ^ diag: undefined-field
+local missing = row.missing
+--                  ^ diag: undefined-field
+
+-- A function returning a placeholder table or an instance of a class: a method
+-- defined on the result is its own, so passing it where the class is expected
+-- writes nothing into the class.
+---@class Encounter
+---@field id number
+local EncounterPrototype = {}
+function EncounterPrototype:IsActive() return true end
+local function NewEncounter(id)
+    if id == 0 then return {} end
+    ---@class Encounter
+    local encounter = setmetatable({ id = id }, { __index = EncounterPrototype })
+    return encounter
+end
+---@param self Encounter
+local function ResetEncounter(self) return self:IsActive() end
+local encounter = NewEncounter(1)
+function encounter:OnPull() return ResetEncounter(self) end
+ResetEncounter(encounter)
+local pulled = encounter:OnPull()
+--    ^ hover: (local) pulled: true

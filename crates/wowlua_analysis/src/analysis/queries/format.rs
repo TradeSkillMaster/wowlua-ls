@@ -2642,9 +2642,14 @@ impl AnalysisResult {
                 || matches!(self.ir.instance_class(m), Some(ValueType::Table(Some(class))) if class.is_external()),
             _ => false,
         };
-        let ext_instance = |t: &ValueType| match t.strip_nil() {
+        let ext_value = |t: &ValueType| match t {
             ValueType::Intersection(members) => members.iter().any(ext_member),
-            other => ext_member(&other),
+            other => ext_member(other),
+        };
+        // One of several values (`{} | Frame`) carries them as one alone does.
+        let ext_instance = |t: &ValueType| match t.strip_nil() {
+            ValueType::Union(members) => members.iter().any(ext_value),
+            other => ext_value(&other),
         };
         inferred.iter().enumerate().map(|(slot, rt)| match rt.as_ref() {
             Some(rt) => {

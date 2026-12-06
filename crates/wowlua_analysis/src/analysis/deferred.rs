@@ -4149,7 +4149,8 @@ fn collect_value_holders(
 /// policy. The shape also carries each field's source location (`field_defs`)
 /// so go-to-definition on the injected field jumps back here. `orig` is the
 /// pre-lift type — an external class, or an intersection with one (a frame
-/// created from a template, `Frame & Template`); `lifted` is its ext-space lift;
+/// created from a template, `Frame & Template`), or a union with such members
+/// (each carrying the fields); `lifted` is its ext-space lift;
 /// `holders` are the locals the value is held in ([`returned_holders`]) and
 /// `def_path` its defining file. Returns `lifted` unchanged when there are no
 /// carryable fields.
@@ -4182,14 +4183,27 @@ fn wrap_overlay_shape(
     }
     // The tables a write through the value lands on: its class, or the members of
     // its intersection (an external class's overlay takes a frame's writes).
-    let mut tables: Vec<TableIndex> = match orig {
-        ValueType::Table(Some(idx)) => vec![*idx],
-        ValueType::Intersection(members) => members.iter().filter_map(|m| match m {
-            ValueType::Table(Some(idx)) => Some(*idx),
-            _ => None,
-        }).collect(),
-        _ => return lifted,
+    let instance_tables = |ty: &ValueType| -> Vec<TableIndex> {
+        match ty {
+            ValueType::Table(Some(idx)) => vec![*idx],
+            ValueType::Intersection(members) => members.iter().filter_map(|m| match m {
+                ValueType::Table(Some(idx)) => Some(*idx),
+                _ => None,
+            }).collect(),
+            _ => Vec::new(),
+        }
     };
+    // One of several values (`return {}` beside `return frame`): the instances
+    // among them carry the fields written through the locals returned, as one
+    // returned alone does; a record holds its own.
+    let several = matches!(orig, ValueType::Union(_));
+    let mut tables: Vec<TableIndex> = match orig {
+        ValueType::Union(members) => members.iter().flat_map(instance_tables).collect(),
+        other => instance_tables(other),
+    };
+    if tables.is_empty() {
+        return lifted;
+    }
     let ir = &result.ir;
     // A frame the file gave a table of its own (two frames of one class writing a
     // field, `split_shared_instance_fields`) is an instance of its class, whose
@@ -4227,6 +4241,16 @@ fn wrap_overlay_shape(
     // With the file's `ir`, its own call's object (`Ir::call_object_table`) counts as
     // its class: the defining file's display reads the value unlifted
     // ([`carried_return_type`]).
+    if several {
+        let ValueType::Union(members) = &lifted else { return lifted };
+        let carried_members = members.iter()
+            .map(|m| match m {
+                ValueType::Table(Some(_)) | ValueType::Intersection(_) => carried.clone().onto(m.clone(), ext, Some(ir)),
+                other => other.clone(),
+            })
+            .collect();
+        return ValueType::make_union(carried_members);
+    }
     carried.onto(lifted, ext, Some(ir))
 }
 

@@ -43,3 +43,37 @@ function ns.MakeSlider(parent)
     function holder:GetValue() return 1 end
     return holder
 end
+
+-- A factory returning a placeholder table or an instance of a class: other files
+-- define methods on the module they get, which stay on it.
+local modulePrototype = {}
+function modulePrototype:Enable() return true end
+function ns.NewModule(name)
+    if name == "placeholder" then return {} end
+    ---@class CrossModule
+    ---@field name string
+    local module = setmetatable({ name = name }, { __index = modulePrototype })
+    return module
+end
+
+-- So does one returning a record or such an instance, or one of two records.
+function ns.NewWidget(name)
+    if name == "placeholder" then return { placeholder = true } end
+    ---@class CrossWidget
+    local widget = setmetatable({ name = name }, { __index = modulePrototype })
+    return widget
+end
+function ns.NewRecord(name)
+    if name == "placeholder" then return {} end
+    return { name = name }
+end
+
+-- A factory returning a placeholder table or a frame it writes a field on: the
+-- field crosses with the frame.
+function ns.NewLabelButton(parent)
+--          ^ hover: (field) function NewLabelButton(parent)\n-> table | Button & { label: string }
+    if not parent then return {} end
+    local button = CreateFrame("Button", nil, parent)
+    button.label = "x"
+    return button
+end

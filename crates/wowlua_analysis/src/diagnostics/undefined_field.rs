@@ -276,7 +276,16 @@ fn reliable_string_receiver(ir: &Ir, base: ExprId) -> bool {
 pub fn receiver_tables(ir: &Ir, t: &ValueType, receiver: ExprId, is_call: impl FnOnce() -> bool) -> Option<Vec<TableIndex>> {
     let mut tables = Vec::new();
     match t {
-        ValueType::Table(Some(idx)) => tables.push(*idx),
+        ValueType::Table(Some(idx)) => {
+            tables.push(*idx);
+            // A classless call's object (`Ir::call_object_type`: the result of a
+            // call returning one of several tables, with a method defined on it)
+            // holds what is defined through it and reads the rest from the tables
+            // it copies: a read is checked against them, as against their union.
+            if !idx.is_external() && ir.table(*idx).class_name.is_none() && ir.is_call_object(*idx) {
+                tables.extend(ir.table(*idx).parent_classes.iter().copied());
+            }
+        }
         // A top-level intersection is checked only when the receiver's own
         // annotation declares it. One inferred from a call (a templated
         // `CreateFrame`, `Mixin`, a pool's `Acquire`) is a frame that

@@ -420,6 +420,10 @@ local p = {}
 p.level = 10 -- inject-field
 ```
 
+A call's result that you define a method on (`local mod = NewMod()` followed by
+`function mod:OnEvent()`) holds the fields written through it, like a local
+declared `---@class Mod : Base`, so writing one isn't reported.
+
 ### `duplicate-set-field` <Badge type="warning" text="Warning" />
 
 A `@class` field is overwritten before anything reads its previous value, so the first value is thrown away. Usually a copy-paste slip where the second line meant another field:

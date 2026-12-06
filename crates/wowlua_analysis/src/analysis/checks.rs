@@ -105,8 +105,12 @@ impl AnalysisResult {
         };
         let at = self.table(actual_idx);
         let bt = self.table(expected_idx);
-        // Only check table literal → @class structural matches
-        if at.class_name.is_some() || bt.class_name.is_none() { return; }
+        // Only check table literal → @class structural matches. A table reading
+        // from the class (a call's object, `Ir::call_object_type`: `local mod =
+        // NewMod()` with `function mod:OnEvent()`, where `NewMod` in this file
+        // returns `{}` or an instance) is a value of it: what it holds beyond the
+        // class is its own.
+        if at.class_name.is_some() || bt.class_name.is_none() || self.ir.is_subclass_of(actual_idx, expected_idx) { return; }
         if at.fields.is_empty() { return; }
 
         let expected_fields = self.collect_class_fields(expected_idx);
