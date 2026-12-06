@@ -145,7 +145,7 @@ The pipeline writes these Lua files to a temp directory for scanning. Their text
 | `Constants.lua` | LuaEnum.lua `Constants` table (57 sub-tables with typed fields) |
 | `FrameXMLUtilities.lua` | wow-ui-source utility tables and mixins not covered by other stubs |
 | `FrameXMLTemplates.lua` | wow-ui-source XML virtual templates not covered by other stubs, with their children |
-| `InferredReturns.lua` | Return types inferred by analyzing wow-ui-source for FrameXML functions that have no `@return` |
+| `InferredReturns.lua` | Return types inferred by analyzing wow-ui-source for FrameXML functions that have no `@return`, in rounds until one infers nothing new, so a function that returns a call to a FrameXML function defined in another file is typed too; a function that passes its own parameter to an API whose results aren't secret for some values of it (`UnitName("player")`) keeps that `@secret-unless` |
 | `InferredFields.lua` | Undeclared runtime fields read on stub classes in wow-ui-source, typed `any?` |
 
 ## Output artifacts

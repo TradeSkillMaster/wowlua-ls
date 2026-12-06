@@ -3822,6 +3822,8 @@ function Untyped(a) end
         params: params.iter().map(|p| p.to_string()).collect(),
         returns: vec![ret.to_string()],
         generics: Vec::new(),
+        secret_unless: None,
+        provisional: false,
     };
     let inferred: HashMap<String, InferredReturn> = HashMap::from_iter([
         ("PopupUtil.Open".to_string(), inferred_return(&["owner", "generator"], "table")),
@@ -3829,7 +3831,7 @@ function Untyped(a) end
         ("RemoveValue".to_string(), inferred_return(&["tbl", "value"], "number")),
         ("Untyped".to_string(), inferred_return(&["a"], "string")),
     ]);
-    let out = generate_inferred_return_stubs(&inferred, &[&stub_dir]);
+    let out = generate_inferred_return_stubs(&inferred, &StubFunctionDocs::scan(&[&stub_dir]));
     let _ = std::fs::remove_dir_all(&stub_dir);
 
     assert!(!out.contains("PopupUtil.Open"), "{out}");
@@ -3906,11 +3908,249 @@ end
     assert_eq!(mixed.generics, [("T1".to_string(), "mixin".to_string())]);
     assert!(mixed.returns[0].contains("T1"), "{:?}", mixed.returns);
 
-    let out = generate_inferred_return_stubs(&inferred, &[&stub_dir]);
+    let out = generate_inferred_return_stubs(&inferred, &StubFunctionDocs::scan(&[&stub_dir]));
     let _ = std::fs::remove_dir_all(&root);
     let expected = format!("---@generic T1\n---@param mixin? T1\n---@return {}\nfunction CreateMixedObject(mixin) end", mixed.returns[0]);
     assert!(out.contains(&expected), "{out}");
     assert!(!out.contains("function CreateTypedObject"), "{out}");
+}
+
+#[test]
+fn inferred_returns_follow_returned_calls_across_files() {
+    // A function returning a call to a function another file defines reads that
+    // function's return from the stubs, which carry it once a round has inferred
+    // it: `GetUnitName` returning `NameUtil.FormatUnitNameForDisplay(...)`. Each
+    // round types one more link of the chain, the first through a utility table.
+    let root = std::env::temp_dir().join("wowlua-ls-test-inferred-returns-chain");
+    let _ = std::fs::remove_dir_all(&root);
+    let stub_dir = root.join("stubs");
+    let iface = root.join("ui/Interface/AddOns/Blizzard_Test");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(
+        stub_dir.join("Stubs.lua"),
+        r#"---@meta _
+---@return string
+function UnitLabel(unit) end
+
+NameUtil = {}
+function NameUtil.FormatName(unit, showServer) end
+
+function GetLabel(unit, showServer) end
+
+function GetTooltipLabel(unit) end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("NameUtil.lua"),
+        r#"NameUtil = {};
+
+function NameUtil.FormatName(unit, showServer)
+	local name = UnitLabel(unit);
+	if showServer then
+		return name .. "-" .. showServer;
+	end
+	return name;
+end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("UnitFrame.lua"),
+        "function GetLabel(unit, showServer)\n\treturn NameUtil.FormatName(unit, showServer);\nend\n",
+    ).unwrap();
+    std::fs::write(
+        iface.join("Tooltip.lua"),
+        "function GetTooltipLabel(unit)\n\treturn GetLabel(unit, true);\nend\n",
+    ).unwrap();
+
+    let inferred_returns = stub_dir.join("InferredReturns.lua");
+    let build = |paths: &[PathBuf]| {
+        let scan = crate::lsp::scan_paths_with_overrides(
+            paths,
+            &HashSet::from_iter([inferred_returns.clone()]),
+            None,
+            &crate::annotations::StubScanIndex::default(),
+            &crate::annotations::CreatesGlobalMap::default(),
+        );
+        std::sync::Arc::new(crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases))
+    };
+    let needs_return = HashSet::from_iter(["GetLabel", "GetTooltipLabel"].map(String::from));
+    let util_tables = HashSet::from_iter(["NameUtil".to_string()]);
+    let pre_globals = build(&[stub_dir.join("Stubs.lua")]);
+    let docs = StubFunctionDocs::scan(&[&stub_dir]);
+
+    let first = infer_fxml_return_types(&root.join("ui"), pre_globals.clone(), &needs_return, &util_tables);
+    let mut rounds = 1;
+    let inferred = infer_fxml_returns_to_fixpoint(&root.join("ui"), pre_globals, &needs_return, &util_tables, &docs, |lua| {
+        rounds += 1;
+        std::fs::write(&inferred_returns, lua).unwrap();
+        build(&[stub_dir.join("Stubs.lua"), inferred_returns.clone()])
+    });
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut first_names: Vec<&String> = first.keys().collect();
+    first_names.sort();
+    assert_eq!(first_names, ["NameUtil.FormatName"]);
+    let returns = |name: &str| inferred.get(name).map(|r| r.returns.clone());
+    assert_eq!(returns("NameUtil.FormatName"), Some(vec!["string".to_string()]));
+    assert_eq!(returns("GetLabel"), Some(vec!["string".to_string()]));
+    assert_eq!(returns("GetTooltipLabel"), Some(vec!["string".to_string()]));
+    assert_eq!(inferred["GetLabel"].params, ["unit", "showServer"]);
+    // One round per link, then one that types nothing more.
+    assert_eq!(rounds, 4);
+}
+
+#[test]
+fn inferred_returns_keep_the_secret_exemptions_of_the_calls_they_return() {
+    // `UnitName(unit)` is never secret for `"player"`, so neither is a function
+    // passing its own `unit` there, nor one returning that function's call in
+    // turn (`GetUnitName("player")`): each inferred stub carries the exemption.
+    // A secret from anywhere else keeps the returns secret for every argument.
+    let root = std::env::temp_dir().join("wowlua-ls-test-inferred-returns-secret-unless");
+    let _ = std::fs::remove_dir_all(&root);
+    let stub_dir = root.join("stubs");
+    let iface = root.join("ui/Interface/AddOns/Blizzard_Test");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(
+        stub_dir.join("Stubs.lua"),
+        r#"---@meta _
+---@param unit string
+---@return secret<string> name
+---@return secret<string> server
+---@secret-args tainted
+---@secret-unless unit player pet
+function UnitLabel(unit) end
+
+---@param unit string
+---@return secret<string>
+---@secret-unless unit player
+function UnitTitle(unit) end
+
+---@param unit string
+---@return secret<string>
+function UnitTag(unit) end
+
+---@param target string
+---@return secret<string>
+---@secret-unless target player
+function TargetLabel(target) end
+
+NameUtil = {}
+function NameUtil.FormatName(unit, showServer) end
+
+function GetLabel(unit, showServer) end
+function GetTooltipLabel(unit) end
+function GetTitledLabel(unit) end
+function GetTaggedLabel(unit) end
+function GetOtherLabel(unit, other) end
+function GetChangedLabel(unit) end
+function GetNamedLabel(name) end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("NameUtil.lua"),
+        r#"NameUtil = {};
+
+function NameUtil.FormatName(unit, showServer)
+	local name, server = UnitLabel(unit);
+	if server and server ~= "" then
+		if showServer then
+			return name .. "-" .. server;
+		end
+		return name;
+	end
+	return name;
+end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("UnitFrame.lua"),
+        r#"function GetLabel(unit, showServer)
+	if not unit then
+		return "";
+	end
+	return NameUtil.FormatName(unit, showServer);
+end
+
+function GetTitledLabel(unit)
+	return UnitTitle(unit) .. " " .. UnitLabel(unit);
+end
+
+function GetTaggedLabel(unit)
+	return UnitLabel(unit) .. UnitTag(unit);
+end
+
+function GetOtherLabel(unit, other)
+	return UnitLabel(unit) .. TargetLabel(other);
+end
+
+function GetChangedLabel(unit)
+	unit = unit .. "target";
+	return UnitLabel(unit);
+end
+
+function GetNamedLabel(name)
+	return UnitLabel(UnitLabel(name));
+end
+"#,
+    ).unwrap();
+    std::fs::write(
+        iface.join("Tooltip.lua"),
+        "function GetTooltipLabel(unit)\n\treturn GetLabel(unit, true);\nend\n",
+    ).unwrap();
+
+    let inferred_returns = stub_dir.join("InferredReturns.lua");
+    let build = |paths: &[PathBuf]| {
+        let scan = crate::lsp::scan_paths_with_overrides(
+            paths,
+            &HashSet::from_iter([inferred_returns.clone()]),
+            None,
+            &crate::annotations::StubScanIndex::default(),
+            &crate::annotations::CreatesGlobalMap::default(),
+        );
+        std::sync::Arc::new(crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases))
+    };
+    let needs_return = HashSet::from_iter(
+        ["GetLabel", "GetTooltipLabel", "GetTitledLabel", "GetTaggedLabel", "GetOtherLabel", "GetChangedLabel", "GetNamedLabel"]
+            .map(String::from),
+    );
+    let util_tables = HashSet::from_iter(["NameUtil".to_string()]);
+    let docs = StubFunctionDocs::scan(&[&stub_dir]);
+    let inferred = infer_fxml_returns_to_fixpoint(
+        &root.join("ui"),
+        build(&[stub_dir.join("Stubs.lua")]),
+        &needs_return,
+        &util_tables,
+        &docs,
+        |lua| {
+            std::fs::write(&inferred_returns, lua).unwrap();
+            build(&[stub_dir.join("Stubs.lua"), inferred_returns.clone()])
+        },
+    );
+    let out = generate_inferred_return_stubs(&inferred, &docs);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let exemption = |name: &str| {
+        let info = inferred.get(name).unwrap_or_else(|| panic!("{name} not inferred:\n{out}"));
+        assert!(info.returns.iter().any(|r| r.contains("secret<")), "{name}: {:?}", info.returns);
+        info.secret_unless.as_ref().map(|e| format!("{} {}", e.param, e.values.join(" ")))
+    };
+    assert_eq!(exemption("NameUtil.FormatName").as_deref(), Some("unit player pet"));
+    // Its `return ""` beside the call doesn't leave it the `string?` it reads while
+    // `NameUtil.FormatName` is untyped.
+    assert_eq!(inferred["GetLabel"].returns, ["secret<string>"]);
+    assert_eq!(exemption("GetLabel").as_deref(), Some("unit player pet"));
+    assert_eq!(exemption("GetTooltipLabel").as_deref(), Some("unit player pet"));
+    // Only the values every call exempts.
+    assert_eq!(exemption("GetTitledLabel").as_deref(), Some("unit player"));
+    // A secret no argument value clears, one another parameter's value clears,
+    // the parameter reassigned, a secret argument: secret for every argument.
+    assert_eq!(exemption("GetTaggedLabel"), None);
+    assert_eq!(exemption("GetOtherLabel"), None);
+    assert_eq!(exemption("GetChangedLabel"), None);
+    assert_eq!(exemption("GetNamedLabel"), None);
+    assert!(out.contains("---@secret-unless unit player pet\n---@return secret<string>\nfunction GetLabel(unit, showServer) end"), "{out}");
 }
 
 #[test]
@@ -4226,3 +4466,4 @@ fn a_case_insensitive_alias_no_stub_declares_fails_the_run() {
     assert!(std::fs::read_to_string(dir.join("UIType.lua")).unwrap().starts_with("---@alias (case-insensitive) FramePoint"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+

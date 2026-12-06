@@ -434,6 +434,12 @@ pub(in crate::stub_gen) struct InferredReturn {
     /// parameter holding it (`("T1", "mixin")`): emitted as `@generic T1` +
     /// `@param mixin T1`, so calls bind it by their argument.
     generics: Vec<(String, String)>,
+    /// The `@secret-unless` exemption the secret returns keep from the calls
+    /// they come from (`returned_secret_exemption`).
+    secret_unless: Option<crate::secrets::SecretExemption>,
+    /// A value it returns comes from a call to a stub function declaring no
+    /// return, which a later round may type (`returns_untyped_call`).
+    provisional: bool,
 }
 
 /// A discovered method/function on a FrameXML utility table or mixin.

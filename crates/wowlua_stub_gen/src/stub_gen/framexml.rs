@@ -1,7 +1,7 @@
 use super::*;
 
 /// What the stubs already say about one function, gathered by
-/// `scan_stub_function_docs` from the `---` block preceding each definition.
+/// `StubFunctionDocs::scan` from the `---` block preceding each definition.
 #[derive(Default)]
 struct StubFunctionDoc {
     /// Some definition already declares a `@return`, so no inferred override is emitted.
@@ -18,30 +18,44 @@ fn stub_function_key(name: &str) -> String {
     name.replace(':', ".")
 }
 
-/// Scan all `.lua` files under `dir` for function definitions (`Name`,
-/// `Table.Field`, `Table:Method`) and record their preceding `---` blocks in
-/// `docs`, keyed by `stub_function_key`.
-fn scan_stub_function_docs(dir: &Path, docs: &mut HashMap<String, StubFunctionDoc>) {
-    fn tag(line: &str) -> Option<&str> {
-        crate::annotations::strip_line_annotation_prefix(line)?.split_whitespace().next()
-    }
-    let func_re = regex_lite::Regex::new(r"^function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*)\s*\(").unwrap();
-    let mut lua_files = Vec::new();
-    collect_lua_paths(dir, &mut lua_files);
-    lua_files.sort();
-    for path in &lua_files {
-        let Ok(content) = std::fs::read_to_string(path) else { continue };
-        let lines: Vec<&str> = content.lines().map(str::trim).collect();
-        for (i, line) in lines.iter().enumerate() {
-            let Some(cap) = func_re.captures(line) else { continue };
-            let start = lines[..i].iter().rposition(|l| !l.starts_with("---")).map_or(0, |p| p + 1);
-            let block = &lines[start..i];
-            let doc = docs.entry(stub_function_key(&cap[1])).or_default();
-            doc.has_return |= block.iter().any(|l| tag(l) == Some("return"));
-            if doc.doc_lines.is_empty() && block.iter().any(|l| tag(l).is_some()) {
-                doc.doc_lines = block.iter().map(|l| l.to_string()).collect();
+/// What the stubs say about each function they define, keyed by `stub_function_key`.
+pub(in crate::stub_gen) struct StubFunctionDocs(HashMap<String, StubFunctionDoc>);
+
+impl StubFunctionDocs {
+    /// Scan all `.lua` files under `dirs` for function definitions (`Name`,
+    /// `Table.Field`, `Table:Method`) and record their preceding `---` blocks.
+    /// Scanned before any `InferredReturns.lua` is written: a function that file
+    /// types is still one the stubs leave without a `@return`.
+    pub(in crate::stub_gen) fn scan(dirs: &[&Path]) -> Self {
+        fn tag(line: &str) -> Option<&str> {
+            crate::annotations::strip_line_annotation_prefix(line)?.split_whitespace().next()
+        }
+        let func_re = regex_lite::Regex::new(r"^function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*)\s*\(").unwrap();
+        let mut docs: HashMap<String, StubFunctionDoc> = HashMap::default();
+        for dir in dirs {
+            let mut lua_files = Vec::new();
+            collect_lua_paths(dir, &mut lua_files);
+            lua_files.sort();
+            for path in &lua_files {
+                let Ok(content) = std::fs::read_to_string(path) else { continue };
+                let lines: Vec<&str> = content.lines().map(str::trim).collect();
+                for (i, line) in lines.iter().enumerate() {
+                    let Some(cap) = func_re.captures(line) else { continue };
+                    let start = lines[..i].iter().rposition(|l| !l.starts_with("---")).map_or(0, |p| p + 1);
+                    let block = &lines[start..i];
+                    let doc = docs.entry(stub_function_key(&cap[1])).or_default();
+                    doc.has_return |= block.iter().any(|l| tag(l) == Some("return"));
+                    if doc.doc_lines.is_empty() && block.iter().any(|l| tag(l).is_some()) {
+                        doc.doc_lines = block.iter().map(|l| l.to_string()).collect();
+                    }
+                }
             }
         }
+        Self(docs)
+    }
+
+    fn get(&self, name: &str) -> Option<&StubFunctionDoc> {
+        self.0.get(&stub_function_key(name))
     }
 }
 
@@ -123,6 +137,10 @@ pub(in crate::stub_gen) fn extract_inferred_return(
         params.push("...".to_string());
     }
 
+    let secret_unless = return_types.iter().any(|t| t.contains("secret<"))
+        .then(|| returned_secret_exemption(ar, func))
+        .flatten();
+    let provisional = returns_untyped_call(ar, func);
     // A body like `return string.match(...)` tail-calls a function whose return
     // is itself unbounded (vararg). The per-file engine treats such a return as
     // open-ended (no over-destructure warning), but a frozen single-slot stub
@@ -132,7 +150,167 @@ pub(in crate::stub_gen) fn extract_inferred_return(
         None => return_types,
     };
 
-    Some(InferredReturn { params, returns, generics })
+    Some(InferredReturn { params, returns, generics, secret_unless, provisional })
+}
+
+/// Whether a value `func` returns comes from a call to a stub function that gives
+/// nothing here (no return, `nil`): a FrameXML function another file
+/// defines, whose return a later round may infer (`return ""` beside
+/// `return NameUtil.FormatName(unit)` reads `string?` until it does), or one
+/// whose stub is a shared placeholder (`error(PROJECT_IMPL_REQUIRED); return nil`)
+/// a flavor's file overrides. Followed back through `func`'s locals, operators,
+/// narrowings and branch merges.
+fn returns_untyped_call(ar: &crate::analysis::AnalysisResult, func: &crate::types::Function) -> bool {
+    use crate::types::{Expr, ValueType};
+    let (start, end) = (func.def_node.start, func.def_node.end);
+    let mut pending: Vec<crate::types::ExprId> = func.rets.iter()
+        .flat_map(|&ret| ar.ir.sym(ret).versions.iter().filter_map(|v| v.type_source))
+        .collect();
+    let mut seen: HashSet<crate::types::ExprId> = HashSet::default();
+    while let Some(expr) = pending.pop() {
+        if expr.is_external() || !seen.insert(expr) { continue; }
+        match ar.ir.expr(expr) {
+            Expr::SymbolRef(sym, ver) if !sym.is_external() => {
+                if let Some(version) = ar.ir.sym(*sym).versions.get(*ver)
+                    && version.def_node.start >= start && version.def_node.end <= end
+                    && let Some(source) = version.type_source
+                {
+                    pending.push(source);
+                }
+            }
+            Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
+            | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _)
+            | Expr::OverloadNarrow { inner, .. } => pending.push(*inner),
+            Expr::BranchMerge(values) => pending.extend(values),
+            Expr::BinaryOp { lhs, rhs, .. } => pending.extend([*lhs, *rhs]),
+            Expr::UnaryOp { operand, .. } => pending.push(*operand),
+            Expr::FunctionCall { func: callee, .. } => {
+                let Some(ValueType::Function(Some(callee))) = ar.resolve_expr_type(*callee).map(ValueType::into_strip_opaque) else {
+                    continue;
+                };
+                if callee.is_external()
+                    && ar.ir.func(callee).return_annotations.iter().all(|t| matches!(t, ValueType::Nil))
+                    && ar.resolve_expr_type(expr).is_none_or(|t| matches!(t, ValueType::Nil))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The `@secret-unless` exemption `func`'s secret returns keep: every secret
+/// value it returns comes from calls exempting the values one argument takes
+/// (`UnitName(unit)`, never secret for `"player"`), each passing `func`'s own
+/// parameter there as received. A call of `func` passing one of the values all
+/// of those calls exempt then returns no secret either (`GetUnitName("player")`),
+/// and a later round's wrapper of `func` keeps the exemption in turn. The
+/// returned values are followed back through `func`'s locals, operators,
+/// narrowings and branch merges; a secret from anything else (an exemption on
+/// another parameter, a call without one, a field, an upvalue, a reassigned
+/// parameter) leaves the returns secret for every argument: `None`.
+fn returned_secret_exemption(
+    ar: &crate::analysis::AnalysisResult,
+    func: &crate::types::Function,
+) -> Option<crate::secrets::SecretExemption> {
+    use crate::types::{Expr, ValueType};
+    // Whether `expr` may hold a secret; one of no known type is followed as though
+    // it might, except an untyped parameter, which holds what the call passes.
+    let secret = |expr: crate::types::ExprId| match ar.resolve_expr_type(expr) {
+        Some(t) => t.has_secret(),
+        None => !matches!(ar.ir.expr(unwrap_narrowing(ar, expr)), Expr::SymbolRef(sym, _) if func.args.contains(sym)),
+    };
+    let (start, end) = (func.def_node.start, func.def_node.end);
+    let mut pending: Vec<crate::types::ExprId> = func.rets.iter()
+        .flat_map(|&ret| ar.ir.sym(ret).versions.iter().filter_map(|v| v.type_source))
+        .collect();
+    let mut seen: HashSet<crate::types::ExprId> = HashSet::default();
+    let mut exemption: Option<crate::secrets::SecretExemption> = None;
+    while let Some(expr) = pending.pop() {
+        if expr.is_external() || !seen.insert(expr) || !secret(expr) { continue; }
+        match ar.ir.expr(expr) {
+            Expr::SymbolRef(sym, ver) => {
+                if sym.is_external() { return None; }
+                let version = ar.ir.sym(*sym).versions.get(*ver)?;
+                // A local of `func`'s own, not an upvalue or a global.
+                if version.def_node.start < start || version.def_node.end > end { return None; }
+                pending.push(version.type_source?);
+            }
+            Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
+            | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _)
+            | Expr::OverloadNarrow { inner, .. } => pending.push(*inner),
+            Expr::BranchMerge(values) => pending.extend(values),
+            Expr::BinaryOp { lhs, rhs, .. } => pending.extend([*lhs, *rhs]),
+            Expr::UnaryOp { operand, .. } => pending.push(*operand),
+            Expr::FunctionCall { func: callee, args, is_method_call, .. } => {
+                let ValueType::Function(Some(callee)) = ar.resolve_expr_type(*callee)?.into_strip_opaque() else {
+                    return None;
+                };
+                let unless = ar.ir.func(callee).secret.as_ref()?.unless.as_ref()?;
+                // A secret argument's secrecy can reach the result (`@secret-args tainted`).
+                if args.iter().any(|&arg| secret(arg)) { return None; }
+                let arg = *args.get(ar.ir.param_position(callee, &unless.param, *is_method_call)?)?;
+                let param = received_parameter(ar, func, arg)?;
+                exemption = Some(match exemption {
+                    None => crate::secrets::SecretExemption { param, values: unless.values.clone() },
+                    Some(mut found) if found.param == param => {
+                        found.values.retain(|value| unless.values.contains(value));
+                        if found.values.is_empty() { return None; }
+                        found
+                    }
+                    Some(_) => return None,
+                });
+            }
+            _ => return None,
+        }
+    }
+    exemption
+}
+
+/// `expr` without the narrowings wrapped around it (`StripFalsy(unit)` passing
+/// `unit` past `if not unit then return end`), which leave its value as it is.
+fn unwrap_narrowing(ar: &crate::analysis::AnalysisResult, mut expr: crate::types::ExprId) -> crate::types::ExprId {
+    use crate::types::Expr;
+    while let Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner)
+        | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) | Expr::OverloadNarrow { inner, .. } = ar.ir.expr(expr)
+    {
+        expr = *inner;
+    }
+    expr
+}
+
+/// The name of `func`'s parameter that `arg` reads as received: its declared
+/// version, or a narrowing or merge of nothing else.
+fn received_parameter(
+    ar: &crate::analysis::AnalysisResult,
+    func: &crate::types::Function,
+    arg: crate::types::ExprId,
+) -> Option<String> {
+    use crate::types::{Expr, SymbolIdentifier};
+    let Expr::SymbolRef(sym, ver) = ar.ir.expr(unwrap_narrowing(ar, arg)) else { return None };
+    let pos = func.args.iter().position(|a| a == sym)?;
+    let declared = func.param_version(pos);
+    let mut versions = vec![*ver];
+    let mut seen: HashSet<usize> = HashSet::default();
+    while let Some(ver) = versions.pop() {
+        if ver == declared || !seen.insert(ver) { continue; }
+        let mut sources = vec![ar.ir.sym(*sym).versions.get(ver)?.type_source?];
+        while let Some(source) = sources.pop() {
+            match ar.ir.expr(source) {
+                Expr::SymbolRef(s, v) if s == sym => versions.push(*v),
+                Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::TypeFilter(inner, _)
+                | Expr::CastRemove(inner, _) | Expr::OverloadNarrow { inner, .. } => sources.push(*inner),
+                Expr::BranchMerge(values) => sources.extend(values),
+                _ => return None,
+            }
+        }
+    }
+    match &ar.ir.sym(*sym).id {
+        SymbolIdentifier::Name(name) => Some(name.clone()),
+        _ => None,
+    }
 }
 
 /// When `func`'s body is a single tail call `return f(...)` whose callee `f` has
@@ -240,6 +418,65 @@ impl StubShadowing {
         pre_globals.classes.contains_key(name)
             && (pre_globals.scope0_symbols.contains_key(&id) || pre_globals.framexml_scope0_symbols.contains_key(&id))
     }
+}
+
+/// The most rounds [`infer_fxml_returns_to_fixpoint`] runs: one per link of the
+/// longest chain of FrameXML functions returning each other's calls across files.
+const MAX_INFERENCE_ROUNDS: usize = 10;
+
+/// [`infer_fxml_return_types`], round after round, until a round types no function
+/// the rounds before it didn't. Each file is analyzed on its own against the stubs,
+/// so a function returning a call to a FrameXML function another file defines
+/// (`GetUnitName` returning `NameUtil.FormatUnitNameForDisplay(...)`) reads that
+/// function's return from the stubs, which carry it only once a round has inferred
+/// it into `InferredReturns.lua`: each round types one more link of such a chain.
+///
+/// A function a round types keeps that type: analyzed again against the stubs the
+/// later rounds build, it would read its callees and fields back from their
+/// inferred stub text, which says less than the engine did (`{... 5 fields}`
+/// reads `table`). A provisional type ([`InferredReturn::provisional`]: one of its
+/// returned values comes from a callee no round has typed yet) is held back and
+/// inferred again by the next round, until a round types nothing more; then the
+/// held ones are added as they are, and the rounds go on for their callers.
+///
+/// `rebuild` takes the `InferredReturns.lua` text of the returns inferred so far
+/// and returns the stubs built with it, which the next round analyzes against.
+pub(in crate::stub_gen) fn infer_fxml_returns_to_fixpoint(
+    ui_source_dir: &Path,
+    mut pre_globals: std::sync::Arc<crate::pre_globals::PreResolvedGlobals>,
+    needs_return: &HashSet<String>,
+    util_table_names: &HashSet<String>,
+    docs: &StubFunctionDocs,
+    mut rebuild: impl FnMut(&str) -> std::sync::Arc<crate::pre_globals::PreResolvedGlobals>,
+) -> HashMap<String, InferredReturn> {
+    let mut inferred: HashMap<String, InferredReturn> = HashMap::default();
+    let mut held: HashMap<String, InferredReturn> = HashMap::default();
+    for round in 1..=MAX_INFERENCE_ROUNDS {
+        if round > 1 {
+            pre_globals = rebuild(&generate_inferred_return_stubs(&inferred, docs));
+        }
+        let mut settled = 0;
+        for (name, ret) in infer_fxml_return_types(ui_source_dir, pre_globals.clone(), needs_return, util_table_names) {
+            if inferred.contains_key(&name) { continue; }
+            if ret.provisional {
+                held.insert(name, ret);
+            } else {
+                held.remove(&name);
+                inferred.insert(name, ret);
+                settled += 1;
+            }
+        }
+        log::info!("  Round {round}: return types inferred for {settled} more functions ({} provisional)", held.len());
+        if settled == 0 {
+            if held.is_empty() {
+                return inferred;
+            }
+            inferred.extend(held.drain());
+        }
+    }
+    log::warn!("  Still inferring return types after {MAX_INFERENCE_ROUNDS} rounds; stopping there");
+    inferred.extend(held);
+    inferred
 }
 
 /// Run the analysis engine on FrameXML Lua source files to infer return types
@@ -648,17 +885,10 @@ pub(in crate::stub_gen) fn generate_inferred_field_stubs(
 /// parameters.
 pub(in crate::stub_gen) fn generate_inferred_return_stubs(
     inferred: &HashMap<String, InferredReturn>,
-    stubs_dirs: &[&Path],
+    docs: &StubFunctionDocs,
 ) -> String {
     if inferred.is_empty() {
         return "---@meta _\n".to_string();
-    }
-
-    // Scan the generated files too: e.g. GlobalColors.lua defines CreateColor
-    // with @return colorRGBA, which the FrameXML source body would override.
-    let mut docs = HashMap::default();
-    for dir in stubs_dirs {
-        scan_stub_function_docs(dir, &mut docs);
     }
 
     let mut lines = vec![
@@ -680,12 +910,12 @@ pub(in crate::stub_gen) fn generate_inferred_return_stubs(
         }))
     };
     let mut names: Vec<&String> = inferred.keys()
-        .filter(|n| !docs.get(&stub_function_key(n)).is_some_and(|d| d.has_return || declares_generic_param(d, &inferred[*n])))
+        .filter(|n| !docs.get(n).is_some_and(|d| d.has_return || declares_generic_param(d, &inferred[*n])))
         .collect();
     names.sort();
     for name in &names {
         let info = &inferred[*name];
-        if let Some(doc) = docs.get(&stub_function_key(name)) {
+        if let Some(doc) = docs.get(name) {
             lines.extend(doc.doc_lines.iter().cloned());
         }
         if !info.generics.is_empty() {
@@ -696,6 +926,9 @@ pub(in crate::stub_gen) fn generate_inferred_return_stubs(
             for (generic, param) in &info.generics {
                 lines.push(format!("---@param {param}? {generic}"));
             }
+        }
+        if let Some(unless) = &info.secret_unless {
+            lines.push(format!("---@secret-unless {} {}", unless.param, unless.values.join(" ")));
         }
         for ret in &info.returns {
             lines.push(format!("---@return {ret}"));
@@ -1213,5 +1446,6 @@ pub(in crate::stub_gen) fn parse_param_list(raw: &str) -> Vec<String> {
         .filter(|p| !p.is_empty())
         .collect()
 }
+
 
 

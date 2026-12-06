@@ -12,6 +12,52 @@ fn note_unreadable_stubs(unreadable: &[crate::syntax::UnreadableFile], source_er
     }
 }
 
+/// The declarations a scan of the stub sources finds, readied for the build.
+struct ScannedStubs {
+    classes: Vec<crate::annotations::ClassDecl>,
+    aliases: Vec<crate::annotations::AliasDecl>,
+    globals: Vec<crate::annotations::ExternalGlobal>,
+    events: Vec<crate::annotations::EventDecl>,
+}
+
+impl ScannedStubs {
+    fn scan(
+        paths: &[PathBuf],
+        override_set: &HashSet<PathBuf>,
+        flavor_map: &HashMap<String, u8>,
+        source_errors: &mut Vec<String>,
+    ) -> Self {
+        let scan_result = crate::lsp::scan_paths_with_overrides(paths, override_set, None, &crate::annotations::StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default());
+        note_unreadable_stubs(&scan_result.unreadable, source_errors);
+        let (mut classes, mut aliases, mut globals, events) =
+            (scan_result.classes, scan_result.aliases, scan_result.globals, scan_result.events);
+        // Retype mixin-object parameters (colorRGB, ItemLocation, …) to their data type
+        // so data-reading C APIs accept plain tables while methods-typed params stay strict.
+        remap_mixin_data_params(&mut globals, &mut classes);
+
+        // Apply flavor bitmask data derived from BlizzardInterfaceResources branch diffs
+        apply_flavor_data(&mut globals, flavor_map);
+
+        // Filter out addon-namespace globals from FrameXML files — those are
+        // FrameXML-internal and should not leak into user addon namespaces — and the
+        // fields its function bodies write on other files' tables, which aren't the
+        // stubs' to declare.
+        globals.retain(|g| g.name != crate::annotations::ADDON_NS_NAME && !is_foreign_field(g));
+
+        // Register event type aliases (e.g. FrameEvent → string) before building
+        // PreResolvedGlobals so that aliases referencing event types (e.g. WowEvent →
+        // FrameEvent from BlizzardType.lua) can resolve during the build phase.
+        crate::annotations::register_event_type_aliases(&mut aliases, &events);
+        Self { classes, aliases, globals, events }
+    }
+
+    fn build(&self) -> crate::pre_globals::PreResolvedGlobals {
+        let mut pre_globals = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&self.globals, &self.classes, &self.aliases);
+        pre_globals.merge_events(&self.events);
+        pre_globals
+    }
+}
+
 pub fn regenerate_stubs() {
     // FrameXML analysis can recurse deeply; 16 MB avoids stack overflow on
     // default 2 MB threads.
@@ -776,33 +822,12 @@ pub fn regenerate_stubs() {
     let mut paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
 
     phase!("write generated stubs + enum/constants merge");
-    let scan_result = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &crate::annotations::StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default());
-    note_unreadable_stubs(&scan_result.unreadable, &mut source_errors);
-    let (mut classes, mut aliases, mut globals, stub_events) =
-        (scan_result.classes, scan_result.aliases, scan_result.globals, scan_result.events);
-    // Retype mixin-object parameters (colorRGB, ItemLocation, …) to their data type
-    // so data-reading C APIs accept plain tables while methods-typed params stay strict.
-    remap_mixin_data_params(&mut globals, &mut classes);
+    let mut stubs = ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &mut source_errors);
     phase!("scan_paths_with_overrides (pass 1)");
-
-    // Step 6b: Apply flavor bitmask data derived from BlizzardInterfaceResources branch diffs
-    apply_flavor_data(&mut globals, &branch_data.flavor_map);
-
-    // Filter out addon-namespace globals from FrameXML files — those are
-    // FrameXML-internal and should not leak into user addon namespaces — and the
-    // fields its function bodies write on other files' tables, which aren't the
-    // stubs' to declare.
-    globals.retain(|g| g.name != crate::annotations::ADDON_NS_NAME && !is_foreign_field(g));
-
-    // Register event type aliases (e.g. FrameEvent → string) before building
-    // PreResolvedGlobals so that aliases referencing event types (e.g. WowEvent →
-    // FrameEvent from BlizzardType.lua) can resolve during the build phase.
-    crate::annotations::register_event_type_aliases(&mut aliases, &stub_events);
 
     // Step 6: Build PreResolvedGlobals (Pass 1 — used for FrameXML return type inference)
     log::info!("Building PreResolvedGlobals (pass 1)...");
-    let mut pre_globals = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&globals, &classes, &aliases);
-    pre_globals.merge_events(&stub_events);
+    let mut pre_globals = stubs.build();
     phase!("PreResolvedGlobals::build (pass 1)");
 
     // Step 6c: Infer return types for FrameXML functions by running the analysis engine
@@ -817,12 +842,26 @@ pub fn regenerate_stubs() {
 
         let util_table_names: HashSet<String> = fxml_util_tables.keys().cloned().collect();
         let pre_globals_arc = std::sync::Arc::new(pre_globals);
+        // What the stubs say about each function, before any inferred return is written.
+        // The generated files count too: e.g. GlobalColors.lua defines CreateColor with
+        // @return colorRGBA, which the FrameXML source body would override.
+        let docs = StubFunctionDocs::scan(&[&combined_stubs, &gen_dir]);
+        let inferred_returns_path = gen_dir.join("InferredReturns.lua");
+        override_set.insert(inferred_returns_path.clone());
 
-        let inferred = infer_fxml_return_types(
+        // The rounds after the first analyze against the Pass 1 stubs plus the
+        // returns inferred so far (InferredFields isn't written yet).
+        let inferred = infer_fxml_returns_to_fixpoint(
             &retail_ui_dir,
             pre_globals_arc.clone(),
             &fxml_func_names,
             &util_table_names,
+            &docs,
+            |inferred_returns_lua| {
+                std::fs::write(&inferred_returns_path, inferred_returns_lua).unwrap();
+                let paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
+                std::sync::Arc::new(ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &mut source_errors).build())
+            },
         );
         log::info!("  Inferred return types for {} functions", inferred.len());
         phase!("infer_fxml_return_types");
@@ -841,10 +880,8 @@ pub fn regenerate_stubs() {
 
         // Generate override stubs with @return annotations (carrying over the
         // stub definitions' annotation blocks) and re-scan.
-        let inferred_returns_lua = generate_inferred_return_stubs(&inferred, &[&combined_stubs, &gen_dir]);
-        let inferred_returns_path = gen_dir.join("InferredReturns.lua");
+        let inferred_returns_lua = generate_inferred_return_stubs(&inferred, &docs);
         std::fs::write(&inferred_returns_path, &inferred_returns_lua).unwrap();
-        override_set.insert(inferred_returns_path);
 
         let inferred_fields_lua = generate_inferred_field_stubs(&discovered_fields, &onload_fields);
         let inferred_fields_path = gen_dir.join("InferredFields.lua");
@@ -856,25 +893,11 @@ pub fn regenerate_stubs() {
         // Pass 2: re-scan all stubs (including InferredReturns/InferredFields) and rebuild.
         log::info!("Re-scanning stubs with inferred returns (pass 2)...");
         paths = collect_stub_scan_paths(&vendor_dirs, &gen_dir, &overrides_dir, &override_stems, &mut override_set);
-
-        let scan_result2 = crate::lsp::scan_paths_with_overrides(&paths, &override_set, None, &crate::annotations::StubScanIndex::default(), &crate::annotations::CreatesGlobalMap::default());
-        note_unreadable_stubs(&scan_result2.unreadable, &mut source_errors);
-        let (classes2, aliases2, globals2, stub_events2) =
-            (scan_result2.classes, scan_result2.aliases, scan_result2.globals, scan_result2.events);
+        stubs = ScannedStubs::scan(&paths, &override_set, &branch_data.flavor_map, &mut source_errors);
         phase!("scan_paths_with_overrides (pass 2)");
 
-        // Replace globals/classes/aliases with the enriched Pass 2 versions.
-        classes = classes2;
-        globals = globals2;
-        remap_mixin_data_params(&mut globals, &mut classes);
-        apply_flavor_data(&mut globals, &branch_data.flavor_map);
-        globals.retain(|g| g.name != crate::annotations::ADDON_NS_NAME && !is_foreign_field(g));
-        aliases = aliases2;
-        crate::annotations::register_event_type_aliases(&mut aliases, &stub_events2);
-
         log::info!("Building PreResolvedGlobals (pass 2)...");
-        pre_globals = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&globals, &classes, &aliases);
-        pre_globals.merge_events(&stub_events2);
+        pre_globals = stubs.build();
         phase!("PreResolvedGlobals::build (pass 2)");
     }
 
@@ -894,12 +917,12 @@ pub fn regenerate_stubs() {
         pre_globals.event_types.values().map(|m| m.len()).sum::<usize>());
 
     // The blob keeps only what the workspace scans read of the declarations.
-    let (global_count, class_count) = (globals.len(), classes.len());
+    let (global_count, class_count) = (stubs.globals.len(), stubs.classes.len());
     let mut blob = crate::pre_globals::PrecomputedStubs {
         pre_globals,
-        scan_index: crate::annotations::StubScanIndex::new(&globals, &classes),
+        scan_index: crate::annotations::StubScanIndex::new(&stubs.globals, &stubs.classes),
     };
-    drop((globals, classes));
+    drop(stubs);
 
     // Step 7: Embed every stub file the blob references for go-to-def, and rewrite
     // each path to its embedded-file key so no path from this machine (clone cache,
