@@ -521,6 +521,13 @@ pub struct ExternalGlobal {
     /// writing file does. Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub declared_type: bool,
+    /// An author annotation (`---@type`, `---@class`) types this field write
+    /// without `returns` carrying it — a function body's write, whose existence
+    /// alone the scan records: its file's analysis types the field by it, which is
+    /// the slot's type in other files (`SlotTables::deferred_slots`). Runtime only
+    /// — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub annotated: bool,
     /// A method written as a table-constructor entry (`X.y = { f = function() end }`):
     /// it belongs on the constructor's table, so the build never lands it on the
     /// path's root the way it does an `@accessor` method. Runtime only —
@@ -625,6 +632,7 @@ impl ExternalGlobal {
             ctor_fields: Vec::new(),
             declares_class: false,
             declared_type: false,
+            annotated: false,
             ctor_method: false,
             export_method: false,
             name_start: 0,
@@ -1735,6 +1743,7 @@ pub fn scan_method_funcall_self_fields(
             ctor_fields: Vec::new(),
             declares_class: false,
             declared_type: false,
+            annotated: false,
             ctor_method: false,
             export_method: false,
             name_start: write.range.0,

@@ -96,6 +96,15 @@ pub enum WrittenSlot {
     Global(String),
 }
 
+/// What an assignment writes a slot ([`AnalysisResult::slot_writes`]): its value,
+/// or the type an author annotation gives the write, `None` where the build
+/// resolved none.
+#[derive(Debug, Clone)]
+pub enum SlotWrite {
+    Value(ExprId),
+    Declared(Option<ValueType>),
+}
+
 /// The paths of one file's own tables and of the workspace's cross-file ones.
 struct Paths<'a> {
     local: TablePaths,
@@ -280,24 +289,28 @@ impl AnalysisResult {
     }
 
     /// Every assignment in this file writing a field of a cross-file table or a
-    /// global, with the value written (`Ir::target_values`), or `None` for one an
-    /// author annotation types (`Ir::annotated_targets`): the slot keyed as
-    /// [`Self::path_accesses`] keys the write, through the cross-file table its
-    /// receiver's path reaches; and whether the write is a constructor's entry.
-    pub fn slot_writes(&self, tree: &SyntaxTree, ext_paths: &TablePaths) -> Vec<(WrittenSlot, Option<ExprId>, bool)> {
+    /// global, with the value written (`Ir::target_values`), or for one an author
+    /// annotation types the type it gives the write (`Ir::annotated_targets`): the
+    /// slot keyed as [`Self::path_accesses`] keys the write, through the cross-file
+    /// table its receiver's path reaches; and whether the write is a constructor's
+    /// entry.
+    pub fn slot_writes(&self, tree: &SyntaxTree, ext_paths: &TablePaths) -> Vec<(WrittenSlot, SlotWrite, bool)> {
         if self.ir.target_values.is_empty() && self.ir.annotated_targets.is_empty() {
             return Vec::new();
         }
         let paths = Paths { local: self.local_table_paths(ext_paths), ext: ext_paths };
         let root = SyntaxNode::new_root(tree);
-        let mut writes: Vec<(u32, Option<ExprId>)> = self.ir.target_values.iter().map(|(&offset, &value)| (offset, Some(value)))
-            .chain(self.ir.annotated_targets.iter().map(|&offset| (offset, None)))
+        let mut writes: Vec<(u32, SlotWrite)> = self.ir.target_values.iter().map(|(&offset, &value)| (offset, SlotWrite::Value(value)))
+            .chain(self.ir.annotated_targets.iter().map(|(&offset, declared)| (offset, SlotWrite::Declared(declared.clone()))))
             .collect();
-        writes.sort_unstable();
+        writes.sort_unstable_by_key(|&(offset, _)| offset);
         let mut out = Vec::new();
         // A constructor's entries are writes of its table's fields, where a path
         // names the table (`ns.Constants = { Flag = false }`).
-        let written: HashSet<ExprId> = writes.iter().filter_map(|&(_, value)| value).collect();
+        let written: HashSet<ExprId> = writes.iter().filter_map(|(_, value)| match value {
+            SlotWrite::Value(value) => Some(*value),
+            SlotWrite::Declared(_) => None,
+        }).collect();
         let mut tables: Vec<(&TableIndex, &FieldPath)> = paths.local.iter().collect();
         tables.sort();
         for (&table, path) in tables {
@@ -307,12 +320,18 @@ impl AnalysisResult {
                 .map(|(name, fi)| (name, fi.annotation.is_none().then_some(fi.expr)))
                 .collect();
             entries.sort();
-            out.extend(entries.into_iter().map(|(name, value)| (WrittenSlot::Field(ext_table, name.clone()), value, true)));
+            out.extend(entries.into_iter().map(|(name, value)| {
+                let value = value.map_or(SlotWrite::Declared(None), SlotWrite::Value);
+                (WrittenSlot::Field(ext_table, name.clone()), value, true)
+            }));
         }
         // The entries the build placed on the workspace's own copy of a slot field
         // (a constructor written into another file's table, `overlay_table_functions`),
         // which no path of the file names.
-        let mut emitted: HashSet<ExprId> = out.iter().filter_map(|&(_, value, _)| value).collect();
+        let mut emitted: HashSet<ExprId> = out.iter().filter_map(|(_, value, _)| match value {
+            SlotWrite::Value(value) => Some(*value),
+            SlotWrite::Declared(_) => None,
+        }).collect();
         let mut overlays: Vec<(TableIndex, &String, &FieldInfo)> = self.ir.overlay_fields.iter()
             .flat_map(|(&table, fields)| fields.iter().map(move |(name, fi)| (table, name, fi)))
             .filter(|(_, _, fi)| self.ir.is_slot_primary(fi.expr))
@@ -321,7 +340,7 @@ impl AnalysisResult {
         for (table, name, fi) in overlays {
             for &value in fi.extra_exprs.iter().filter(|e| !e.is_external() && !written.contains(e)) {
                 if emitted.insert(value) {
-                    out.push((WrittenSlot::Field(table, name.clone()), Some(value), true));
+                    out.push((WrittenSlot::Field(table, name.clone()), SlotWrite::Value(value), true));
                 }
             }
         }
@@ -334,7 +353,7 @@ impl AnalysisResult {
                     let receiver = self.syntax_value_path(tree, bracket.children().next()?, &paths, 0)?;
                     self.written_field_slot(receiver, &field, &paths)
                 });
-                out.extend(slot.map(|slot| (slot, value, false)));
+                out.extend(slot.map(|slot| (slot, value.clone(), false)));
                 continue;
             }
             if token.kind() != SyntaxKind::Name { continue; }
@@ -532,7 +551,7 @@ impl AnalysisResult {
         // A table the file builds there is the global's to other files.
         let table = ext_sym.and_then(|s| crate::analysis::deferred::global_table(&self.ir.ext, s))
             .filter(|_| ext_sym.is_some_and(|s| self.ir.ext.deferred_slot_globals.contains_key(&s)));
-        let annotated = !writes.is_empty() && self.ir.annotated_targets.iter()
+        let annotated = !writes.is_empty() && self.ir.annotated_targets.keys()
             .any(|&write| !Self::is_field_position(tree, write) && self.find_symbol_at(tree, write).is_some_and(|(s, ..)| s == sym_idx));
         let vt = if let Some(ext_sym) = ext_sym.filter(|_| annotated) {
             self.sym(ext_sym).versions.last().and_then(|v| v.resolved_type.clone())

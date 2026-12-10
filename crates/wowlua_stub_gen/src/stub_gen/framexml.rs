@@ -696,6 +696,17 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
     let matchable_classes: Vec<(&String, &HashSet<String>)> = class_data_field_map.iter()
         .filter(|(_, fields)| fields.len() >= 3)
         .collect();
+    // Each class's name and its direct parents' (whose fields its maps hold).
+    let class_and_parent_names: HashMap<&str, HashSet<String>> = pre_globals.classes.iter()
+        .map(|(name, &table_idx)| {
+            let mut names: HashSet<String> = HashSet::from_iter([name.clone()]);
+            if let Some(table) = pre_globals.try_table(table_idx) {
+                names.extend(table.parent_classes.iter()
+                    .filter_map(|&parent| pre_globals.try_table(parent)?.class_name.clone()));
+            }
+            (name.as_str(), names)
+        })
+        .collect();
 
     // Same source cleanup as infer_fxml_return_types, over undotted globals.
     let shadowing = StubShadowing::new(r"^[A-Z]\w+\s*=\s");
@@ -748,8 +759,12 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
             }
         }
 
+        // The fields each variable hands to `self`'s same-named field in a method
+        // (`self.swatchFunc = info.swatchFunc`), with the method's class.
+        let copied = fields_copied_onto_self(crate::syntax::SyntaxNode::new_root(&tree));
+
         // Match each variable name's field set against known classes
-        for accessed_fields in any_var_fields.values() {
+        for (var_name, accessed_fields) in &any_var_fields {
             if accessed_fields.len() < 3 { continue; }
             // Find the class with the highest overlap.  Require at least 3
             // matching declared fields, or ⌊25%⌋ of the accessed field count
@@ -781,6 +796,19 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
                 }
             }
             if let Some((class_name, _overlap)) = best {
+                // A variable matching the class whose method copies its fields
+                // onto `self` (or a class inheriting that method's) on those
+                // fields is that class's input, not one of it — nor of another
+                // class, which its other fields would then be guessed onto: the
+                // options table a color picker's setup copies gave the frame its
+                // `r`/`g`/`b`.
+                let receivers = class_and_parent_names.get(class_name);
+                let copied_onto_class = |field: &String| copied.get(var_name)
+                    .is_some_and(|c| c.iter().any(|(f, receiver)| f == field && receivers.is_some_and(|r| r.contains(receiver))));
+                let support = accessed_fields.iter()
+                    .filter(|f| class_data_field_map[class_name].contains(f.as_str()) && !copied_onto_class(f))
+                    .count();
+                if support < min_overlap { continue; }
                 let declared = &class_field_map[class_name];
                 for field in accessed_fields {
                     // Never emit an untyped field name (a method would shadow the
@@ -821,6 +849,40 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
     all
 }
 
+
+/// The fields each variable of a file, by name, hands to `self`'s same-named
+/// field in a `:` method (`function M:Setup(info) self.swatchFunc =
+/// info.swatchFunc end`), each with the method's receiver (`M`).
+fn fields_copied_onto_self(root: crate::syntax::SyntaxNode<'_>) -> HashMap<String, Vec<(String, String)>> {
+    use crate::ast::{AstNode, Expression, FunctionDefinition, Statement};
+    let mut copied: HashMap<String, Vec<(String, String)>> = HashMap::default();
+    for node in root.descendants() {
+        let Some(Statement::Assign(assign)) = Statement::cast(node) else { continue };
+        let (Some(targets), Some(values)) = (assign.variable_list(), assign.expression_list()) else { continue };
+        for (target, value) in targets.identifiers().iter().zip(values.expressions()) {
+            let Expression::Identifier(source) = value else { continue };
+            if target.has_non_string_bracket_in_chain() || source.has_non_string_bracket_in_chain() {
+                continue;
+            }
+            let (target_names, source_names) = (target.names(), source.names());
+            let ([receiver, field], [var, read]) = (target_names.as_slice(), source_names.as_slice()) else { continue };
+            if receiver != "self" || var == "self" || field != read {
+                continue;
+            }
+            // `self` is the nearest enclosing `:` method's receiver.
+            let Some(method) = node.ancestors()
+                .filter_map(FunctionDefinition::cast)
+                .filter_map(|f| f.identifier())
+                .find(|id| id.is_call_to_self())
+            else { continue };
+            let names = method.names();
+            if let [.., class, _] = names.as_slice() {
+                copied.entry(var.clone()).or_default().push((field.clone(), class.clone()));
+            }
+        }
+    }
+    copied
+}
 
 /// The members in `members` (class → names) that the class doesn't declare, on
 /// itself or an ancestor, in `pre_globals`.

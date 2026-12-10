@@ -1136,6 +1136,7 @@ impl SlotTables<'_> {
             let slot = fields.entry(fi.expr).or_insert_with(|| crate::analysis::deferred::DeferredSlot {
                 writers: Vec::new(),
                 in_namespace,
+                declared_only: false,
             });
             if !slot.writers.contains(path) {
                 slot.writers.push(path.clone());
@@ -1149,7 +1150,9 @@ impl SlotTables<'_> {
     /// with those files. A table constructor's entries are writes of their file
     /// (`ctor_entry_slots`). A field an author annotation types, a call's object
     /// methods are defined through, a function and a table holding other slots are
-    /// none — but a global holding one that a file writes another value is.
+    /// none — but a global holding one that a file writes another value is, and a
+    /// field holding one, for the type an annotation the scan doesn't carry gives a
+    /// write of it (`DeferredSlot::declared_only`).
     pub fn deferred_slots(
         &self,
         ws_globals: &[crate::annotations::ExternalGlobal],
@@ -1188,15 +1191,17 @@ impl SlotTables<'_> {
                         annotated_fields.insert(fi.expr);
                     }
                     let key = (table, field.clone());
-                    if fi.annotation_text.is_some()
-                        || self.call_field_methods.contains(&key)
-                        || !self.slot_holds_value(field, self.built_type(fi.annotation.as_ref(), fi.expr).as_ref())
-                    {
+                    if fi.annotation_text.is_some() || self.call_field_methods.contains(&key) {
+                        continue;
+                    }
+                    let holds_value = self.slot_holds_value(field, self.built_type(fi.annotation.as_ref(), fi.expr).as_ref());
+                    if !holds_value && !g.annotated {
                         continue;
                     }
                     let slot = fields.entry(fi.expr).or_insert_with(|| DeferredSlot {
                         writers: Vec::new(),
                         in_namespace: g.name == ADDON_NS_NAME,
+                        declared_only: !holds_value,
                     });
                     add(slot, path);
                 }
@@ -1220,7 +1225,7 @@ impl SlotTables<'_> {
                     if !holds_value {
                         continue;
                     }
-                    let slot = globals.entry(sym_idx).or_insert_with(|| DeferredSlot { writers: Vec::new(), in_namespace: false });
+                    let slot = globals.entry(sym_idx).or_insert_with(|| DeferredSlot { writers: Vec::new(), in_namespace: false, declared_only: false });
                     add(slot, path);
                 }
                 _ => {}

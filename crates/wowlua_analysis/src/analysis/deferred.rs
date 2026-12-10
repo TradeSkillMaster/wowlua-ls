@@ -155,6 +155,11 @@ pub struct DeferredSlot {
     /// A field under the addon namespace: a reader takes only its own addon's
     /// writes (`ProjectConfigs::addon_root_for`).
     pub in_namespace: bool,
+    /// A table other files write fields through, which the build types by them, a
+    /// slot only for the type an author annotation gives a write of it that the
+    /// scan doesn't carry (`ExternalGlobal::annotated`): what its files write
+    /// there says nothing past that.
+    pub declared_only: bool,
 }
 
 /// A slot as a file's harvest keys it: a field by its coarse expr, a global by its
@@ -172,13 +177,17 @@ enum SlotKey {
 #[derive(Debug, Default, PartialEq)]
 struct SlotValues {
     tys: Vec<ValueType>,
+    /// The types author annotations give the file's writes (`---@type T` on a
+    /// function body's `self.f = v`, which the scan sees only exist): the slot's,
+    /// whatever the files write there.
+    declared: Vec<ValueType>,
     function: bool,
     annotated: bool,
 }
 
 impl SlotValues {
     /// Whether the file's writes leave the slot a reader can't take: a function where
-    /// the scan typed one or an annotated value among them.
+    /// the scan typed one, or an annotated value whose type doesn't cross files.
     fn opaque(&self) -> bool {
         self.function || self.annotated
     }
@@ -1505,8 +1514,9 @@ fn has_typed_elements(tys: &[ValueType], ext: &PreResolvedGlobals) -> bool {
 
 /// The values the files writing a slot write there, one list per file, but
 /// `skip`'s — for a namespace field, the files of `reader`'s addon — adding those
-/// files to `deps`. `None` when a file can't be read or its writes are opaque
-/// ([`SlotValues::opaque`]).
+/// files to `deps`; the types author annotations give the writes instead, where
+/// one does ([`SlotValues::declared`]). `None` when a file can't be read or its
+/// writes are opaque ([`SlotValues::opaque`]).
 fn slot_values_by_file(
     ext: &Arc<PreResolvedGlobals>,
     slot: &DeferredSlot,
@@ -1530,17 +1540,26 @@ fn slot_values_by_file(
         return None;
     }
     let mut per_file: Vec<Vec<ValueType>> = Vec::new();
+    let mut declared: Vec<ValueType> = Vec::new();
     for writer in writers {
-        let (written, opaque) = read_unit(ext, Unit::File(writer.clone()), ReadPart::Slot(key), |h| {
-            h.file().and_then(|f| f.slots.get(&key)).map(|values| (values.tys.clone(), values.opaque()))
+        let (written, file_declared, opaque) = read_unit(ext, Unit::File(writer.clone()), ReadPart::Slot(key), |h| {
+            h.file().and_then(|f| f.slots.get(&key)).map(|values| (values.tys.clone(), values.declared.clone(), values.opaque()))
         })??;
         deps.insert(writer.clone());
         if opaque {
             return None;
         }
         per_file.push(written);
+        for ty in file_declared {
+            if !declared.contains(&ty) {
+                declared.push(ty);
+            }
+        }
     }
-    Some(per_file)
+    if !declared.is_empty() {
+        return Some(vec![vec![ValueType::make_union(declared)]]);
+    }
+    (!slot.declared_only).then_some(per_file)
 }
 
 /// What the files writing a slot other than `writer`, which writes it too, write
@@ -1664,7 +1683,7 @@ fn harvest_slots(
     result: &crate::analysis::AnalysisResult,
     globals: &GlobalTables,
 ) -> HashMap<SlotKey, SlotValues> {
-    use crate::analysis::queries::WrittenSlot;
+    use crate::analysis::queries::{SlotWrite, WrittenSlot};
     let mut slots: HashMap<SlotKey, SlotValues> = HashMap::default();
     if ext.deferred_slot_fields.is_empty() && ext.deferred_slot_globals.is_empty() {
         return slots;
@@ -1679,7 +1698,7 @@ fn harvest_slots(
         .map(|fi| fi.expr)
         .collect();
     for (slot, value, ctor_entry) in result.slot_writes(tree, ext.slot_table_paths()) {
-        if value.is_some_and(|v| nil_initializers.contains(&v)) {
+        if matches!(value, SlotWrite::Value(v) if nil_initializers.contains(&v)) {
             continue;
         }
         let (key, global) = match slot {
@@ -1711,9 +1730,18 @@ fn harvest_slots(
             _ => None,
         };
         let values = slots.entry(key).or_default();
-        let Some(value) = value else {
-            values.annotated = true;
-            continue;
+        let value = match value {
+            SlotWrite::Value(value) => value,
+            // The type the author gives the write, as the file reads it, is the
+            // slot's; one that doesn't cross files leaves the slot the scan's.
+            SlotWrite::Declared(declared) => {
+                match declared.map(|ty| lift_local_type_to_ext_with(&ty, ir, ext, result, path, globals)).filter(|ty| !ty.contains_any()) {
+                    Some(ty) if !values.declared.contains(&ty) => values.declared.push(ty),
+                    Some(_) => {}
+                    None => values.annotated = true,
+                }
+                continue;
+            }
         };
         // A call changing its object in place (`Mixin(t.f, M)`) narrows the value.
         let value = match ir.expr(value) {

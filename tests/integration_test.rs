@@ -2591,6 +2591,27 @@ fn slot_fields_crossfile() {
     });
 }
 
+// A `---@type` on a namespace field's write in a method (`self.db = SavedDB`), which
+// the scan sees only exist, types the field in the other files, also where they
+// write fields through it; and another addon's file-level `for db in ...` loop
+// writing through its variable makes no class `db` that field could take, nor a
+// global of a loop variable it assigns (`tests/annotated-field-write`).
+#[test]
+fn annotated_method_field_write_crossfile() {
+    for lua_file in ["tests/annotated-field-write/multi-root/Addon/user.lua", "tests/annotated-field-write/multi-root/Addon/loopvars.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/annotated-field-write/multi-root"),
+        });
+    }
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/annotated-field-write/single/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/annotated-field-write/single"),
+    });
+}
+
 // Workspace globals written in several files and functions — saved variables reset
 // elsewhere, a value stored from an unannotated parameter, a map the scan sees only
 // the keys of, a mixin global assigned another mixin — and tables built in functions

@@ -1273,7 +1273,7 @@ impl<'a> Analysis<'a> {
                 // The definition is a write of the field, as the workspace sees it
                 // where the scan doesn't type the function (a slot its file's harvest
                 // types): inside a function, or through a local bound to a global.
-                self.record_target_value(ident, func_def_expr, false);
+                self.record_target_value(ident, func_def_expr, false, None);
 
                 // Mark root symbol as referenced (e.g. `Container` in `function Container:Foo()`)
                 if let Some(root_sym_idx) = self.get_symbol(&SymbolIdentifier::Name(root_name.clone()), scope_idx) {
@@ -1848,10 +1848,12 @@ impl<'a> Analysis<'a> {
         // (recorded after the branches below). Each branch sets this
         // when it produces a value-bearing IR expression.
         let mut narrow_rhs_expr_id: Option<crate::types::ExprId> = None;
+        // The type an author annotation gives the write, where it resolves.
+        let mut declared = None;
         if let Some(Expression::Function(func)) = expression {
             self.build_field_method_def(ctx, target, func, stack, &mut narrow_rhs_expr_id);
         } else if let Some(expr) = expression {
-            self.build_field_value(ctx, target, expr, cached_multi_ret_call, &mut narrow_rhs_expr_id);
+            declared = self.build_field_value(ctx, target, expr, cached_multi_ret_call, &mut narrow_rhs_expr_id);
         } else if index >= expressions.len() {
             self.build_field_multi_return(ctx, target, cached_multi_ret_call, &mut narrow_rhs_expr_id);
         }
@@ -1864,17 +1866,18 @@ impl<'a> Analysis<'a> {
         // (rare branches with no produced IR), no narrowing.
         self.invalidate_and_field_derivations(names, scope_idx);
         if let Some(rhs_id) = narrow_rhs_expr_id {
-            self.record_target_value(ident, rhs_id, Self::write_is_annotated(&ctx, &target));
+            self.record_target_value(ident, rhs_id, Self::write_is_annotated(&ctx, &target), declared);
             self.ir.field_write_targets.push((scope_idx, names.to_vec()));
             self.record_field_assignment_narrow_rhs(names, scope_idx, rhs_id);
         }
     }
 
     /// Record `value` as what the assignment target `ident` is written
-    /// (`Ir::target_values`), or that an author annotation types it
-    /// (`Ir::annotated_targets`), by the start of its last name, or of the string
-    /// key naming the field of a bracket target (`t["f"]`), a write of `f` too.
-    fn record_target_value(&mut self, ident: Identifier<'a>, value: ExprId, annotated: bool) {
+    /// (`Ir::target_values`), or that an author annotation types it, with the type
+    /// it gives the write (`declared`, `Ir::annotated_targets`), by the start of its
+    /// last name, or of the string key naming the field of a bracket target
+    /// (`t["f"]`), a write of `f` too.
+    fn record_target_value(&mut self, ident: Identifier<'a>, value: ExprId, annotated: bool, declared: Option<ValueType>) {
         let start = if ident.is_indexed_expression() {
             let node = ident.syntax();
             crate::ast::extract_bracket_string_key(node).and_then(|_| {
@@ -1896,7 +1899,7 @@ impl<'a> Analysis<'a> {
         };
         if let Some(start) = start {
             if annotated {
-                self.ir.annotated_targets.insert(start);
+                self.ir.annotated_targets.insert(start, declared);
             } else {
                 self.ir.target_values.insert(start, value);
                 if !ident.is_indexed_expression() {
@@ -2204,6 +2207,7 @@ impl<'a> Analysis<'a> {
     /// Lower a value expression assigned to a field (`t.x = expr`): applies inline
     /// @type/@class annotations, walks deep chains, and records or defers the field
     /// assignment. Sets `narrow_rhs_expr_id` to the lowered RHS for narrowing.
+    /// Returns the type an author annotation gives the write, where it resolves.
     fn build_field_value(
         &mut self,
         ctx: AssignCtx<'a, '_>,
@@ -2211,7 +2215,7 @@ impl<'a> Analysis<'a> {
         expr: &Expression<'a>,
         cached_multi_ret_call: &mut Option<ExprId>,
         narrow_rhs_expr_id: &mut Option<ExprId>,
-    ) {
+    ) -> Option<ValueType> {
         let AssignCtx {
             assign, scope_idx, func_id, constructor_of, stmt_index,
             annotations: assign_annotations, trailing_types, flavor_guard: annotated_flavor_guard, ..
@@ -2235,6 +2239,7 @@ impl<'a> Analysis<'a> {
         // Links the class table to the RHS so that methods
         // defined later on `t.mixin:Method()` populate the
         // class table, not a disconnected table literal.
+        let mut declared_class = None;
         if index == 0
             && let Some((_, class_table_idx)) = self.ir.resolve_class_annotation(
                 &assign_annotations.class, assign_annotations.class_comment_start, assign.syntax(),
@@ -2247,6 +2252,7 @@ impl<'a> Analysis<'a> {
                 expr_id = self.ir.push_expr(Expr::Literal(
                     ValueType::Table(Some(class_table_idx))
                 ));
+                declared_class = Some(ValueType::Table(Some(class_table_idx)));
         }
         // Check for inline ---@type annotation after the expression (or the
         // target's position in a trailing `---@type T1, T2` list)
@@ -2274,6 +2280,7 @@ impl<'a> Analysis<'a> {
         // otherwise hover would show an unresolved type while the type checker
         // falls back to the expression type, creating a misleading display.
         let inline_annotation_text = if inline_annotation.is_some() { inline_annotation_text } else { None };
+        let declared = inline_annotation.clone().or(declared_class);
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
         if let Some(table_idx) = self.ir.find_write_receiver_table(root_name, scope_idx) {
           if names.len() > 2 {
@@ -2643,6 +2650,7 @@ impl<'a> Analysis<'a> {
                 in_function: func_id.is_some(),
             });
         }
+        declared
     }
 
     /// Return value `ret_index` of the already-lowered call `call_id`, sharing its
@@ -2859,7 +2867,7 @@ impl<'a> Analysis<'a> {
             self.apply_annotations(func_idx, scope_idx, assign.syntax());
             let expr_id = self.ir.push_expr(Expr::FunctionDef(func_idx));
             self.ir.set_type_source(symbol_idx, expr_id);
-            self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target));
+            self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target), None);
             if let Some(inner_block) = func.block() {
                 stack.push(Frame {
                     block: inner_block,
@@ -2937,7 +2945,7 @@ impl<'a> Analysis<'a> {
             self.forget_root_field_values(symbol_idx, scope_idx);
             if let Some(expr_id) = type_source {
                 self.ir.set_type_source(symbol_idx, expr_id);
-                self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target));
+                self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target), None);
                 // Track multi-return siblings: the names the last
                 // expression's call fills (`a, b = F(), G()` has none).
                 if index + 1 >= expressions.len()
@@ -3039,7 +3047,7 @@ impl<'a> Analysis<'a> {
                 ));
                 self.ir.set_type_source(symbol_idx, expr_id);
                 // Its own class is what the write gives the global to other files.
-                self.record_target_value(ident, expr_id, false);
+                self.record_target_value(ident, expr_id, false, None);
             }
 
             // A global a built-in stub declares, written `nil`, keeps the stub's

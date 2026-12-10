@@ -195,6 +195,113 @@ end
 }
 
 #[test]
+fn inferred_fields_skip_a_table_copied_onto_self() {
+    // A frame whose mixin copies an options table onto `self` (`self.onPick =
+    // info.onPick`) holds those names as fields. The table (`info`) matches the
+    // frame best on them only because they're copied from it: it is the frame's
+    // input, so the frame must not take its other fields (`info.r`), nor must a
+    // class sharing those (`PickerColor`) take the copied ones in its stead. A
+    // variable reading the same fields without them being copied onto its match
+    // still matches: one reading the frame's fields (`card`), and a record whose
+    // fields another class copies (`invite`).
+    let stub_dir = std::env::temp_dir().join("wowlua-ls-test-inferred-copied-stub");
+    let _ = std::fs::remove_dir_all(&stub_dir);
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    std::fs::write(
+        stub_dir.join("Picker.lua"),
+        r#"---@class PickerFrameMixin
+PickerFrameMixin = {}
+
+function PickerFrameMixin:Setup(info)
+    self.onPick = info.onPick
+    self.onCancel = info.onCancel
+    self.extraInfo = info.extraInfo
+    self.hasAlpha = info.hasAlpha
+end
+
+---@class PickerFrame : PickerFrameMixin
+---@field Border table
+---@field Header table
+PickerFrame = {}
+
+---@class PickerColor
+---@field r number
+---@field g number
+---@field b number
+---@field a number
+local PickerColor = {}
+
+---@class InviteRecord
+---@field name string
+---@field index number
+---@field level number
+local InviteRecord = {}
+"#,
+    )
+    .unwrap();
+    let paths = vec![stub_dir.join("Picker.lua")];
+    let scan = crate::lsp::scan_paths_with_overrides(
+        &paths,
+        &HashSet::default(),
+        None,
+        &crate::annotations::StubScanIndex::default(),
+        &crate::annotations::CreatesGlobalMap::default(),
+    );
+    let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
+    // Sanity: the mixin holds the copied names as typed fields, which the frame
+    // matches on through its parent.
+    let mixin = pg.try_table(pg.classes["PickerFrameMixin"]).unwrap();
+    assert!(
+        ["onPick", "onCancel", "extraInfo", "hasAlpha"].iter()
+            .all(|f| mixin.fields.get(*f).is_some_and(|fi| fi.annotation.is_some())),
+        "got {:?}", mixin.fields.keys().collect::<Vec<_>>(),
+    );
+
+    let ui = std::env::temp_dir().join("wowlua-ls-test-inferred-copied-ui");
+    let _ = std::fs::remove_dir_all(&ui);
+    let iface = ui.join("Interface/AddOns/Blizzard_Test");
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(
+        iface.join("Picker.lua"),
+        r#"PickerFrameMixin = {}
+
+function PickerFrameMixin:Setup(info)
+    self.onPick = info.onPick
+    self.onCancel = info.onCancel
+    self.extraInfo = info.extraInfo
+    self.hasAlpha = info.hasAlpha
+    self.previous = { r = info.r, g = info.g, b = info.b }
+end
+
+function Blizzard_UseCard(card)
+    print(card.onPick, card.onCancel, card.extraInfo, card.title)
+end
+
+InviteButtonMixin = {}
+
+function InviteButtonMixin:Init(invite)
+    self.name = invite.name
+    self.index = invite.index
+    self.level = invite.level
+    print(invite.realm)
+end
+"#,
+    )
+    .unwrap();
+
+    let discovered = discover_runtime_fields(&ui, std::sync::Arc::new(pg));
+    for class in ["PickerFrame", "PickerFrameMixin"] {
+        assert!(discovered.get(class).is_none_or(|f| !f.contains("r")), "{class} took `info`'s fields: {discovered:?}");
+    }
+    assert!(discovered.get("PickerColor").is_none_or(|f| !f.contains("onPick")), "got {discovered:?}");
+    assert!(discovered.get("PickerFrame").is_some_and(|f| f.contains("title")), "got {discovered:?}");
+    assert!(discovered.get("InviteRecord").is_some_and(|f| f.contains("realm")), "got {discovered:?}");
+
+    let _ = std::fs::remove_dir_all(&stub_dir);
+    let _ = std::fs::remove_dir_all(&ui);
+}
+
+#[test]
 fn test_safe_constant_value() {
     // Self-contained literals/references are kept verbatim.
     assert_eq!(safe_constant_value("number", "5"), "5");

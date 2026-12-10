@@ -55,6 +55,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.inferred_guard == y.inferred_guard
         && x.declares_class == y.declares_class
         && x.declared_type == y.declared_type
+        && x.annotated == y.annotated
         && x.ctor_method == y.ctor_method
         && x.export_method == y.export_method
         && x.assigned_call_offset.is_some() == y.assigned_call_offset.is_some()
@@ -867,5 +868,16 @@ mod tests {
         };
         assert!(global_semantic_eq(&guard("target"), &guard("target")));
         assert!(!global_semantic_eq(&guard("target"), &guard("label")));
+    }
+
+    /// Adding a `---@type` above a function body's `self.db = SavedDB` changes
+    /// only whether the write is annotated, which makes the field a slot of the
+    /// declared type; the files reading it must still rebuild.
+    #[test]
+    fn global_semantic_eq_compares_annotated() {
+        let plain = ExternalGlobal::for_test("__addon_ns__", ExternalGlobalKind::TableField(Vec::new(), "db".to_string(), FieldValueKind::Unknown));
+        let annotated = ExternalGlobal { annotated: true, ..plain.clone() };
+        assert!(global_semantic_eq(&plain, &plain.clone()));
+        assert!(!global_semantic_eq(&plain, &annotated));
     }
 }

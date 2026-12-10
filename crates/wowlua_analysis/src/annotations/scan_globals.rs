@@ -643,7 +643,7 @@ fn aliased_global<'g>(aliases: &'g GlobalAliases, root: &str, offset: u32) -> Op
 /// The existence-only write of the field `names` (root first) through a global
 /// another file may build (`ExternalGlobalKind::ForeignField`), at `stmt` (the
 /// assignment, or the function definition defining the field).
-fn foreign_field_global(names: &[String], stmt: SyntaxNode<'_>, ident: &crate::ast::Identifier<'_>, in_function: bool, source_path: Option<std::path::PathBuf>) -> ExternalGlobal {
+fn foreign_field_global(names: &[String], stmt: SyntaxNode<'_>, ident: &crate::ast::Identifier<'_>, in_function: bool, annotated: bool, source_path: Option<std::path::PathBuf>) -> ExternalGlobal {
     let range = stmt.text_range();
     let (name_start, name_end) = ident.syntax().descendants_with_tokens()
         .filter_map(|c| match c {
@@ -664,8 +664,17 @@ fn foreign_field_global(names: &[String], stmt: SyntaxNode<'_>, ident: &crate::a
         name_start,
         name_end,
         in_function,
+        annotated,
         ..ExternalGlobal::bare(names[0].clone(), ExternalGlobalKind::ForeignField(intermediates, field))
     }
+}
+
+/// Whether an author annotation types target `index` of `assign`, whose value is
+/// `value`: a `---@type` (preceding, trailing or inline) for it, or a `---@class`
+/// on the first, as the build reads one for the write (`ExternalGlobal::annotated`).
+fn target_annotated(assign: &Assign<'_>, index: usize, value: Option<&Expression<'_>>) -> bool {
+    super::annotation_scanning::AssignTargetTypes::new(assign.syntax()).get(index, value).is_some()
+        || (index == 0 && extract_annotations(assign.syntax()).class.is_some())
 }
 
 /// Collect the full dotted paths of every *named table-constructor key* assigned
@@ -1317,6 +1326,7 @@ impl CtorEntryScan<'_> {
             ctor_fields: Vec::new(),
             declares_class: false,
             declared_type: false,
+            annotated: false,
             ctor_method: false,
             export_method: false,
             name_start: key.0, name_end: key.1,
@@ -1516,6 +1526,7 @@ fn build_func_external(
         ctor_fields: Vec::new(),
         declares_class: false,
         declared_type: false,
+        annotated: false,
         ctor_method: false,
         export_method: false,
         name_start,
@@ -1798,6 +1809,20 @@ pub fn scan_file_globals_with_synth(
 
     let mut all_stmts = Vec::new();
     collect_statements_recursive(&block, &mut all_stmts);
+    // The variables each `for` loop binds, with the range of its body: a write
+    // through one there (`for db in pairs(registry) do db.x = f end`) is the loop's
+    // local, never a global's field.
+    let loop_scopes: Vec<(Vec<String>, u32, u32)> = all_stmts.iter().filter_map(|stmt| {
+        let (names, body) = match stmt {
+            Statement::ForInLoop(f) => (f.name_list()?.names(), f.block()?),
+            Statement::ForCountLoop(f) => (vec![f.name()?], f.block()?),
+            _ => return None,
+        };
+        let range = body.syntax().text_range();
+        Some((names, u32::from(range.start()), u32::from(range.end())))
+    }).collect();
+    let loop_bound = |name: &str, offset: u32| loop_scopes.iter()
+        .any(|(names, start, end)| (*start..*end).contains(&offset) && names.iter().any(|n| n == name));
 
     // Track local aliases to known tables (e.g. `local str = string`, `local tab = table`)
     let mut local_aliases: HashMap<String, String> = HashMap::default();
@@ -2237,16 +2262,17 @@ pub fn scan_file_globals_with_synth(
     // only where the table is exported (`local_table_methods`, its shape); through
     // the addon namespace or a `@class`/`@type` local, to its renamed root
     // (`FileNames::renamed_root`); through any other local, nowhere. A name
-    // written before its first `local` is a global.
+    // written before its first `local` is a global, and one a `for` loop binds is
+    // that loop's local in its body (`loop_bound`).
     let local_at = |root: &str, offset: u32| first_local_offset.get(root).is_some_and(|&lo| offset >= lo);
     let renamed_local = |root: &str| {
         addon_ns_var.as_deref() == Some(root) || class_vars.contains_key(root) || local_type_vars.contains_key(root)
     };
     let plain_local_table = |root: &str, offset: u32| {
-        local_at(root, offset) && local_tables.contains(root) && !renamed_local(root)
+        !loop_bound(root, offset) && local_at(root, offset) && local_tables.contains(root) && !renamed_local(root)
     };
     let unrouted_local = |root: &str, offset: u32| {
-        local_at(root, offset) && !local_tables.contains(root) && !renamed_local(root)
+        loop_bound(root, offset) || (local_at(root, offset) && !local_tables.contains(root) && !renamed_local(root))
     };
 
     // Where the entries the statement being scanned writes through a guessed local
@@ -2289,11 +2315,12 @@ pub fn scan_file_globals_with_synth(
                         // the global's field, typed by the file's analysis (a slot).
                         if let Some(global) = aliased_global(&global_alias_roots, root_name, func_offset)
                             && !renamed_local(root_name)
+                            && !loop_bound(root_name, func_offset)
                         {
                             if let Some(ident) = func.identifier().filter(|ident| !ident.has_non_string_bracket_in_chain()) {
                                 let mut names = names.clone();
                                 names[0] = global.to_string();
-                                globals.push(foreign_field_global(&names, func.syntax(), &ident, false, owned_path.clone()));
+                                globals.push(foreign_field_global(&names, func.syntax(), &ident, false, false, owned_path.clone()));
                             }
                             continue;
                         }
@@ -2356,6 +2383,7 @@ pub fn scan_file_globals_with_synth(
                             let assign_offset: u32 = assign.syntax().text_range().start().into();
                             if first_local_offset.get(&names[0])
                                 .is_some_and(|&local_off| assign_offset >= local_off)
+                                || loop_bound(&names[0], assign_offset)
                             {
                                 continue;
                             }
@@ -2552,6 +2580,7 @@ pub fn scan_file_globals_with_synth(
                                 ctor_fields,
                                 declares_class,
                                 declared_type: false,
+                                annotated: false,
                                 ctor_method: false,
                                 export_method: false,
                                 name_start: ns, name_end: ne,
@@ -2585,13 +2614,14 @@ pub fn scan_file_globals_with_synth(
                             if let Some(global) = aliased_global(&global_alias_roots, root_name, assign_offset)
                                 && !renamed_local(root_name)
                                 && !field_aliases.contains_key(root_name)
+                                && !loop_bound(root_name, assign_offset)
                             {
                                 if idents[0].has_non_string_bracket_in_chain() {
                                     continue;
                                 }
                                 let mut names = names.clone();
                                 names[0] = global.to_string();
-                                globals.push(foreign_field_global(&names, assign.syntax(), &idents[0], false, owned_path.clone()));
+                                globals.push(foreign_field_global(&names, assign.syntax(), &idents[0], false, target_annotated(assign, 0, exprs.first()), owned_path.clone()));
                                 continue;
                             }
                             if unrouted_local(root_name, assign_offset) {
@@ -2820,6 +2850,7 @@ pub fn scan_file_globals_with_synth(
                                 ctor_fields: Vec::new(),
                                 declares_class: false,
                                 declared_type,
+                                annotated: false,
                                 ctor_method: false,
                                 export_method: false,
                                 name_start: u32::from(range.start()),
@@ -3139,6 +3170,7 @@ pub fn scan_file_globals_with_synth(
                     ctor_fields,
                     declares_class: false,
                     declared_type: false,
+                    annotated: false,
                     ctor_method: false,
                     export_method: false,
                     name_start: ns,
@@ -3231,7 +3263,7 @@ pub fn scan_file_globals_with_synth(
                         if !ident.has_non_string_bracket_in_chain() {
                             let mut names = names.clone();
                             names[0] = global.to_string();
-                            globals.push(foreign_field_global(&names, assign.syntax(), ident, in_function, owned_path.clone()));
+                            globals.push(foreign_field_global(&names, assign.syntax(), ident, in_function, target_annotated(&assign, target_idx, rhs_exprs.get(target_idx)), owned_path.clone()));
                         }
                         continue;
                     }
@@ -3248,7 +3280,7 @@ pub fn scan_file_globals_with_synth(
                                 let mut export_names = vec![export.owner.clone()];
                                 export_names.extend(export.path.iter().cloned());
                                 export_names.extend(names[1..].iter().cloned());
-                                globals.push(foreign_field_global(&export_names, assign.syntax(), ident, in_function, owned_path.clone()));
+                                globals.push(foreign_field_global(&export_names, assign.syntax(), ident, in_function, target_annotated(&assign, target_idx, rhs_exprs.get(target_idx)), owned_path.clone()));
                             }
                         }
                         continue;
@@ -3321,7 +3353,7 @@ pub fn scan_file_globals_with_synth(
                 }
                 let mut names = names.clone();
                 names[0] = canonical_name;
-                globals.push(foreign_field_global(&names, assign.syntax(), ident, in_function, owned_path.clone()));
+                globals.push(foreign_field_global(&names, assign.syntax(), ident, in_function, target_annotated(&assign, target_idx, rhs_exprs.get(target_idx)), owned_path.clone()));
                 continue;
             }
             let existence_kind = match rhs_exprs.get(target_idx) {
@@ -3360,6 +3392,7 @@ pub fn scan_file_globals_with_synth(
                 Some(i) => Some(function_locals.call_locals[i].key.clone()),
                 None => class_var_guesses.contains(root_name).then(|| root_name.clone()),
             };
+            let annotated = returns.is_empty() && target_annotated(&assign, target_idx, rhs_exprs.get(target_idx));
             globals.push(ExternalGlobal {
                 name: canonical_name,
                 kind: ExternalGlobalKind::TableField(intermediates, field_name, field_value_kind),
@@ -3393,6 +3426,7 @@ pub fn scan_file_globals_with_synth(
                 ctor_fields: Vec::new(),
                 declares_class: false,
                 declared_type: false,
+                annotated,
                 ctor_method: false,
                 export_method: false,
                 name_start: ns,
@@ -3898,6 +3932,7 @@ pub fn scan_created_globals(
                 ctor_fields: Vec::new(),
                 declares_class: false,
                 declared_type: false,
+                annotated: false,
                 ctor_method: false,
                 export_method: false,
                 name_start: u32::from(range.start()),

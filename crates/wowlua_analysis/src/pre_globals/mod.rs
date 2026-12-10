@@ -4888,6 +4888,7 @@ impl PreResolvedGlobals {
                         self.deferred_slot_fields.insert(expr_idx, crate::analysis::deferred::DeferredSlot {
                             writers: writers.clone(),
                             in_namespace: true,
+                            declared_only: false,
                         });
                     }
                     FieldInfo {
@@ -5117,6 +5118,7 @@ impl PreResolvedGlobals {
         self.exprs.push(Expr::Literal(ValueType::Table(Some(new_sub))));
         self.rekey_call_field(fi.expr, new_expr);
         self.rekey_table_field(fi.expr, new_expr, addon_root);
+        self.rekey_slot_field(fi.expr, new_expr, addon_root);
         fi.expr = new_expr;
         if matches!(fi.annotation, Some(ValueType::Table(Some(_)))) {
             fi.annotation = Some(ValueType::Table(Some(new_sub)));
@@ -5138,6 +5140,18 @@ impl PreResolvedGlobals {
         let own: Vec<PathBuf> = paths.iter().filter(|p| p.starts_with(addon_root)).cloned().collect();
         if !own.is_empty() {
             self.deferred_table_fields.insert(new, own);
+        }
+    }
+
+    /// Register `new`, the expr of `addon_root`'s copy of the slot field `old`, as
+    /// that slot, written by the files of that addon writing it
+    /// (`deferred_slot_fields`).
+    fn rekey_slot_field(&mut self, old: ExprId, new: ExprId, addon_root: &Path) {
+        let Some(slot) = self.deferred_slot_fields.get(&old) else { return };
+        let writers: Vec<PathBuf> = slot.writers.iter().filter(|p| p.starts_with(addon_root)).cloned().collect();
+        if !writers.is_empty() {
+            let slot = crate::analysis::deferred::DeferredSlot { writers, ..slot.clone() };
+            self.deferred_slot_fields.insert(new, slot);
         }
     }
 

@@ -925,9 +925,11 @@ pub struct Ir {
     /// of a field this file writes on its own table reads it there (`stand_in_field`).
     pub stand_ins_settled: bool,
     /// The assignment targets whose value an author annotation types (`---@type`,
-    /// `---@class`), by the same offset: the slot harvest leaves their slot the
-    /// annotation's.
-    pub annotated_targets: HashSet<u32>,
+    /// `---@class`), by the same offset, with the type it gives a field write where
+    /// the build resolved one: the slot harvest gives the slot that type, the one
+    /// the file reads (a function body's write, which the scan sees only exist),
+    /// else leaves the slot the scan's.
+    pub annotated_targets: HashMap<u32, Option<ValueType>>,
     /// Each field write target's name chain, root first, and scope: the field
     /// read there (its hover, a write's diagnostics) sees what other files write
     /// it once warmed (`warm_slot_write_targets`).
@@ -5335,7 +5337,7 @@ impl<'a> Analysis<'a> {
                 class_tables: HashMap::default(),
                 class_stand_ins: HashMap::default(),
                 stand_ins_settled: false,
-                annotated_targets: HashSet::default(),
+                annotated_targets: HashMap::default(),
                 field_write_targets: Vec::new(),
                 call_objects: HashMap::default(),
                 created_global_instances: HashMap::default(),
