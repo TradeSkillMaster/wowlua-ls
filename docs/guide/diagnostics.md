@@ -110,6 +110,8 @@ greet(42) -- type-mismatch: expected string, got number
 
 A function with `@overload`s is checked against the signature the call matches. A call that matches none is checked against the one with the fewest mismatched arguments, so an argument only another signature rejects isn't reported.
 
+A string or number written in the call is checked by its value against a literal type, so `"x"` doesn't satisfy `"A"|"B"|"C"` and `4` doesn't satisfy `1|2|3` (`1.0` and `0x1` do satisfy `1`). A `string` or `number` variable is accepted, since it may hold any member. The same goes for a returned value against `@return` (`return-mismatch`, `grouped-return-mismatch`), a field write or table constructor field against `@field` (`field-type-mismatch`), and a reassignment against `@type` (`assign-type-mismatch`). A literal argument also picks between overloads: `pick(2)` matches `fun(button: 2)` rather than `fun(button: 1)`.
+
 Where the game reads a string argument without regard to case, any casing is accepted: `frame:SetPoint("topleft")`, `CreateTexture(nil, "overlay")` and `GetInventorySlotInfo("MainHandSlot")` are fine. This covers anchor points, draw layers, frame strata, text justification, orientation, animation looping and types, click registrations, frame types and inventory slot names. Other string enums, such as blend modes and tooltip anchors, must match exactly. See [Case-insensitive aliases](/reference/annotations#case-insensitive-aliases).
 
 ### `return-mismatch` <Badge type="warning" text="Warning" />

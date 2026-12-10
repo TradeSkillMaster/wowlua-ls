@@ -6324,6 +6324,15 @@ pub fn parse_num_literal_str(s: &str) -> Option<f64> {
     Some(if neg { -val } else { val })
 }
 
+/// Whether two number-literal spellings are the same number (`2` and `2.0`,
+/// `0xFF` and `255`); spellings that don't parse compare as written.
+pub fn number_literals_equal(a: &str, b: &str) -> bool {
+    a == b || matches!(
+        (parse_num_literal_str(a), parse_num_literal_str(b)),
+        (Some(x), Some(y)) if x == y
+    )
+}
+
 /// First concrete table index reachable in a value type, descending into union
 /// and intersection members. Used to recover the class index from an
 /// `x or CreateFrame(...)` operand's resolved type.

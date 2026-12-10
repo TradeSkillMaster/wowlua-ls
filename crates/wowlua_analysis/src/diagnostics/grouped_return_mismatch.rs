@@ -107,6 +107,11 @@ impl DiagnosticPass for GroupedReturnMismatch {
                     }
                 };
 
+                // A source literal is checked by its value against a case naming
+                // literals (`0` and `1` sentinels tell `(0, nil)` from `(1, string)`).
+                let checked = |i: usize, actual: &ValueType, expected: &ValueType| {
+                    super::literal_checked_type(analysis, return_exprs[i], actual.clone(), expected)
+                };
                 let matches_any = return_only_overloads.iter().any(|overload| {
                     if overload.returns.is_empty() {
                         return actual_types.iter().all(|t| {
@@ -125,7 +130,7 @@ impl DiagnosticPass for GroupedReturnMismatch {
                         return actual_types.iter().enumerate().all(|(i, actual)| {
                             let expected = if i < fixed { &overload.returns[i] } else { vararg_ty };
                             match actual {
-                                Some(actual) => actual.is_assignable_to(expected)
+                                Some(actual) => checked(i, actual, expected).is_assignable_to(expected)
                                     || analysis.is_table_subtype(actual, expected)
                                     || (is_correlated_forward && expected.is_assignable_to(actual)),
                                 None => true,
@@ -133,9 +138,9 @@ impl DiagnosticPass for GroupedReturnMismatch {
                         });
                     }
                     if actual_types.len() != overload.returns.len() { return false; }
-                    actual_types.iter().zip(overload.returns.iter()).all(|(actual, expected)| {
+                    actual_types.iter().zip(overload.returns.iter()).enumerate().all(|(i, (actual, expected))| {
                         match actual {
-                            Some(actual) => actual.is_assignable_to(expected)
+                            Some(actual) => checked(i, actual, expected).is_assignable_to(expected)
                                 || analysis.is_table_subtype(actual, expected)
                                 // Accept when actual is a supertype of expected (e.g. `boolean`
                                 // vs literal `true`) ONLY when we detected a correlated forward
@@ -150,7 +155,7 @@ impl DiagnosticPass for GroupedReturnMismatch {
                 // decompose them: every combination from the cartesian product of
                 // union members must match at least one overload case.
                 let matches_any = matches_any || (actual_types.iter().any(|t| matches!(t, Some(ValueType::Union(_)))) && {
-                    all_union_expansions_match(&actual_types, &return_only_overloads, analysis, is_correlated_forward)
+                    all_union_expansions_match(&actual_types, &return_exprs, &return_only_overloads, analysis, is_correlated_forward)
                 });
 
                 if !matches_any {
@@ -168,9 +173,12 @@ impl DiagnosticPass for GroupedReturnMismatch {
                                     }
                             }
 
-                    let actual_desc = actual_types.iter()
-                        .map(|t| match t {
-                            Some(vt) => analysis.format_value_type_depth(vt, 1),
+                    let actual_desc = actual_types.iter().enumerate()
+                        .map(|(i, t)| match t {
+                            Some(vt) => match func.return_annotations.get(i) {
+                                Some(expected) => analysis.format_value_type_depth(&checked(i, vt, expected), 1),
+                                None => analysis.format_value_type_depth(vt, 1),
+                            },
                             None => "nil".to_string(),
                         })
                         .collect::<Vec<_>>()
@@ -208,6 +216,7 @@ impl DiagnosticPass for GroupedReturnMismatch {
 /// in `actual_types` matches at least one overload case.
 fn all_union_expansions_match(
     actual_types: &[Option<ValueType>],
+    return_exprs: &[ExprId],
     overloads: &[&ResolvedOverload],
     analysis: &AnalysisResult,
     is_correlated_forward: bool,
@@ -221,6 +230,12 @@ fn all_union_expansions_match(
         })
         .collect();
 
+    // A source literal is checked by its value, as in the direct match.
+    let fits = |pos: usize, actual: &ValueType, expected: &ValueType| {
+        super::literal_checked_type(analysis, return_exprs[pos], actual.clone(), expected).is_assignable_to(expected)
+            || analysis.is_table_subtype(actual, expected)
+            || (is_correlated_forward && expected.is_assignable_to(actual))
+    };
     let mut indices = vec![0usize; member_sets.len()];
     loop {
         let combo: Vec<&ValueType> = indices.iter().enumerate()
@@ -239,17 +254,11 @@ fn all_union_expansions_match(
                 let vararg_ty = &overload.returns[fixed];
                 return combo.iter().enumerate().all(|(i, actual)| {
                     let expected = if i < fixed { &overload.returns[i] } else { vararg_ty };
-                    actual.is_assignable_to(expected)
-                        || analysis.is_table_subtype(actual, expected)
-                        || (is_correlated_forward && expected.is_assignable_to(actual))
+                    fits(i, actual, expected)
                 });
             }
             if combo.len() != overload.returns.len() { return false; }
-            combo.iter().zip(overload.returns.iter()).all(|(actual, expected)| {
-                actual.is_assignable_to(expected)
-                    || analysis.is_table_subtype(actual, expected)
-                    || (is_correlated_forward && expected.is_assignable_to(actual))
-            })
+            combo.iter().zip(overload.returns.iter()).enumerate().all(|(i, (actual, expected))| fits(i, actual, expected))
         });
 
         if !combo_matches { return false; }

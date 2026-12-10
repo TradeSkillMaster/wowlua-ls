@@ -35,6 +35,7 @@ impl DiagnosticPass for AssignTypeMismatch {
                 };
 
                 let Some(actual) = analysis.resolve_expr_type(original_expr) else { continue };
+                let actual = super::literal_checked_type(analysis, original_expr, actual, expected);
                 if actual.is_assignable_to(expected) {
                     continue;
                 }

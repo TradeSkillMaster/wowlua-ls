@@ -2943,15 +2943,28 @@ impl<'a> Analysis<'a> {
                     n_args >= required && (o.is_vararg || n_args <= total)
                 })
                 .collect();
+            // A number literal argument (`3`, `(3)`) a parameter naming number
+            // literals takes none of (`fun(button: 1)`, `fun(level: 1|2)`), by
+            // the test the argument check applies to the overload chosen.
+            let number_ruled_out = |p: &ResolvedOverloadParam, arg: ExprId| {
+                let Some(t) = &p.typ else { return false };
+                matches!(super::source_literal_type(&self.ir, arg, t), Some(lit @ ValueType::NumberLiteral(_))
+                    if !lit.is_assignable_to(t) && !self.is_table_subtype(&lit, t))
+            };
+            let number_literal = |mut arg: ExprId| {
+                while let Expr::Grouped(inner) = self.ir.expr(arg) { arg = *inner; }
+                self.ir.number_literals.get(&arg)
+            };
             // When multiple overloads match by range, discriminate by
-            // string literal parameter values at the call site.
+            // string and number literal parameter values at the call site.
             let string_filtered: Vec<&ResolvedOverload> = if range_matched.len() > 1 {
                 let filtered: Vec<&ResolvedOverload> = range_matched.iter().copied().filter(|o| {
                     let off = ovl_self_off(o);
                     o.params.iter().skip(off).take(n_args).enumerate().all(|(i, p)| {
                         let actual = args.get(i).and_then(|id| self.ir.string_literals.get(id));
+                        let number = args.get(i).and_then(|&id| number_literal(id));
                         p.typ.as_ref()
-                            .and_then(|t| param_names_literal(t, actual.map(String::as_str)))
+                            .and_then(|t| param_names_literal(t, actual.map(String::as_str), number.map(String::as_str)))
                             .unwrap_or(true)
                     })
                 }).collect();
@@ -2962,9 +2975,10 @@ impl<'a> Analysis<'a> {
                     // its return instead of the union of every overload's.
                     range_matched.into_iter().filter(|o| {
                         let off = ovl_self_off(o);
-                        !o.params.iter().skip(off).zip(args).any(|(p, id)| {
-                            matches!((&p.typ, self.ir.string_literals.get(id)),
+                        !o.params.iter().skip(off).zip(args).any(|(p, &id)| {
+                            matches!((&p.typ, self.ir.string_literals.get(&id)),
                                 (Some(ValueType::String(Some(expected))), Some(actual)) if actual != expected)
+                                || number_ruled_out(p, id)
                         })
                     }).collect()
                 } else {
@@ -2979,19 +2993,25 @@ impl<'a> Analysis<'a> {
             // even when the arg's type is unresolved — preventing unresolved or
             // Any-typed args from falsely matching a discriminator overload.
             //
-            // We intentionally handle only `String(Some(...))`, not `Union` of
-            // literals. Union-typed params (e.g. CreateFrame's template param
-            // resolved as a union of known class names) can legitimately receive
-            // user-defined strings not present in the union. The multi-overload
-            // string filter above already handles unions with a fallback when no
-            // overload matches; replicating that rejection here without the
-            // fallback would break valid calls.
+            // For strings we intentionally handle only `String(Some(...))`, not
+            // `Union` of literals. Union-typed params (e.g. CreateFrame's template
+            // param resolved as a union of known class names) can legitimately
+            // receive user-defined strings not present in the union. The
+            // multi-overload string filter above already handles unions with a
+            // fallback when no overload matches; replicating that rejection here
+            // without the fallback would break valid calls.
+            //
+            // Number literals are ruled out against unions too (`number_ruled_out`),
+            // since the argument check rejects a number outside the param's
+            // literals, but only for a number literal argument: a `number`
+            // variable may hold any member.
             let literal_unmatched = |o: &ResolvedOverload| {
                 let off = ovl_self_off(&o);
                 args.iter().enumerate().any(|(i, arg_id)| {
-                    matches!(o.params.get(i + off).and_then(|p| p.typ.as_ref()),
-                        Some(ValueType::String(Some(expected)))
+                    let Some(p) = o.params.get(i + off) else { return false };
+                    matches!(&p.typ, Some(ValueType::String(Some(expected)))
                         if self.ir.string_literals.get(arg_id).is_none_or(|actual| actual != expected))
+                        || number_ruled_out(p, *arg_id)
                 })
             };
             let candidates: &[&ResolvedOverload] = match string_filtered[..] {
@@ -6197,15 +6217,19 @@ fn extract_function_idx_from_type(vt: Option<&ValueType>) -> Option<FunctionInde
 /// Whether a parameter of type `t` names the argument's string literal `actual`
 /// (`None` for an argument that isn't one) among its string-literal members —
 /// ignoring case where the game does — or `None` when `t` names no literals to
-/// tell overloads apart by.
-fn param_names_literal(t: &ValueType, actual: Option<&str>) -> Option<bool> {
+/// tell overloads apart by. Its number-literal members name a number literal
+/// argument `number` by value, and tell nothing apart for any other argument.
+fn param_names_literal(t: &ValueType, actual: Option<&str>, number: Option<&str>) -> Option<bool> {
     match t {
         ValueType::String(Some(expected)) => Some(actual == Some(expected.as_str())),
+        ValueType::NumberLiteral(expected) => {
+            number.map(|number| super::resolve::number_literals_equal(number, expected))
+        }
         ValueType::CaseInsensitive(_) => {
             Some(actual.is_some_and(|actual| ValueType::String(Some(actual.to_string())).is_assignable_to(t)))
         }
         ValueType::Union(types) => {
-            let mut named = types.iter().filter_map(|m| param_names_literal(m, actual)).peekable();
+            let mut named = types.iter().filter_map(|m| param_names_literal(m, actual, number)).peekable();
             named.peek()?;
             Some(named.any(|b| b))
         }

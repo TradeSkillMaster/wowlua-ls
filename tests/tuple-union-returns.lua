@@ -425,3 +425,29 @@ local _ = sum
 local negated = -negOne
 local _ = negated
 --        ^ hover: (local) negated: number
+
+-- A plain number literal is checked by value against number-literal cases: a
+-- sentinel paired with the other case's values, or one outside every case, is a
+-- mismatch; the right sentinel for its values (in any spelling) is not.
+---@return (0, nil) | (1, string)
+local function sentinelPair(n)
+    if n == 1 then return 1, "ok" end
+    if n == 2 then return 0x0, nil end
+    if n == 3 then return 0, "mixed" end
+--  ^ diag: grouped-return-mismatch ~returned (0, string)
+    if n == 4 then return 2, nil end
+--  ^ diag: grouped-return-mismatch ~returned (2, nil)
+--                        ^ diag: return-mismatch ~got `2`
+    return 1.0, "ok"
+end
+_consume(sentinelPair)
+
+-- The same, when another returned value is a union: a sentinel whose payload may
+-- be the other case's is a mismatch.
+---@param s string?
+---@return (0, nil) | (1, string)
+local function sentinelNilable(s)
+    return 0, s
+--  ^ diag: grouped-return-mismatch ~returned (0, string?)
+end
+_consume(sentinelNilable)

@@ -143,6 +143,58 @@ local kind = "number"
 local cf = coerce(kind, 42)
 --    ^ hover: (local) cf: number
 
+-- Number-literal-based overload dispatch, by value. A number literal no overload
+-- names gets the base signature (no type-mismatch, its return); a `number`
+-- variable may hold either, so it gets every count-matched overload's return.
+---@overload fun(button: 1): string
+---@overload fun(button: 2): boolean
+---@param button number
+---@return any
+local function pickButton(button)
+    return button
+end
+
+local pb1 = pickButton(1)
+--    ^ hover: (local) pb1: string
+local pb2 = pickButton(2)
+--    ^ hover: (local) pb2: boolean
+local pb2hex = pickButton(0x2)
+--    ^ hover: (local) pb2hex: boolean
+local pb3 = pickButton(3)
+--    ^ hover: (local) pb3: any
+local buttonVar = 2
+local pbv = pickButton(buttonVar)
+--    ^ hover: (local) pbv: string | boolean
+
+-- A lone overload whose number-literal param the literal isn't falls back to the
+-- base signature too.
+---@overload fun(level: 1): string
+---@param level number
+---@return any
+local function atLevel(level)
+    return level
+end
+
+local al1 = atLevel(1)
+--    ^ hover: (local) al1: string
+local al5 = atLevel(5)
+--    ^ hover: (local) al5: any
+local al5p = atLevel((5))
+--    ^ hover: (local) al5p: any
+
+-- So does one whose param is a union of number literals the literal isn't among.
+---@overload fun(level: 1|2): string
+---@param level number
+---@return any
+local function atLevelPair(level)
+    return level
+end
+
+local alp2 = atLevelPair(2)
+--    ^ hover: (local) alp2: string
+local alp5 = atLevelPair(5)
+--    ^ hover: (local) alp5: any
+
 -- String-literal dispatch enforces handler signature (param count)
 ---@overload fun(kind: "one", handler: fun(x: number))
 ---@overload fun(kind: "two", handler: fun(x: number, y: number))
@@ -358,7 +410,7 @@ local _caimOne = CreateAndInitFromMixin(MixinAlpha)
 -- Field access on Mixin result: hover/def on intersection method
 local _mxAccess = Mixin(_mxFrame, MixinAlpha)
 _mxAccess:alphaMethod()
---        ^ hover: (method) function MixinAlpha:alphaMethod()  def: local 312:1
+--        ^ hover: (method) function MixinAlpha:alphaMethod()  def: local 364:1
 
 -- Field access on CreateFromMixins intersection
 local _cfmAccess = CreateFromMixins(MixinAlpha, MixinBeta)

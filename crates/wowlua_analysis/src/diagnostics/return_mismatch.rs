@@ -56,6 +56,7 @@ impl DiagnosticPass for ReturnMismatch {
                     }
                     let Some(expected) = func.return_annotations.get(ret_index).cloned() else { continue };
                     let Some(actual) = analysis.resolve_expr_type(rhs_expr) else { continue };
+                    let actual = super::literal_checked_type(analysis, rhs_expr, actual, &expected);
                     let actual = if actual.contains_nil() || matches!(&actual, ValueType::Union(ts) if ts.contains(&ValueType::Boolean(Some(false)))) {
                         analysis.nil_guard_at(rhs_expr, scope_idx, start).apply(actual)
                     } else { actual };

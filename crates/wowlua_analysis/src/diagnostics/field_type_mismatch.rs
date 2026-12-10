@@ -24,6 +24,7 @@ impl DiagnosticPass for FieldTypeMismatch {
             let Some(field_info) = analysis.get_field(fa.table_idx, &fa.field_name) else { continue };
             let Some(ref expected) = field_info.annotation else { continue };
             let Some(actual) = analysis.resolve_expr_type(fa.actual_expr) else { continue };
+            let actual = super::literal_checked_type(analysis, fa.actual_expr, actual, expected);
             // A `from_scan` field carries an inferred type from the workspace
             // self-field/global scan, not an author annotation — so a `table` it
             // fabricated is never authoritative for an actual write type.
@@ -228,6 +229,7 @@ fn check_constructor_field(
     let ExpectedField { expected, lateinit, class_table_idx, class_field_def_range } = expected;
     let Some(actual) = analysis.resolve_expr_type(field_expr) else { return };
     if matches!(actual, ValueType::Nil) { return; }
+    let actual = super::literal_checked_type(analysis, field_expr, actual, expected);
 
     if lateinit {
         let stripped = actual.strip_nil();

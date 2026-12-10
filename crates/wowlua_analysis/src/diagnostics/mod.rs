@@ -541,6 +541,18 @@ pub fn effective_type(analysis: &crate::analysis::AnalysisResult, expr_id: crate
     analysis.resolve_expr_type(expr_id)
 }
 
+/// `actual`, the resolved type of `expr`, as a check against `expected` takes it:
+/// a source literal resolves to its family's generic type, which every literal of
+/// the family is assignable to, so where `expected` names literals of that family
+/// (`4` against `1|2|3`) it's checked as the literal it is (see
+/// `analysis::source_literal_type`).
+pub fn literal_checked_type(analysis: &crate::analysis::AnalysisResult, expr: ExprId, actual: ValueType, expected: &ValueType) -> ValueType {
+    if !matches!(actual, ValueType::String(None) | ValueType::Number | ValueType::Boolean(None)) {
+        return actual;
+    }
+    crate::analysis::source_literal_type(&analysis.ir, expr, expected).unwrap_or(actual)
+}
+
 /// Returns true when two types can never share a runtime value, so an `==`
 /// comparison between them is always false (and `~=` always true). Conservative:
 /// returns false whenever a shared value is possible, or when either side is

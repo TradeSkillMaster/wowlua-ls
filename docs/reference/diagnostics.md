@@ -15,7 +15,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 |---|---|
 | `deprecated` | Call to a function marked `@deprecated` (flavor-aware: suppressed when the API is still live in a flavor the addon targets; see [Flavor Filtering](/guide/flavor-filtering#flavor-aware-deprecation)) |
 | `discard-returns` | Ignoring `@nodiscard` return values |
-| `type-mismatch` | Argument type vs `@param` mismatch (including generic type arguments, e.g. `Container<number>` vs `Container<boolean>`, and string-literal unions, e.g. `"x"` against `"A"\|"B"\|"C"`) |
+| `type-mismatch` | Argument type vs `@param` mismatch (including generic type arguments, e.g. `Container<number>` vs `Container<boolean>`, and literal unions, e.g. `"x"` against `"A"\|"B"\|"C"` or `4` against `1\|2\|3`) |
 | `return-mismatch` | Return type vs `@return` mismatch |
 | `field-type-mismatch` | Field assignment vs `@field` type mismatch |
 | `assign-type-mismatch` | Reassignment vs `@type` mismatch |

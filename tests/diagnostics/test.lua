@@ -282,6 +282,85 @@ tmGc("stop")
 tmGc("nope")
 --   ^ diag: type-mismatch
 
+-- ── Number literal union argument checking ──────────────────────────────────
+-- A number literal that is not a member of a number-literal @param/@alias is a
+-- type-mismatch, compared by value (`1.0` and `0x1` are the member `1`). A plain
+-- `number` value stays assignable, so it must NOT warn.
+
+---@param button 1|2|3
+local function tmButton(button) _consume(button) end
+tmButton(4)
+--       ^ diag: type-mismatch
+tmButton(0)
+--       ^ diag: type-mismatch
+tmButton(-1)
+--       ^ diag: type-mismatch
+tmButton(2.5)
+--       ^ diag: type-mismatch
+tmButton(1)
+tmButton(3)
+tmButton(1.0)
+tmButton(0x2)
+tmButton(3e0)
+
+---@type number
+local tmDynNum = 4
+tmButton(tmDynNum)
+
+-- A single literal, and an alias with a negative member.
+---@param n 1
+local function tmOne(n) _consume(n) end
+tmOne(1)
+tmOne(2)
+--    ^ diag: type-mismatch
+
+---@alias TMNumEnum 0|-1
+---@param n TMNumEnum
+local function tmNumEnum(n) _consume(n) end
+tmNumEnum(0)
+tmNumEnum(-1)
+tmNumEnum(1)
+--        ^ diag: type-mismatch
+
+-- Members spelled in hex match by value.
+---@param n 0x10|255
+local function tmHex(n) _consume(n) end
+tmHex(16)
+tmHex(0xFF)
+tmHex(17)
+--    ^ diag: type-mismatch
+
+-- A union that also takes `number` (or a string literal) accepts what it should.
+---@param n 1|2|number
+local function tmNumOrLit(n) _consume(n) end
+tmNumOrLit(7)
+
+---@param v "auto"|0
+local function tmStrOrNum(v) _consume(v) end
+tmStrOrNum("auto")
+tmStrOrNum(0)
+tmStrOrNum(1)
+--         ^ diag: type-mismatch
+
+-- An optional literal param takes nil, and a method call is checked the same.
+---@class TMNumHost
+local TMNumHost = {}
+---@param index 1|2|3
+---@param size number?
+function TMNumHost:markup(index, size) _consume(index, size) end
+TMNumHost:markup(4, 10)
+--               ^ diag: type-mismatch ~expected `1 | 2 | 3` for parameter 'index', got `4`
+TMNumHost:markup(2, 10)
+TMNumHost:markup(3)
+
+---@param n (1|2)?
+local function tmOptNum(n) _consume(n) end
+tmOptNum()
+tmOptNum(nil)
+tmOptNum(2)
+tmOptNum(5)
+--       ^ diag: type-mismatch
+
 -- ── Return type mismatch ────────────────────────────────────────────────────
 
 ---@return number
@@ -304,6 +383,27 @@ local function retNil() return nil end
 local function retSuppressed() return "hello" end
 
 _consume(retNum, retNumOk, retUnion, retNil, retSuppressed)
+
+-- A literal outside a literal-union @return is a mismatch (numbers by value).
+---@return "on"|"off"
+local function retStrLit() return "toggle" end
+--                                ^ diag: return-mismatch
+---@return "on"|"off"
+local function retStrLitOk() return "on" end
+---@return 1|2|3
+local function retNumLit() return 4 end
+--                                ^ diag: return-mismatch ~expected return type `1 | 2 | 3`, got `4`
+---@return 1|2|3
+local function retNumLitParen() return (0) end
+--                                     ^ diag: return-mismatch
+---@return 1|2|3
+local function retNumLitOk() return 3.0 end
+---@return 1|2|number
+local function retNumOrLit() return 7 end
+---@return 1|2, "a"|"b"
+local function retLitPair() return 1, "c" end
+--                                    ^ diag: return-mismatch
+_consume(retStrLit, retStrLitOk, retNumLit, retNumLitParen, retNumLitOk, retNumOrLit, retLitPair)
 
 -- Nil-initialized table field reassigned before use should not include nil
 local nilInitTbl = {
@@ -342,6 +442,28 @@ fobj.other = "anything"
 -- Suppression works
 ---@diagnostic disable-next-line: field-type-mismatch, duplicate-set-field
 fobj.health = "suppressed"
+
+-- A literal outside a literal-union @field is a mismatch (numbers by value),
+-- including a single-literal field.
+---@class FieldLitObj
+---@field mode "on"|"off"
+---@field level 1|2|3
+---@field flag 1
+
+---@type FieldLitObj
+local flobj = {}
+flobj.mode = "toggle"
+--           ^ diag: field-type-mismatch
+flobj.level = 4
+--            ^ diag: field-type-mismatch ~expected `1 | 2 | 3` for field 'level', got `4`
+flobj.flag = 2
+--           ^ diag: field-type-mismatch
+---@diagnostic disable-next-line: duplicate-set-field
+flobj.mode = "on"
+---@diagnostic disable-next-line: duplicate-set-field
+flobj.level = 0x2
+---@diagnostic disable-next-line: duplicate-set-field
+flobj.flag = 1.0
 
 -- ── Constructor field type mismatch against @class @field ──────────────────
 
@@ -382,6 +504,62 @@ local ctorSup = {
     count = "suppressed",
 }
 _consume(ctorSup)
+
+-- Constructor fields against literal-union @fields: the field and the typed
+-- table both report, as for any wrong-typed field.
+---@class CtorLitObj
+---@field mode "on"|"off"
+---@field level 1|2|3
+
+---@type CtorLitObj
+local ctorLit = {
+--              ^ diag: assign-type-mismatch
+    mode = "toggle",
+--  ^ diag: field-type-mismatch
+    level = 4,
+--  ^ diag: field-type-mismatch
+}
+---@type CtorLitObj
+local ctorLitOk = { mode = "off", level = 1.0 }
+_consume(ctorLit, ctorLitOk)
+
+-- A literal-union field on a @class declared on its own constructor.
+---@class CtorLitSelf
+---@field level 1|2|3
+local ctorLitSelf = {
+    level = 4,
+--  ^ diag: field-type-mismatch
+}
+_consume(ctorLitSelf)
+
+-- A table argument's literal fields against a @class parameter.
+---@param o CtorLitObj
+local function takeCtorLit(o) _consume(o) end
+takeCtorLit({ mode = "on", level = 5 })
+--          ^ diag: type-mismatch
+takeCtorLit({ mode = "on", level = 2 })
+
+-- A constructor literal written again before the table is passed is not what it
+-- holds then.
+---@return integer
+local function ctorLitLevel() return 2 end
+local ctorLitLater = { mode = "on", level = 0 }
+ctorLitLater.level = ctorLitLevel()
+takeCtorLit(ctorLitLater)
+
+-- A boolean literal against a union mixing a string and a boolean literal.
+---@class CtorLitBool
+---@field mode "auto"|false
+
+---@type CtorLitBool
+local ctorLitBool = {
+--                  ^ diag: assign-type-mismatch
+    mode = true,
+--  ^ diag: field-type-mismatch ~expected `"auto" | false` for field 'mode', got `true`
+}
+---@type CtorLitBool
+local ctorLitBoolOk = { mode = false }
+_consume(ctorLitBool, ctorLitBoolOk)
 
 -- ── Duplicate index ────────────────────────────────────────────────────────
 
@@ -715,6 +893,18 @@ typed_union = 42
 -- Suppression works
 ---@diagnostic disable-next-line: assign-type-mismatch
 typed_n = "suppressed"
+
+-- A reassigned literal outside a literal-union @type is a mismatch (numbers by value).
+---@type "on"|"off"
+local typed_mode = "on"
+typed_mode = "toggle"
+--           ^ diag: assign-type-mismatch
+---@type 1|2|3
+local typed_level = 1
+typed_level = 4
+--            ^ diag: assign-type-mismatch ~cannot assign '4' to 'typed_level'
+typed_level = 0x3
+_consume(typed_mode, typed_level)
 
 -- ── Missing return value ─────────────────────────────────────────────────
 

@@ -6136,68 +6136,58 @@ pub fn structural_mismatch_details_impl(
     Some(details)
 }
 
-/// The literal a field type demands, if any: a bare literal (`NumberLiteral`,
-/// `String(Some)`, `Boolean(Some)`), or the sole non-nil member of an
-/// optional-literal union — `---@field n? 1` lowers to `NumberLiteral | nil`, so
-/// optional literal fields get the same precision as required ones. A multi-member
-/// union (a literal enum like `"a" | "b"`) yields `None`; the generic path handles
-/// those.
-fn literal_target(expected: &ValueType) -> Option<&ValueType> {
-    let is_literal = |t: &ValueType| matches!(t,
-        ValueType::NumberLiteral(_) | ValueType::String(Some(_)) | ValueType::Boolean(Some(_)));
-    match expected {
-        t if is_literal(t) => Some(expected),
-        ValueType::Union(members) => {
-            let mut non_nil = members.iter().filter(|m| !matches!(m, ValueType::Nil));
-            match (non_nil.next(), non_nil.next()) {
-                (Some(m), None) if is_literal(m) => Some(m),
-                _ => None,
-            }
+/// The literal type a source literal expression is checked as against `expected`.
+/// String and number literals lower to the generic `string`/`number`, their value
+/// kept in `string_literals`/`number_literals` (a constructor's bare booleans are
+/// widened too, their value kept in `boolean_literals`), and the generic type
+/// accepts every literal of its family. Where `expected` names literals of the
+/// expression's family (`"a" | "b"`, `1 | 2 | 3`, `true`), the value is checked as
+/// the literal it is — a number as the member it equals by value, as that member
+/// is written (`1.0` and `0x1` are the member `1`), else as its own spelling.
+/// `None` for any other expression or expected type, and for a number that can't
+/// be read as one.
+pub fn source_literal_type(ir: &Ir, mut expr: ExprId, expected: &ValueType) -> Option<ValueType> {
+    while let Expr::Grouped(inner) = ir.expr(expr) { expr = *inner; }
+    let literal_members = || {
+        let mut members = Vec::new();
+        expected_literal_members(expected, &mut members);
+        members
+    };
+    if let Some(s) = ir.string_literals.get(&expr) {
+        literal_members().iter().any(|m| matches!(m, ValueType::String(Some(_))))
+            .then(|| ValueType::String(Some(s.clone())))
+    } else if let Some(n) = ir.number_literals.get(&expr) {
+        let members = literal_members();
+        let mut numbers = members.iter()
+            .filter_map(|m| match m { ValueType::NumberLiteral(s) => Some(s.as_str()), _ => None })
+            .peekable();
+        numbers.peek()?;
+        let value = resolve::parse_num_literal_str(n)?;
+        let mut equal = None;
+        for member in numbers {
+            if resolve::parse_num_literal_str(member)? == value { equal = equal.or(Some(member)); }
         }
-        _ => None,
+        Some(ValueType::NumberLiteral(equal.unwrap_or(n).to_string()))
+    } else if let Some(&b) = ir.boolean_literals.get(&expr) {
+        literal_members().iter().any(|m| matches!(m, ValueType::Boolean(Some(_))))
+            .then_some(ValueType::Boolean(Some(b)))
+    } else {
+        None
     }
 }
 
-/// When `expected` demands a literal (see `literal_target`) and the actual field
-/// is a *bare* literal constructor value, recover its precise literal so it can be
-/// compared against the expected literal directly. Bare number/string literals
-/// lower to the generic type with the value kept in `number_literals`/
-/// `string_literals`; bare booleans are widened to `Boolean(None)` with the value
-/// stashed in `boolean_literals`. Returns `None` (fall back to the widened generic
-/// comparison) when the field is not a bare literal of the expected family or
-/// carries an explicit `---@type` annotation — an explicit annotation is a
-/// deliberate assertion honored by the generic path.
-fn recover_bare_field_literal(
-    ir: &Ir,
-    field: &crate::types::FieldInfo,
-    expected: &ValueType,
-) -> Option<ValueType> {
-    if field.annotation.is_some() { return None; }
-    match literal_target(expected)? {
-        ValueType::NumberLiteral(_) => ir.number_literals.get(&field.expr)
-            .map(|s| ValueType::NumberLiteral(s.clone())),
-        ValueType::String(Some(_)) => ir.string_literals.get(&field.expr)
-            .map(|s| ValueType::String(Some(s.clone()))),
-        ValueType::Boolean(Some(_)) => ir.boolean_literals.get(&field.expr)
-            .map(|&b| ValueType::Boolean(Some(b))),
-        _ => None,
-    }
-}
-
-/// Compare a recovered actual literal against the expected literal target
-/// (unwrapping an optional-literal union first). Number literals compare by
-/// numeric value (so `2` and `2.0`, or `0xFF` and `255`, are equal and never
-/// falsely flagged); other families compare structurally.
-fn literal_values_match(actual: &ValueType, expected: &ValueType) -> bool {
-    let expected = literal_target(expected).unwrap_or(expected);
-    match (actual, expected) {
-        (ValueType::NumberLiteral(a), ValueType::NumberLiteral(b)) => {
-            a == b || matches!(
-                (resolve::parse_num_literal_str(a), resolve::parse_num_literal_str(b)),
-                (Some(x), Some(y)) if x == y
-            )
+/// The literal members of an expected type, through unions, intersections and
+/// the wrappers a value's literal passes through (opaque aliases, secrecy, case).
+fn expected_literal_members<'a>(vt: &'a ValueType, out: &mut Vec<&'a ValueType>) {
+    match vt {
+        ValueType::String(Some(_)) | ValueType::NumberLiteral(_) | ValueType::Boolean(Some(_)) => out.push(vt),
+        ValueType::Union(types) | ValueType::Intersection(types) => {
+            for t in types { expected_literal_members(t, out); }
         }
-        _ => actual == expected,
+        ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => {
+            expected_literal_members(inner, out);
+        }
+        _ => {}
     }
 }
 
@@ -6216,17 +6206,23 @@ fn check_fields_impl(
         // (treated as OK); `Some(Some(t))` => present with a known type.
         match actual_field_type_impl(ir, resolved_expr_cache, at, field_name) {
             Some(Some(actual_type)) => {
-                // Literal-precision refinement: when the expected field type is a
-                // literal and the actual field is a *bare* literal constructor
+                // Literal-precision refinement: when the expected field type names
+                // literals and the actual field is a *bare* literal constructor
                 // value, that value was widened to the generic type at lowering
                 // (so structurally-identical constructors converge in inferred
-                // unions). Recover the precise literal and compare it directly —
-                // an equal literal passes, a different one of the same family is a
-                // genuine mismatch that the widened generic type would hide.
+                // unions). Recover the precise literal and compare it instead —
+                // one outside the expected set is a genuine mismatch that the
+                // widened generic type would hide. A field with an explicit
+                // `---@type` is a deliberate assertion, honored by the generic path,
+                // and one written again since (`{ level = 0 }`, then
+                // `t.level = compute()`) no longer holds its constructor value.
                 if let Some(actual_lit) = at.fields.get(field_name)
-                    .and_then(|f| recover_bare_field_literal(ir, f, expected_type))
+                    .filter(|f| f.annotation.is_none() && f.extra_exprs.is_empty())
+                    .and_then(|f| source_literal_type(ir, f.expr, expected_type))
                 {
-                    if !literal_values_match(&actual_lit, expected_type) {
+                    if !actual_lit.is_assignable_to(expected_type)
+                        && !is_table_subtype_impl(ir, resolved_expr_cache, &actual_lit, expected_type)
+                    {
                         details.push(StructuralMismatchDetail::WrongType {
                             field: field_name.clone(),
                             expected: expected_type.clone(),
