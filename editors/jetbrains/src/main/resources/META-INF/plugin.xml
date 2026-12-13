@@ -73,6 +73,13 @@
              type's own hover in the popup. See HoverTypeLinks. -->
         <platform.backend.documentation.linkHandler
                 implementation="com.tradeskillmaster.wowluals.lsp4ij.WowLuaTypeLinkHandler"/>
+        <!-- Before LSP4IJ's contributor, so it can wrap our server's items: LSP4IJ
+             inserts an item at the primary caret only. See MultiCaretCompletion. -->
+        <completion.contributor
+                id="WowLuaMultiCaretCompletionContributor"
+                language="any"
+                order="first, before LSPCompletionContributor"
+                implementationClass="com.tradeskillmaster.wowluals.lsp4ij.WowLuaMultiCaretCompletionContributor"/>
     </extensions>
 
     <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">

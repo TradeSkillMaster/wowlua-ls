@@ -1,5 +1,6 @@
 package com.tradeskillmaster.wowluals.lsp4ij
 
+import com.intellij.codeInsight.lookup.LookupElement
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
 import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.project.Project
@@ -8,6 +9,7 @@ import com.redhat.devtools.lsp4ij.LanguageServerEnablementSupport
 import com.redhat.devtools.lsp4ij.LanguageServerFactory
 import com.redhat.devtools.lsp4ij.LanguageServersRegistry
 import com.redhat.devtools.lsp4ij.client.features.LSPClientFeatures
+import com.redhat.devtools.lsp4ij.client.features.LSPCompletionFeature
 import com.redhat.devtools.lsp4ij.client.features.LSPSelectionRangeFeature
 import com.redhat.devtools.lsp4ij.client.features.LSPSemanticTokensFeature
 import com.redhat.devtools.lsp4ij.server.CannotStartProcessException
@@ -16,6 +18,7 @@ import com.redhat.devtools.lsp4ij.server.StreamConnectionProvider
 import com.tradeskillmaster.wowluals.WowLuaServerPath
 import com.tradeskillmaster.wowluals.WowLuaSettings
 import com.tradeskillmaster.wowluals.WowLuaStubDir
+import org.eclipse.lsp4j.CompletionItem
 import org.eclipse.lsp4j.services.LanguageServer
 
 /**
@@ -79,6 +82,11 @@ class WowLuaLanguageServerFactory : LanguageServerFactory, LanguageServerEnablem
             ): TextAttributesKey? =
                 if (tokenType == "builtinConstant") DefaultLanguageHighlighterColors.CONSTANT
                 else super.getTextAttributesKey(tokenType, tokenModifiers, file)
+        }).setCompletionFeature(object : LSPCompletionFeature() {
+            // Marks our items for WowLuaMultiCaretCompletionContributor, which makes
+            // accepting one complete at every caret, not just the primary one.
+            override fun createLookupElement(item: CompletionItem, context: LSPCompletionContext): LookupElement? =
+                super.createLookupElement(item, context)?.also { it.putUserData(MultiCaretCompletion.SERVER_ITEM, true) }
         }).setHoverFeature(WowLuaHoverFeature())
 
     // LSP4IJ's "Language Servers" UI drives these, letting the user turn the

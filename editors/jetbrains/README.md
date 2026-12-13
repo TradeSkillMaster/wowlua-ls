@@ -106,6 +106,7 @@ src/main/
 │   │   ├── WowLuaHoverFeature.kt               # Makes the types in a hover's signature clickable
 │   │   ├── HoverTypeLinks.kt                   # Finds those type names (mirrors the server's scanner)
 │   │   ├── WowLuaTypeLinkHandler.kt            # Resolves a click on a hover type link
+│   │   ├── MultiCaretCompletion.kt             # Repeats an accepted completion at the other carets
 │   │   └── WowLuaTypeDocumentationTarget.kt    # The clicked type's own hover
 │   ├── WowLuaServerPath.kt                     # wowlua_ls binary resolution (setting, bundled, PATH)
 │   ├── WowLuaServerPathSettings.kt             # The user's own server path (application-level, not synced)
