@@ -15,7 +15,7 @@ hero:
 
 features:
   - title: WoW API out of the box
-    details: "9,000+ API stubs for retail, classic, classic era, and WoW Forever - loaded instantly, no setup needed. XML frame scanning types your templates and named frames automatically. Full .toc file editing with hover, completions, and diagnostics."
+    details: "9,000+ API stubs for retail, classic, classic era, and Forever - loaded instantly, no setup needed. XML frame scanning types your templates and named frames automatically. Full .toc file editing with hover, completions, and diagnostics."
   - title: Event handlers, fully typed
     details: "SetScript handlers get typed automatically: self, event, and per-event payload params. Narrow event == \"ENCOUNTER_END\" and ... resolves to the exact payload types. Works with custom event systems too."
   - title: Metatable inference

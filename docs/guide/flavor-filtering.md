@@ -1,6 +1,6 @@
 # Flavor Filtering
 
-WoW ships four game versions (retail, classic, classic era, and World of Warcraft: Forever) and their APIs differ. If your addon targets more than one, calling an API that doesn't exist in one of your targets is a runtime error you won't catch until someone reports it. wowlua-ls catches it at edit time.
+WoW's four flavors (retail, classic, classic era and Forever) have different APIs. If your addon targets more than one, wowlua-ls warns when you call an API that one of your targets doesn't have.
 
 If your addon only targets one flavor, you don't need any of this: with no `flavors` list and no flavor-specific `.toc`, `wrong-flavor-api` stays off.
 
@@ -25,19 +25,19 @@ Accepted values:
 | `retail` (alias: `mainline`) | The live retail game |
 | `classic` | Rolling Classic progression (including MoP Classic) |
 | `classic_era` | Classic Era (vanilla) |
-| `forever` | [World of Warcraft: Forever](#world-of-warcraft-forever) |
+| `forever` | Forever |
 
 ### Option 2: TOC-based detection (per-file)
 
 If your addon uses [flavor-specific TOC files](https://warcraft.wiki.gg/wiki/TOC_format), the LS reads each TOC's file list to work out which flavors load each `.lua` file, and checks a file that only some flavors load against those flavors.
 
-A file that every flavor loads (one listed in all of your TOCs, or every file of an addon with a single unsuffixed TOC) gets no `wrong-flavor-api` warnings, unless the addon's `## Interface:` lines declare [Forever](#world-of-warcraft-forever) (see [Flavor-aware deprecation](#flavor-aware-deprecation)). To have your shared files checked, declare your targets with `flavors` ([Option 1](#option-1-wowluarc-json-project-wide)).
+A file that every flavor loads (one listed in all of your TOCs, or every file of an addon with a single unsuffixed TOC) gets no `wrong-flavor-api` warnings. To have your shared files checked, declare your targets with `flavors` ([Option 1](#option-1-wowluarc-json-project-wide)).
 
 **Filename suffixes:**
 
 | TOC suffix | Flavors |
 |---|---|
-| `_Mainline` | Retail, plus Forever when the addon [targets it](#world-of-warcraft-forever) |
+| `_Mainline` | Retail, plus Forever when the addon [targets it](#forever) |
 | `_Standard` | Retail |
 | `_Camelot`, `_Forever` | Forever |
 | `_Classic` | Classic + Classic Era |
@@ -129,9 +129,6 @@ a flavor-specific `.toc` (suffix / `AllowLoadGameType`), else the `.toc`
 (`## Interface: 120005, 50503, 11508`) is still recognized as targeting Classic.
 With no flavor signal at all, every deprecated call is reported. The same
 targeted flavors also scope [secret values](/guide/secrets).
-Without a `flavors` config, `wrong-flavor-api` reads the `## Interface:` lines
-only when one of them declares [Forever](#world-of-warcraft-forever), and then
-holds each file to the flavors those lines declare.
 
 ## Conditional narrowing
 
@@ -151,7 +148,7 @@ end
 local hasRewards = WOW_PROJECT_ID == WOW_PROJECT_MAINLINE and C_WeeklyRewards.HasAvailableRewards()
 ```
 
-Comparisons joined with `or` or `and` narrow to the flavors they cover together, so `WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT` is retail and [Forever](#world-of-warcraft-forever).
+Comparisons joined with `or` or `and` narrow to the flavors they cover together, so `WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT` is retail and Forever. A `WOW_PROJECT_MAINLINE` guard alone covers retail only, since Forever reports `WOW_PROJECT_CAMELOT`.
 
 ### Custom flavor guards with `@flavor-narrows`
 
@@ -223,22 +220,6 @@ if isRetail then return end
 
 Flavor guards also scope the retail-only [secret-value](/guide/secrets) diagnostics, and for those no `flavors` declaration is needed.
 
-## World of Warcraft: Forever
+## Forever
 
-Forever (game type `camelot`, also written `forever`) is a vanilla-era game running on the retail client. It has retail's API, minus some systems and plus its own, and shares retail's secret values and deprecations. Its interface versions start at `1.60` (`## Interface: 16001`), well above Classic Era's `1.15`.
-
-An addon targets Forever when its `.wowluarc.json` `flavors` includes `forever`, or, if it sets no `flavors`, when one of its `.toc` files lists a Forever `## Interface:` version. Otherwise Forever is left out even though the game would load the addon's `_Mainline.toc`, so a retail addon doesn't get warnings about APIs that Forever lacks.
-
-```
-MyAddon/
-├── MyAddon_Mainline.toc  # ## Interface: 120100 — Retail
-└── MyAddon_Camelot.toc   # ## Interface: 16001 — Forever
-```
-
-Forever reports `WOW_PROJECT_ID == WOW_PROJECT_CAMELOT`, so a `WOW_PROJECT_MAINLINE` guard covers retail alone. To cover both games on the retail client, check for either:
-
-```lua
-if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT then
-    -- Narrowed to retail and Forever
-end
-```
+Forever loads retail's TOCs and files too, but wowlua-ls counts it only for an addon that targets it, so a retail addon doesn't get warnings for every retail API Forever lacks. An addon targets Forever when its `flavors` include `forever`, or, with no `flavors`, when one of its `.toc` files lists a Forever `## Interface:` version. In that second case, the `## Interface:` lines also limit each file to the flavors they declare, so a file every flavor loads is checked against those.

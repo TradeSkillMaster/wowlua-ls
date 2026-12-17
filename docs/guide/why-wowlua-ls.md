@@ -6,7 +6,7 @@ LuaLS is a good general-purpose Lua language server, but it wasn't built for WoW
 
 ### 9,000+ WoW API stubs, zero setup
 
-wowlua-ls ships with complete WoW API stubs: retail, classic, classic era, and WoW Forever. Every function, frame type, enum, and global variable is typed. Hover over `CreateFrame` and you get the full signature. Access a field on a `Frame` and get completion for every method.
+wowlua-ls ships with complete WoW API stubs: retail, classic, classic era, and Forever. Every function, frame type, enum, and global variable is typed. Hover over `CreateFrame` and you get the full signature. Access a field on a `Frame` and get completion for every method.
 
 ### Event handlers typed automatically
 

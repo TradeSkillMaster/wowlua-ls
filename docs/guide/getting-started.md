@@ -172,7 +172,7 @@ Workspace settings and project files can't set either one, since it names a prog
 
 ## Your first project
 
-Open a WoW addon folder in your editor. wowlua-ls scans its `.lua`, `.xml`, and [`.toc`](/guide/toc-files) files, loads the built-in WoW API stubs (retail, classic, classic era, and WoW Forever), and starts reporting diagnostics. No configuration file is required.
+Open a WoW addon folder in your editor. wowlua-ls scans its `.lua`, `.xml`, and [`.toc`](/guide/toc-files) files, loads the built-in WoW API stubs (retail, classic, classic era, and Forever), and starts reporting diagnostics. No configuration file is required.
 
 ## Adding a configuration file
 

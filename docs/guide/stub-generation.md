@@ -1,6 +1,6 @@
 # Stub Generation
 
-wowlua-ls ships with precomputed type stubs for the entire WoW API: functions, classes, enums, events, and global variables across retail, classic, classic era, and WoW Forever.
+wowlua-ls ships with precomputed type stubs for the entire WoW API: functions, classes, enums, events, and global variables across retail, classic, classic era, and Forever.
 
 Stubs are regenerated with:
 
