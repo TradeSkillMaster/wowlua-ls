@@ -1,6 +1,6 @@
 # wowlua-ls
 
-[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/TradeSkillMaster.wowlua-ls?label=VS%20Code%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls)
+[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-install-blue)](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls)
 [![Open VSX](https://img.shields.io/open-vsx/v/TradeSkillMaster/wowlua-ls?label=Open%20VSX)](https://open-vsx.org/extension/TradeSkillMaster/wowlua-ls)
 
 A language server for World of Warcraft addon development. Built specifically for WoW Lua, not a general-purpose Lua LS with WoW bolted on.
