@@ -769,9 +769,13 @@ before listing warming):
   (UtilityHub's `OpenConfig`, a bare `function` written there), FrameXML mixins'
   constants read in other files (wow-ui-source 540, `SUPPRESS_POWER_UPDATE`), and the
   entries of a constructor nested under a `@class` field other files fill (DBM's
-  locale tables, the three listed fields above), which belong to no harvest. Listing
-  warming then covers literal fields as placeholders; its cost with every literal a
-  placeholder is to be measured against Baganator's budget.
+  locale tables, the three listed fields above), which belong to no harvest. Measured
+  again on this round (literals off, listings warmed): the same 602 hovers, Baganator
+  at 222 analyses (budget 220), Auctionator 371, and listings still show `any` for
+  literal fields of an author-declared `@class` (DBM's `---@class DBM` on `local DBM =
+  private:GetPrototype("DBM")`: `DisplayVersion`, `TaintedByTests`, 1,506 hovers each;
+  Baganator's `Socket` 3,290): a harvest component fix comes first, then the class
+  fields' listing.
 - The self-field and constructor scanners' literal and parameter types, the defclass
   scanner's constructor self-field types, `function_locals`' call kinds.
 - The cold build's call, reference and local typing (`call_return_type`,
