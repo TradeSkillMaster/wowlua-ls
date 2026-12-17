@@ -4315,6 +4315,20 @@ impl PreResolvedGlobals {
         let returns_enum_paths = crate::annotations::build_returns_enum_paths(globals);
         let external_classes = &*crate::annotations::apply_enum_calls(external_classes, &returns_enum_paths);
         let globals = &*crate::annotations::apply_enum_call_globals(globals, &returns_enum_paths);
+        // The stub sources have no harvest: a write the scan reads a type off the
+        // local it assigns is typed by it (`ExternalGlobal::inferred_type`).
+        let inferred: Vec<crate::annotations::ExternalGlobal>;
+        let globals = if globals.iter().any(|g| g.returns.is_empty() && g.inferred_type.is_some()) {
+            inferred = globals.iter()
+                .map(|g| match &g.inferred_type {
+                    Some(ty) if g.returns.is_empty() => crate::annotations::ExternalGlobal { returns: vec![ty.clone()], ..g.clone() },
+                    _ => g.clone(),
+                })
+                .collect();
+            &inferred[..]
+        } else {
+            globals
+        };
         let mut ctx = BuildContext::new();
         ctx.implicit_protected_prefix = implicit_protected_prefix;
         ctx.extend_aliases = !stub_blob;

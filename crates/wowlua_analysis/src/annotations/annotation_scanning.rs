@@ -466,9 +466,9 @@ pub struct ExternalGlobal {
     /// For an unannotated `X = f(...)` global, the start offset of the call, so the
     /// global's type can be harvested from the call's resolved return type the same
     /// way as a `deferred_call_type` global's. Likewise for a field written
-    /// `t.f = f(...)`, or `t.f = w` where the class of the local `w` was only
-    /// guessed from its call (the call initializing `w`, when it isn't assigned
-    /// again). Runtime only — `#[serde(skip)]`, no BLOB_VERSION bump.
+    /// `t.f = f(...)`, or `t.f = w` after `local w = f(...)` (the call initializing
+    /// `w`, when it isn't assigned again). Runtime only — `#[serde(skip)]`, no
+    /// BLOB_VERSION bump.
     #[serde(skip)]
     pub assigned_call_offset: Option<u32>,
     /// For a field the self-field scan finds written several calls in its file
@@ -482,22 +482,31 @@ pub struct ExternalGlobal {
     /// Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub assigned_call_local: Option<String>,
-    /// For an entry written through a local whose class the scan only guessed from
-    /// the call initializing it (`local w = F("Name", ...)`), and so emitted on that
-    /// class (`w.x = v` as `Name.x = v`): the local. Where the call returns an
-    /// instance of a built-in class instead (`CreateFrame("Frame")`), the build
-    /// moves the entry to the fields the local is assigned to
-    /// (`apply_instance_guesses`). An entry written through a local a call
-    /// initializes in a function body is keyed by that local's key (`w#1`), and
-    /// moved by the scan itself. Runtime only — `#[serde(skip)]`.
+    /// For an entry written through a local whose call names a class by its string
+    /// argument (`local w = F("Name", ...)`), and so emitted on that class (`w.x =
+    /// v` as `Name.x = v`): the local. Unless the callee's declaration names a
+    /// class by the argument, the build moves the entry to the fields the local is
+    /// assigned to (`settle_call_classes`), as for a call returning an instance of a
+    /// built-in class (`CreateFrame("Frame")`). An entry written through a local a
+    /// call initializes in a function body is keyed by that local's key (`w#1`),
+    /// and moved by the scan itself. Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
-    pub guessed_local: Option<String>,
-    /// For an entry `guessed_local` marks, and a field assigned such a local: the
+    pub through_local: Option<String>,
+    /// For an entry `through_local` marks, and a field assigned such a local: the
     /// name of the function the call initializing the local calls (`Init` of
     /// `App:Init("Name")`), whose declaration decides whether the call names a
-    /// class (`apply_instance_guesses`). Runtime only — `#[serde(skip)]`.
+    /// class (`settle_call_classes`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
-    pub guessed_callee: Option<String>,
+    pub through_callee: Option<String>,
+    /// For a field written a local (`t.f = x`, a constructor's `f = x`) no author
+    /// annotation of the local declares: the type the scan reads off what it holds
+    /// (`LocalValues::inferred_type`) — the class its call names by a string
+    /// argument, a same-file function's `@return` through its call, a literal. Only
+    /// the stub blob's build types the write by it, its sources having no harvest
+    /// (`PreResolvedGlobals::build_stub_blob`); a workspace's file analysis types
+    /// the write. Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub inferred_type: Option<AnnotationType>,
     /// A field written inside a function body (`function M.f() ns.x = F() end`):
     /// a call the build can't type registers its existence, `any`, rather than the
     /// placeholder (or the constructor entry) a file-level write keeps. Runtime
@@ -516,9 +525,9 @@ pub struct ExternalGlobal {
     #[serde(skip)]
     pub declares_class: bool,
     /// `returns` is a `---@type` written on this field assignment, rather than a
-    /// type the scan inferred (a constructor's shape, the class guessed for the
-    /// local assigned): the field shows it as written in other files, as the
-    /// writing file does. Runtime only — `#[serde(skip)]`.
+    /// type declared elsewhere (a constructor's shape, the local assigned's
+    /// annotation): the field shows it as written in other files, as the writing
+    /// file does. Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub declared_type: bool,
     /// An author annotation (`---@type`, `---@class`) types this field write
@@ -626,8 +635,9 @@ impl ExternalGlobal {
             assigned_call_offset: None,
             extra_call_offsets: Vec::new(),
             assigned_call_local: None,
-            guessed_local: None,
-            guessed_callee: None,
+            through_local: None,
+            through_callee: None,
+            inferred_type: None,
             in_function: false,
             ctor_fields: Vec::new(),
             declares_class: false,
@@ -1737,8 +1747,9 @@ pub fn scan_method_funcall_self_fields(
             assigned_call_offset,
             extra_call_offsets,
             assigned_call_local: None,
-            guessed_local: None,
-            guessed_callee: None,
+            through_local: None,
+            through_callee: None,
+            inferred_type: None,
             in_function: false,
             ctor_fields: Vec::new(),
             declares_class: false,

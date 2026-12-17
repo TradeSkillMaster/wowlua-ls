@@ -77,10 +77,21 @@ hold; a later slice never starts on a tree where an earlier one's acceptance reg
    `FunctionSig` with receiver and inferred parameter types.
 5. **Retirement.** For every kind the harvest covers: remove the `FieldValueKind` to
    type materialization in both build contexts, delete the pattern scanners that only
-   existed to type those slots (`class_var_guesses`, `function_locals` typing,
-   call-field and constructor typing passes), collapse the
+   existed to type those slots (`function_locals` typing, call-field and constructor
+   typing passes) and the typing the others carry, collapse the
    build contexts where the removed passes were their difference. The cold `build`
-   remains for the stub blob, whose sources are declaration files typed by annotations.
+   remains for the stub blob, whose sources are declaration files typed by annotations
+   and Blizzard's annotated FrameXML code (Ketho's `Annotations/FrameXML`), which has no
+   harvest: what the scan reads off that code's values (a call's return, a local's
+   literal) still types the blob, and the workspace build never reads it (calls since
+   the first round, `ExternalGlobal::inferred_type` for locals).
+   The class a call's string argument names (`local w = F("Name")`, once
+   `class_var_guesses`) is not only typing: it is which class's slots what the file
+   writes through `w` are, which the callee's declaration decides (`@defclass`, a
+   backtick generic it returns) — discovery, kept (`call_classes`,
+   `settle_call_classes`); the type it gave values is retired. A hover listing a
+   table is a read: what the build stops typing, the listing shows through the
+   harvest too, or the retirement loses it there.
 
 ## Slice 1 status (2026-11-05, done)
 
@@ -698,6 +709,77 @@ Open, by cause:
 - Writes another file makes by name at file level (`Name.x = v`, `function Name:m()` in a
   file other than the creating one) make the global a table of its own, losing the call's
   type, as on main (none in the corpus outside a test mock).
+
+## Slice 5 status (2026-12-17, sixth round)
+
+The scan types no value from what a local holds (ARCHITECTURE.md, "Retired scan
+typing"): a field, global or constructor entry assigned a local is declared only by the
+author's `---@class` / `---@type` of the local (`LocalValues::declared_type`). The three
+readings it took besides are gone: the class a call's string argument names (`t.f = w`
+after `local w = F("Name")` was typed `Name`), a same-file function's `@return` through
+the call initializing the local (`local x = X.make(); t.f = x`, `local_return_types`),
+and a literal the local holds (`local N = 1; t.f = N`, `local_literal_types`). A call
+is the call field's or slot's harvest (`assigned_call_local`), a literal the slot's. The
+class reading itself stays, as discovery (the plan's slice 5 item above): what is
+written through `w` is `Name`'s when the callee's declaration names it, decided by the
+build (`apply_instance_guesses` renamed `settle_call_classes`, the scan's
+`guessed_local`/`guessed_callee` now `through_local`/`through_callee`).
+
+The stub blob needs those readings (the plan's slice 5 item above): stub_gen runs the
+same scan over Ketho's annotated FrameXML, where `ACHIEVEMENT_FUNCTIONS = {
+categoryIndex = AchievementCategoryIndex }` (a local constant) and five like it are
+typed by them alone, with no harvest behind them, as the 50 `Tutorials.X =
+Class_X:new()` fields there are by the cold build's call typing through the class
+`local Class_X = class("X", Base)` names. The scan keeps the readings off `returns`, as
+`ExternalGlobal::inferred_type`, which `build_stub_blob` folds back in and
+`build_on_stubs` ignores. The blob is unchanged: built from the embedded stub sources
+with main's code and this round's, its 327,551 global and field types agree.
+
+Listings read the harvest (ARCHITECTURE.md, "Listings"). Since round 1 a table's hover in
+another file listed a field the build only says exists (a call's, a reference's) as
+`any` unless the file read that field; this round added the locals' writes to them. An
+analysis now reads, after its fixpoint, the placeholder fields of every table its
+values hold or its constructors build (`warm_listed_placeholders`), so the listing shows
+what a read shows. Placeholders only: warming every listed field put Baganator at 222
+analyses (budget 220) and FramexmlAnnotations from 0 to 793.
+
+Gate against main: `check` unchanged in every workspace; `crossfile-types` unchanged;
+`dump-types` no hover typed on main is untyped, 5 gain a type, and 1,285,449 listed
+fields typed `any` on main show their harvested type (TSM `_manager: UIManager?`,
+`_frame: FrameExtended`; Baganator `ItemSummaries: Frame & {... 10 fields}`; DBM
+`enrageTimer: number | string | nil`; round 1's call fields among them). Three listed
+fields lose `string`, in one hover: DBM's `L.AUTO_ANNOUNCE_OPTIONS = { ... }` at its own
+write site, whose entries `prewarn`/`soon`/`sooncount` hold a literal local (below).
+Analyses (main → now): TSM 539 → 660 (698 files), DeadlyBossMods 227 → 269 (191),
+Auctionator 337 → 345 (343), Baganator 212 → 216 (110), wow-ui-source 205 → 287
+(2298), FramexmlAnnotations 0 → 751 (1900), Coolinator 72 → 74, NumyTest 101 → 103,
+UtilityHub 34 → 36, PranGearView 8 → 10, Numdelicious_QoL_Tweaks 14 → 16, NumyConfig
+1 → 3, the rest unchanged; every workspace within twice its files. `check` times
+unchanged (TSM 1.8 s, DeadlyBossMods 2.0 s, Auctionator 0.5 s, Baganator 1.0 s).
+
+Left for slice 5, by what retiring it needs (measured by turning the build's literal
+typing off, `String`/`Number`/`Boolean`/`Nil`/`Function` kinds in fields, globals and
+constructor entries; analyses stayed within budget, Baganator 216, Auctionator 362,
+before listing warming):
+- Literal kinds (`ns.x = 5`, `X = "a"`, `{ a = true }`, and the operators the scan
+  types: `..`, arithmetic, comparisons, `not`, `#`). Without them 602 hovers lost their
+  type and listings showed `any` for every constant. The harvest must first cover:
+  iteration over another file's record (`for _, v in pairs(ns.Options)`, Auctionator
+  and Baganator's `option`), function values the slot harvest declines as opaque
+  (UtilityHub's `OpenConfig`, a bare `function` written there), FrameXML mixins'
+  constants read in other files (wow-ui-source 540, `SUPPRESS_POWER_UPDATE`), and the
+  entries of a constructor nested under a `@class` field other files fill (DBM's
+  locale tables, the three listed fields above), which belong to no harvest. Listing
+  warming then covers literal fields as placeholders; its cost with every literal a
+  placeholder is to be measured against Baganator's budget.
+- The self-field and constructor scanners' literal and parameter types, the defclass
+  scanner's constructor self-field types, `function_locals`' call kinds.
+- The cold build's call, reference and local typing (`call_return_type`,
+  `resolve_nested_ctor_calls`, `inferred_type`), which the stub blob's annotated
+  FrameXML needs while no harvest runs over it (stub_gen could run one, as it runs the
+  engine for `InferredReturns.lua`), and collapsing `build_cold`'s workspace-only parameters (`implicit_protected_prefix`,
+  `addon_ns_class_files`, `callable_classes`) and the scan's `MaybeCallable`, which
+  the build reads as `Unknown` since the second round.
 
 ## Acceptance for every slice
 

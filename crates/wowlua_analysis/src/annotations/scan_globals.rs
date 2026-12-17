@@ -157,8 +157,12 @@ struct FileNames<'a> {
     global_aliases: &'a HashSet<String>,
     /// The `locals` bound to a field path ([`collect_field_aliases`]).
     field_aliases: &'a FieldAliases,
-    /// The `class_vars` only guessed from a call's string argument.
-    class_var_guesses: &'a HashSet<String>,
+    /// The `class_vars` a call names by its string argument (`local w =
+    /// F("Name")`): what the file writes through them is the class's only if the
+    /// callee's declaration names a class by that argument, which the build
+    /// decides (`settle_call_classes`). No value is typed by it in a workspace
+    /// (`ExternalGlobal::inferred_type`).
+    call_classes: &'a HashSet<String>,
 }
 
 impl FileNames<'_> {
@@ -190,10 +194,9 @@ impl FileNames<'_> {
     }
 
     /// Whether other files can look up the value `names` reads: not rooted at a
-    /// file local no rename covers, nor at a class only guessed from a call's
-    /// string argument.
+    /// file local no rename covers, nor at a class a call's string argument names.
     fn names_global(&self, names: &[String]) -> bool {
-        names.first().is_some_and(|root| !self.class_var_guesses.contains(root) && !self.is_unrenamed_local(root))
+        names.first().is_some_and(|root| !self.call_classes.contains(root) && !self.is_unrenamed_local(root))
     }
 
     /// `names` with its root spelled as other files see it ([`Self::renamed_root`]).
@@ -328,14 +331,17 @@ impl BodyCalls<'_> {
 struct WrittenValue {
     kind: FieldValueKind,
     returns: Vec<AnnotationType>,
+    /// `ExternalGlobal::inferred_type`.
+    inferred: Option<AnnotationType>,
     /// `ExternalGlobal::assigned_call_local`.
     call_local: Option<String>,
     /// `ExternalGlobal::assigned_call_offset`.
     call_offset: Option<u32>,
 }
 
-/// The class a local `call` initializes is taken for (`class_var_guesses`): the
-/// one its string argument names (`DefineClass("Name")`, `CreateFrame("Frame")`).
+/// The class a local `call` initializes may be (`call_classes`): the one its
+/// string argument names (`DefineClass("Name")`, `CreateFrame("Frame")`), which
+/// the build takes only when the callee's declaration names a class by it.
 /// A chained receiver is allowed only for the string-keyed navigation idiom
 /// (`Base:From("Lib"):IncludeClassType("Name")` — every hop is `:Method("name")`,
 /// so the local genuinely becomes the named class). An instance transform
@@ -344,7 +350,7 @@ struct WrittenValue {
 /// A first argument naming a local the file binds once to a string (`strings`,
 /// `NewLibrary(MAJOR, 1)` after `local MAJOR = "Lib"`) names it too, as the
 /// per-file engine reads a backtick argument through that local.
-fn guessed_class(call: &FunctionCall<'_>, strings: &HashMap<String, String>) -> Option<String> {
+fn call_named_class(call: &FunctionCall<'_>, strings: &HashMap<String, String>) -> Option<String> {
     if funcall_has_chained_receiver(call) && !chain_is_string_keyed_navigation(call) {
         return None;
     }
@@ -1005,12 +1011,12 @@ fn extract_mixin_parents(
     parents
 }
 
-/// Tag the entries from `span.0` on, written through the guessed local `span.1`
-/// (`ExternalGlobal::guessed_local`).
-fn tag_guessed_writes(globals: &mut [ExternalGlobal], span: Option<(usize, String)>) {
+/// Tag the entries from `span.0` on, written through the call local `span.1`
+/// whose call names a class (`ExternalGlobal::through_local`).
+fn tag_writes_through(globals: &mut [ExternalGlobal], span: Option<(usize, String)>) {
     if let Some((start, local)) = span {
         for g in &mut globals[start..] {
-            g.guessed_local = Some(local.clone());
+            g.through_local = Some(local.clone());
         }
     }
 }
@@ -1098,23 +1104,31 @@ impl LocalValues<'_> {
         fields
     }
 
-    /// The type a field assigned the local `name` takes from it.
+    /// The type the author declares the local `name`, which a field assigned it
+    /// is declared: its `---@class`, or its `---@type` (a compound one — union,
+    /// `table<K,V>`, shape — included).
     fn declared_type(&self, name: &str) -> Option<AnnotationType> {
-        if let Some(class_name) = self.scope.names.class_vars.get(name) {
+        let names = self.scope.names;
+        if let Some(class_name) = names.class_vars.get(name).filter(|_| !names.call_classes.contains(name)) {
             Some(AnnotationType::Simple(class_name.clone()))
-        } else if let Some(type_name) = self.scope.names.local_type_vars.get(name) {
+        } else if let Some(type_name) = names.local_type_vars.get(name) {
             Some(AnnotationType::Simple(type_name.clone()))
-        } else if let Some(vt) = self.local_type_annotations.get(name) {
-            // Explicit `@type` in a compound form (union / `table<K,V>` /
-            // shape) the Simple-only `local_type_vars` above can't hold.
-            // An annotation, so it must outrank the inferred return type
-            // below — matching how the Simple `@type` case already wins.
-            Some(vt.clone())
+        } else {
+            self.local_type_annotations.get(name).cloned()
+        }
+    }
+
+    /// The type the scan reads off what the local `name` holds, which no author
+    /// declares (`ExternalGlobal::inferred_type`): the class its call names by a
+    /// string argument (`call_classes`), a same-file function's `@return` through
+    /// the call it is initialized with, a literal.
+    fn inferred_type(&self, name: &str) -> Option<AnnotationType> {
+        let names = self.scope.names;
+        if let Some(class_name) = names.class_vars.get(name).filter(|_| names.call_classes.contains(name)) {
+            Some(AnnotationType::Simple(class_name.clone()))
         } else if let Some(ret_type) = self.local_return_types.get(name) {
             Some(ret_type.clone())
         } else {
-            // Scalar-literal inference: lowest priority. A literal local is
-            // never a call, so this never collides with `local_return_types`.
             self.local_literal_types.get(name).cloned()
         }
     }
@@ -1123,7 +1137,7 @@ impl LocalValues<'_> {
     /// not one rooted at a file local no rename covers
     /// ([`FileNames::is_unrenamed_local`]: an untyped local, a local table, which
     /// the entry exports instead, or one assigned a call, which the entry's own
-    /// kind carries), nor at a class only guessed from a call's string argument.
+    /// kind carries), nor at a class a call's string argument names (`call_classes`).
     fn reference_types(&self, names: &[String]) -> bool {
         self.scope.names.names_global(names)
     }
@@ -1154,8 +1168,8 @@ const MAX_LOCAL_TABLE_EXPORTS: usize = 64;
 struct TableExport {
     owner: String,
     path: Vec<String>,
-    /// The local the owner was guessed from (`ExternalGlobal::guessed_local`).
-    guessed_local: Option<String>,
+    /// The call local the owner is the class of (`ExternalGlobal::through_local`).
+    through_local: Option<String>,
 }
 
 /// Emits a file's table-constructor entries as the field writes they amount to
@@ -1169,9 +1183,9 @@ struct CtorEntryScan<'a> {
     exports: HashMap<String, Vec<TableExport>>,
     /// The locals of `exports`, in the order they were first exported.
     exported_locals: Vec<String>,
-    /// The local whose guessed class owns what the statement being scanned writes
-    /// (`ExternalGlobal::guessed_local`).
-    guessed_local: Option<String>,
+    /// The call local whose class owns what the statement being scanned writes
+    /// (`ExternalGlobal::through_local`).
+    through_local: Option<String>,
 }
 
 impl CtorEntryScan<'_> {
@@ -1214,10 +1228,15 @@ impl CtorEntryScan<'_> {
                     {
                         self.push_method(globals, entries, owner, path, &name, sig.clone());
                     } else if let [local] = names.as_slice()
-                        && !self.locals.scope.names.class_var_guesses.contains(local)
                         && let Some(declared) = self.locals.declared_type(local)
                     {
                         globals.push(self.write(owner, path, name, self.locals.kind(names), vec![declared], key));
+                    } else if let [local] = names.as_slice()
+                        && !self.locals.scope.names.call_classes.contains(local)
+                        && let Some(inferred) = self.locals.inferred_type(local)
+                    {
+                        let write = self.write(owner, path, name, self.locals.kind(names), Vec::new(), key);
+                        globals.push(ExternalGlobal { inferred_type: Some(inferred), ..write });
                     } else if let [local] = names.as_slice()
                         && self.locals.local_tables.contains(local)
                     {
@@ -1254,7 +1273,7 @@ impl CtorEntryScan<'_> {
         if fields.is_empty() {
             self.exported_locals.push(local.to_string());
         }
-        fields.push(TableExport { owner: owner.to_string(), path: path.to_vec(), guessed_local: self.guessed_local.clone() });
+        fields.push(TableExport { owner: owner.to_string(), path: path.to_vec(), through_local: self.through_local.clone() });
         if let Some(entries) = entries
             && let Some(tc) = self.locals.local_table_ctors.get(local)
         {
@@ -1276,7 +1295,7 @@ impl CtorEntryScan<'_> {
                         name: export.owner.clone(),
                         kind: ExternalGlobalKind::Method(method_path, method_name.clone(), *is_colon),
                         export_method: true,
-                        guessed_local: export.guessed_local.clone(),
+                        through_local: export.through_local.clone(),
                         ..method.clone()
                     });
                 }
@@ -1320,8 +1339,9 @@ impl CtorEntryScan<'_> {
             assigned_call_offset: None,
             extra_call_offsets: Vec::new(),
             assigned_call_local: None,
-            guessed_local: None,
-            guessed_callee: None,
+            through_local: None,
+            through_callee: None,
+            inferred_type: None,
             in_function: false,
             ctor_fields: Vec::new(),
             declares_class: false,
@@ -1520,8 +1540,9 @@ fn build_func_external(
         assigned_call_offset: None,
         extra_call_offsets: Vec::new(),
         assigned_call_local: None,
-        guessed_local: None,
-        guessed_callee: None,
+        through_local: None,
+        through_callee: None,
+        inferred_type: None,
         in_function: false,
         ctor_fields: Vec::new(),
         declares_class: false,
@@ -1848,12 +1869,12 @@ pub fn scan_file_globals_with_synth(
     let mut first_local_offset: HashMap<String, u32> = HashMap::default();
     // Track local variables annotated with @class (e.g. local LibTSMCore = {} ---@class LibTSMCore)
     let mut class_vars: HashMap<String, String> = HashMap::default();
-    // The `class_vars` locals only guessed from a call's string argument
+    // The `class_vars` locals whose call names their class by a string argument
     // (`local X = DefineClass("Name")`, below).
-    let mut class_var_guesses: HashSet<String> = HashSet::default();
+    let mut call_classes: HashSet<String> = HashSet::default();
     let string_locals = super::scan_defclass::file_string_locals(&block);
-    // The function each of them calls (`ExternalGlobal::guessed_callee`).
-    let mut guess_callees: HashMap<String, String> = HashMap::default();
+    // The function each of them calls (`ExternalGlobal::through_callee`).
+    let mut through_callees: HashMap<String, String> = HashMap::default();
     // Where the call initializing each unannotated local declared and assigned once
     // starts: a field or global the local is assigned to is harvested from it
     // (`assigned_call_offset`).
@@ -1953,12 +1974,12 @@ pub fn scan_file_globals_with_synth(
                     // Defclass-style calls: `local X = Y:Init("ClassName")` or `local X = DefineClass("ClassName")`.
                     if exprs.len() == 1
                         && let Expression::FunctionCall(call) = &exprs[0]
-                        && let Some(cn) = guessed_class(call, &string_locals)
+                        && let Some(cn) = call_named_class(call, &string_locals)
                     {
                         class_vars.insert(names[0].clone(), cn);
-                        class_var_guesses.insert(names[0].clone());
+                        call_classes.insert(names[0].clone());
                         if let Some(callee) = call.identifier().and_then(|ident| ident.names().pop()) {
-                            guess_callees.insert(names[0].clone(), callee);
+                            through_callees.insert(names[0].clone(), callee);
                         }
                     }
                 }
@@ -1985,7 +2006,7 @@ pub fn scan_file_globals_with_synth(
                 }
                 local_functions.insert(name);
             }
-        // A guessed local assigned again holds another value than its initializer's.
+        // A call local assigned again holds another value than its initializer's.
         if let Statement::Assign(assign) = stmt
             && let Some(var_list) = assign.variable_list()
         {
@@ -2082,7 +2103,7 @@ pub fn scan_file_globals_with_synth(
         locals: &callee_locals,
         global_aliases: &global_aliases,
         field_aliases: &field_aliases,
-        class_var_guesses: &class_var_guesses,
+        call_classes: &call_classes,
     };
 
     // Track local variable return types from annotated function calls
@@ -2103,11 +2124,11 @@ pub fn scan_file_globals_with_synth(
                     && let Some(call_ident) = call.identifier() {
                         let call_names = call_ident.names();
                         // A `@class` local is exported as its class. Its call is still
-                        // recorded when every argument is a string literal, as a guessed
+                        // recorded when every argument is a string literal, as a call
                         // class's always is (`F("Name", ...)` may return an instance of
                         // `Name`, or a `@returns-enum` table, `apply_enum_call_globals`).
                         let literal_args = literal_call_args(call);
-                        let class_typed = class_vars.contains_key(&names[0]) && !class_var_guesses.contains(&names[0]);
+                        let class_typed = class_vars.contains_key(&names[0]) && !call_classes.contains(&names[0]);
                         if !call_names.is_empty() && (!class_typed || !literal_args.is_empty()) {
                             let func_key = call_names.join(".");
                             if !class_vars.contains_key(&names[0]) && let Some(ret_type) = func_return_types.get(&func_key) {
@@ -2240,7 +2261,7 @@ pub fn scan_file_globals_with_synth(
         implicit_protected_prefix,
         exports: HashMap::default(),
         exported_locals: Vec::new(),
-        guessed_local: None,
+        through_local: None,
     };
 
     // Named globals created as a side effect of calling functions annotated with
@@ -2275,12 +2296,12 @@ pub fn scan_file_globals_with_synth(
         loop_bound(root, offset) || (local_at(root, offset) && !local_tables.contains(root) && !renamed_local(root))
     };
 
-    // Where the entries the statement being scanned writes through a guessed local
-    // start, and the local (`tag_guessed_writes`).
-    let mut guessed_span: Option<(usize, String)> = None;
+    // Where the entries the statement being scanned writes through a call-class local
+    // start, and the local (`tag_writes_through`).
+    let mut through_span: Option<(usize, String)> = None;
     for stmt in &all_stmts {
-        tag_guessed_writes(&mut globals, guessed_span.take());
-        ctor_entries.guessed_local = None;
+        tag_writes_through(&mut globals, through_span.take());
+        ctor_entries.through_local = None;
         match stmt {
             Statement::FunctionDefinition(func) => {
                 // Parser2 emits simple function names as bare Name tokens (no Identifier node).
@@ -2327,8 +2348,8 @@ pub fn scan_file_globals_with_synth(
                         if unrouted_local(root_name, func_offset) {
                             continue;
                         }
-                        if class_var_guesses.contains(root_name) {
-                            guessed_span = Some((globals.len(), root_name.clone()));
+                        if call_classes.contains(root_name) {
+                            through_span = Some((globals.len(), root_name.clone()));
                         }
                         // Buffer methods defined on a local table (any depth) until the
                         // scan knows where the table is exported: `push_exported_methods`
@@ -2574,8 +2595,9 @@ pub fn scan_file_globals_with_synth(
                                 assigned_call_offset,
                                 extra_call_offsets: Vec::new(),
                                 assigned_call_local,
-                                guessed_local: None,
-                                guessed_callee: None,
+                                through_local: None,
+                                through_callee: None,
+                                inferred_type: None,
                                 in_function: false,
                                 ctor_fields,
                                 declares_class,
@@ -2627,9 +2649,9 @@ pub fn scan_file_globals_with_synth(
                             if unrouted_local(root_name, assign_offset) {
                                 continue;
                             }
-                            if class_var_guesses.contains(root_name) {
-                                guessed_span = Some((globals.len(), root_name.clone()));
-                                ctor_entries.guessed_local = Some(root_name.clone());
+                            if call_classes.contains(root_name) {
+                                through_span = Some((globals.len(), root_name.clone()));
+                                ctor_entries.through_local = Some(root_name.clone());
                             }
                             // Drop 3+ part chains for local non-class variables to avoid
                             // fabricating sub-tables on e.g. local Frame instances.
@@ -2712,19 +2734,23 @@ pub fn scan_file_globals_with_synth(
                                     _ => Vec::new(),
                                 }
                             } else { Vec::new() };
+                            // What the scan reads off an undeclared local assigned,
+                            // which only the stub blob's build types the field by.
+                            let inferred_type = match assigned_ident.map(|ident| ident.names()).as_deref() {
+                                Some([name]) if returns.is_empty() => local_values.inferred_type(name),
+                                _ => None,
+                            };
                             let declared_type = annotations.var_type.is_some();
-                            // The call whose type in this file can refine the field's
-                            // class in other files (a template frame's `Frame &
-                            // Template`): an unannotated right-hand side, or the call
-                            // initializing the local assigned. A guessed local's field
-                            // is typed its guessed class (`returns`), which the build
-                            // drops for a built-in class (`apply_instance_guesses`).
+                            // The call whose type in this file types the field in other
+                            // files (a template frame's `Frame & Template`): an
+                            // unannotated right-hand side, or the call initializing the
+                            // local assigned.
                             let assigned_call_local = match assigned_ident.map(|ident| ident.names()).as_deref() {
                                 Some([local]) if call_offsets.contains_key(local)
                                     && local_at(local, assign_offset)
                                     && annotations.var_type.is_none()
                                     && annotations.class.is_none()
-                                    && (returns.is_empty() || class_var_guesses.contains(local)) => Some(local.clone()),
+                                    && returns.is_empty() => Some(local.clone()),
                                 _ => None,
                             };
                             let assigned_call_offset = match &effective {
@@ -2844,8 +2870,9 @@ pub fn scan_file_globals_with_synth(
                                 assigned_call_offset,
                                 extra_call_offsets: Vec::new(),
                                 assigned_call_local,
-                                guessed_local: None,
-                                guessed_callee: None,
+                                through_local: None,
+                                through_callee: None,
+                                inferred_type,
                                 in_function: false,
                                 ctor_fields: Vec::new(),
                                 declares_class: false,
@@ -2899,7 +2926,7 @@ pub fn scan_file_globals_with_synth(
         }
     }
 
-    tag_guessed_writes(&mut globals, guessed_span.take());
+    tag_writes_through(&mut globals, through_span.take());
 
     // Flush buffered local table methods onto the tables they are exported as.
     // The local root is rewritten to the export's owner and its path prepended to
@@ -2990,20 +3017,21 @@ pub fn scan_file_globals_with_synth(
                     return None;
                 }
                 let call_offset = (typed && undeclared).then(|| call_start(&call));
-                WrittenValue { kind, returns: declared, call_local: None, call_offset }
+                WrittenValue { kind, returns: declared, inferred: None, call_local: None, call_offset }
             }
             Source::CallLocal(i) => {
                 let local = &function_locals.call_locals[i];
                 let kind = call_local_kinds[i].clone();
                 let call_offset = (undeclared && matches!(kind, FieldValueKind::FunctionCall { .. })).then(|| call_start(&local.call));
-                WrittenValue { kind, returns: declared, call_local: undeclared.then(|| local.key.clone()), call_offset }
+                WrittenValue { kind, returns: declared, inferred: None, call_local: undeclared.then(|| local.key.clone()), call_offset }
             }
             // As the scan above types `t.f = local` at file level.
             Source::FileLocal(local) => {
-                let returns = if undeclared { local_values.declared_type(&local).into_iter().collect() } else { declared };
-                let call_local = (undeclared && (returns.is_empty() || class_var_guesses.contains(&local))).then(|| local.clone());
+                let returns: Vec<AnnotationType> = if undeclared { local_values.declared_type(&local).into_iter().collect() } else { declared };
+                let inferred = returns.is_empty().then(|| local_values.inferred_type(&local)).flatten();
+                let call_local = (undeclared && returns.is_empty()).then(|| local.clone());
                 let call_offset = call_local.as_ref().and_then(|local| call_offsets.get(local)).copied();
-                WrittenValue { kind: local_values.kind(vec![local]), returns, call_local, call_offset }
+                WrittenValue { kind: local_values.kind(vec![local]), returns, inferred, call_local, call_offset }
             }
         })
     };
@@ -3020,7 +3048,7 @@ pub fn scan_file_globals_with_synth(
                 globals.push(ExternalGlobal {
                     name: key.clone(),
                     kind: ExternalGlobalKind::Method(path.to_vec(), name.clone(), is_colon),
-                    guessed_local: Some(key.clone()),
+                    through_local: Some(key.clone()),
                     ..base
                 });
             } else if !func.is_local()
@@ -3164,8 +3192,9 @@ pub fn scan_file_globals_with_synth(
                     assigned_call_offset: None,
                     extra_call_offsets: Vec::new(),
                     assigned_call_local: None,
-                    guessed_local: None,
-                    guessed_callee: None,
+                    through_local: None,
+                    through_callee: None,
+                    inferred_type: None,
                     in_function: false,
                     ctor_fields,
                     declares_class: false,
@@ -3380,17 +3409,17 @@ pub fn scan_file_globals_with_synth(
                 }
                 _ => FieldValueKind::Unknown,
             };
-            let (field_value_kind, returns, assigned_call_local, assigned_call_offset) = match written {
-                Some(WrittenValue { kind, returns, call_local, call_offset }) => (kind, returns, call_local, call_offset),
-                None => (existence_kind, Vec::new(), None, None),
+            let (field_value_kind, returns, inferred_type, assigned_call_local, assigned_call_offset) = match written {
+                Some(WrittenValue { kind, returns, inferred, call_local, call_offset }) => (kind, returns, inferred, call_local, call_offset),
+                None => (existence_kind, Vec::new(), None, None, None),
             };
             let range = assign.syntax().text_range();
             let (ns, ne) = last_name_range
                 .map(|r| (u32::from(r.start()), u32::from(r.end())))
                 .unwrap_or((u32::from(range.start()), u32::from(range.end())));
-            let guessed_local = match call_root {
+            let through_local = match call_root {
                 Some(i) => Some(function_locals.call_locals[i].key.clone()),
-                None => class_var_guesses.contains(root_name).then(|| root_name.clone()),
+                None => call_classes.contains(root_name).then(|| root_name.clone()),
             };
             let annotated = returns.is_empty() && target_annotated(&assign, target_idx, rhs_exprs.get(target_idx));
             globals.push(ExternalGlobal {
@@ -3420,8 +3449,9 @@ pub fn scan_file_globals_with_synth(
                 assigned_call_offset,
                 extra_call_offsets: Vec::new(),
                 assigned_call_local,
-                guessed_local,
-                guessed_callee: None,
+                through_local,
+                through_callee: None,
+                inferred_type,
                 in_function,
                 ctor_fields: Vec::new(),
                 declares_class: false,
@@ -3445,15 +3475,15 @@ pub fn scan_file_globals_with_synth(
     scan_nested_typed_local_methods(&block, &HashMap::default(), false, owned_path.as_deref(), &mut globals);
 
     // A call local never leaves its file, so what was written through it moves here.
-    if let std::borrow::Cow::Owned(moved) = move_written_members(&globals, |g| g.guessed_local.as_deref().is_some_and(is_call_local_key), &|_, _| false) {
+    if let std::borrow::Cow::Owned(moved) = move_written_members(&globals, |g| g.through_local.as_deref().is_some_and(is_call_local_key)) {
         globals = moved;
     }
-    // What was written through a guessed local, or assigned it, with the function
-    // its call calls, whose declaration the build checks the guess against.
+    // What was written through a call-class local, or assigned it, with the function
+    // its call calls, whose declaration decides whether the local is the class.
     for g in &mut globals {
-        let local = g.guessed_local.as_ref().or(g.assigned_call_local.as_ref());
-        if let Some(callee) = local.and_then(|local| guess_callees.get(local)) {
-            g.guessed_callee = Some(callee.clone());
+        let local = g.through_local.as_ref().or(g.assigned_call_local.as_ref());
+        if let Some(callee) = local.and_then(|local| through_callees.get(local)) {
+            g.through_callee = Some(callee.clone());
         }
     }
 
@@ -3604,11 +3634,9 @@ pub fn apply_enum_call_globals<'a>(
             | ExternalGlobalKind::TableField(_, _, FieldValueKind::FunctionCall { callee, literal_args, .. })) = &g.kind
         else { return None };
         if literal_args.is_empty() || !returns_enum_paths.contains(callee) { return None; }
-        // The one `returns` the scan infers for such a call is the defclass-style guess
-        // that `F("Name", ...)` builds class `Name` (on an exported local), which the
-        // enum replaces; any other is an explicit annotation and keeps the value.
-        let guessed = matches!(g.returns.as_slice(), [AnnotationType::Simple(name)] if *name == literal_args[0]);
-        if !g.returns.is_empty() && !guessed { return None; }
+        // An explicit annotation keeps governing the value; the class the scan reads
+        // off an exported local (`F("Name", ...)` naming `Name`) is replaced.
+        if !g.returns.is_empty() { return None; }
         let mut members: Vec<(String, FieldValueKind)> = Vec::new();
         for (i, name) in literal_args.iter().enumerate() {
             let value = FieldValueKind::Number(Some((i + 1).to_string()));
@@ -3631,19 +3659,19 @@ pub fn apply_enum_call_globals<'a>(
         };
         if let ExternalGlobalKind::TableField(path, field, _) = &g.kind {
             let kind = ExternalGlobalKind::TableField(path.clone(), field.clone(), FieldValueKind::Table(members));
-            out.push(ExternalGlobal { kind, returns: Vec::new(), ..g.clone() });
+            out.push(ExternalGlobal { kind, returns: Vec::new(), inferred_type: None, ..g.clone() });
         } else {
-            out.push(ExternalGlobal { kind: ExternalGlobalKind::Table, returns: Vec::new(), ..g.clone() });
+            out.push(ExternalGlobal { kind: ExternalGlobalKind::Table, returns: Vec::new(), inferred_type: None, ..g.clone() });
             for (name, value) in members {
                 let kind = ExternalGlobalKind::TableField(Vec::new(), name, value);
-                out.push(ExternalGlobal { kind, returns: Vec::new(), ..g.clone() });
+                out.push(ExternalGlobal { kind, returns: Vec::new(), inferred_type: None, ..g.clone() });
             }
         }
     }
     std::borrow::Cow::Owned(out)
 }
 
-/// How many fields deep [`apply_instance_guesses`] follows a local assigned to a
+/// How many fields deep [`settle_call_classes`] follows a local assigned to a
 /// field of another (`a.b = w`), whose members follow it there in turn.
 const MAX_INSTANCE_MOVE_DEPTH: usize = 8;
 
@@ -3712,50 +3740,49 @@ pub fn class_naming_functions(globals: &[ExternalGlobal], classes: &[super::Clas
     names
 }
 
-/// Undo the scan's reading of a local as the class its call names (`local w =
-/// F("Name", ...)`) where `undone(class, callee)` says the call doesn't make the
-/// local that class: its callee's declaration doesn't name a class by the
-/// argument (`UnitName("player")`), or the call returns an instance of it
-/// (`CreateFrame("Frame")`, unlike `DefineClass("Name")` or `LibStub("Lib")`). A
-/// field assigned the local (`t.f = w`, `assigned_call_local`), which the scan
-/// types the named class, is typed from the call; what the file writes through
-/// the local (`ExternalGlobal::guessed_local`) goes to those fields instead of the
-/// class, as if written `t.f.x = v`, so a field holds it as the object its call
-/// returns. The scan can't tell these apart: it runs before the declarations of
-/// the functions it calls are known.
-pub fn apply_instance_guesses<'g>(
+/// Settle what the file writes through a local whose call names a class by its
+/// string argument (`local w = F("Name", ...)`, scanned as written on `Name`,
+/// `ExternalGlobal::through_local`): it is that class's where the callee's
+/// declaration names a class by the argument (`DefineClass("Name")`,
+/// `LibStub("Lib")`), which `names_class(class, callee)` says. Elsewhere
+/// (`UnitName("player")`, or `CreateFrame("Frame")`, which returns an instance of
+/// a built-in class) the call's object holds it, so it goes to the fields the
+/// local is assigned to (`t.f = w`, `assigned_call_local`), as if written `t.f.x
+/// = v`. The scan can't tell these apart: it runs before the declarations of the
+/// functions it calls are known. Nothing here types a value: a field assigned the
+/// local is its file's to type (the call it is, harvested).
+pub fn settle_call_classes<'g>(
     globals: &'g [ExternalGlobal],
-    undone: impl Fn(&str, Option<&str>) -> bool,
+    names_class: impl Fn(&str, Option<&str>) -> bool,
 ) -> std::borrow::Cow<'g, [ExternalGlobal]> {
-    move_written_members(globals, |g| g.guessed_local.is_some() && undone(&g.name, g.guessed_callee.as_deref()), &undone)
+    move_written_members(globals, |g| g.through_local.is_some() && !names_class(&g.name, g.through_callee.as_deref()))
 }
 
-/// Move what was written through a local (`ExternalGlobal::guessed_local`), the
+/// Move what was written through a local (`ExternalGlobal::through_local`), the
 /// entries `moves` picks, to the fields the local is assigned to (see
-/// [`apply_instance_guesses`]).
+/// [`settle_call_classes`]).
 fn move_written_members<'g>(
     globals: &'g [ExternalGlobal],
     moves: impl Fn(&ExternalGlobal) -> bool,
-    undone: &dyn Fn(&str, Option<&str>) -> bool,
 ) -> std::borrow::Cow<'g, [ExternalGlobal]> {
     let mut members: HashMap<FileLocal<'g>, Vec<&'g ExternalGlobal>> = HashMap::default();
     for g in globals {
         if moves(g)
-            && let Some(local) = &g.guessed_local
+            && let Some(local) = &g.through_local
         {
             members.entry((g.source_path.as_deref(), local.as_str())).or_default().push(g);
         }
     }
-    if members.is_empty() && !globals.iter().any(|g| instance_export(g, undone)) {
+    if members.is_empty() {
         return std::borrow::Cow::Borrowed(globals);
     }
-    let mut moved = MovedMembers { members, undone, expanding: Vec::new(), targets: HashMap::default() };
+    let mut moved = MovedMembers { members, expanding: Vec::new(), targets: HashMap::default() };
     let mut out = Vec::with_capacity(globals.len());
     for g in globals {
         if moves(g) {
             continue;
         }
-        out.push(typed_from_call(g, undone));
+        out.push(g.clone());
         if let Some(local) = &g.assigned_call_local {
             moved.push_at(g, (g.source_path.as_deref(), local.as_str()), &mut out);
         }
@@ -3763,27 +3790,10 @@ fn move_written_members<'g>(
     std::borrow::Cow::Owned(out)
 }
 
-/// Whether `g` is a field assigned a local whose class the scan read off its call
-/// (`returns`, only ever alongside `assigned_call_local` for such a local) and
-/// `undone` undoes that reading for.
-fn instance_export(g: &ExternalGlobal, undone: &dyn Fn(&str, Option<&str>) -> bool) -> bool {
-    g.assigned_call_local.is_some()
-        && matches!(g.kind, ExternalGlobalKind::TableField(..))
-        && matches!(g.returns.as_slice(), [AnnotationType::Simple(class)] if undone(class, g.guessed_callee.as_deref()))
-}
-
-/// `g`, typed from its call rather than the class read off it for its local when
-/// that reading is undone ([`instance_export`]).
-fn typed_from_call(g: &ExternalGlobal, undone: &dyn Fn(&str, Option<&str>) -> bool) -> ExternalGlobal {
-    let returns = if instance_export(g, undone) { Vec::new() } else { g.returns.clone() };
-    ExternalGlobal { returns, ..g.clone() }
-}
-
-/// What [`apply_instance_guesses`] moves: the members written through each local,
+/// What [`settle_call_classes`] moves: the members written through each local,
 /// to the fields it is assigned to.
-struct MovedMembers<'g, 'f> {
+struct MovedMembers<'g> {
     members: HashMap<FileLocal<'g>, Vec<&'g ExternalGlobal>>,
-    undone: &'f dyn Fn(&str, Option<&str>) -> bool,
     /// The locals whose members are being moved, outermost first, with the field
     /// path they go to: one of them assigned again inside (`child.owner = frame`)
     /// is that same object, a reference to that field rather than another to copy.
@@ -3794,7 +3804,7 @@ struct MovedMembers<'g, 'f> {
     targets: HashMap<FileLocal<'g>, usize>,
 }
 
-impl<'g> MovedMembers<'g, '_> {
+impl<'g> MovedMembers<'g> {
     /// Push the members of `local`, which the field write `export` assigns (`t.f =
     /// w`), as writes of that field (`t.f.x = v`), then theirs for a local one of
     /// them assigns in turn.
@@ -3825,7 +3835,7 @@ impl<'g> MovedMembers<'g, '_> {
             let mut write = ExternalGlobal {
                 name: export.name.clone(),
                 kind,
-                guessed_local: export.guessed_local.clone(),
+                through_local: export.through_local.clone(),
                 ..member.clone()
             };
             let Some(next) = member.assigned_call_local.as_deref().map(|next| (member.source_path.as_deref(), next)) else {
@@ -3839,7 +3849,7 @@ impl<'g> MovedMembers<'g, '_> {
                 out.push(ExternalGlobal { returns: Vec::new(), assigned_call_offset: None, assigned_call_local: None, ..write });
                 continue;
             }
-            out.push(typed_from_call(&write, self.undone));
+            out.push(write.clone());
             ensure_sufficient_stack(|| self.push_at(&write, next, out));
         }
         self.expanding.pop();
@@ -3926,8 +3936,9 @@ pub fn scan_created_globals(
                 assigned_call_offset: None,
                 extra_call_offsets: Vec::new(),
                 assigned_call_local: None,
-                guessed_local: None,
-                guessed_callee: None,
+                through_local: None,
+                through_callee: None,
+                inferred_type: None,
                 in_function: false,
                 ctor_fields: Vec::new(),
                 declares_class: false,
@@ -4205,14 +4216,14 @@ end
     // hold that frame: a reference to the field its members moved to, not another
     // copy of them under every child, which unfolded exponentially.
     #[test]
-    fn instance_guess_back_references_refer_to_the_enclosing_field() {
+    fn call_class_back_references_refer_to_the_enclosing_field() {
         let mut src = String::from("local _, ns = ...\nlocal frame = CreateFrame(\"Frame\")\nframe.title = \"x\"\n");
         for i in 0..20 {
             src.push_str(&format!("local child{i} = CreateFrame(\"Frame\", nil, frame)\nchild{i}.owner = frame\nframe.child{i} = child{i}\n"));
         }
         src.push_str("ns.Main = frame\n");
         let globals = scan(&src);
-        let moved = apply_instance_guesses(&globals, |class, _| class == "Frame");
+        let moved = settle_call_classes(&globals, |class, _| class != "Frame");
         assert!(moved.len() < 2 * globals.len(), "{} entries from {}", moved.len(), globals.len());
         let owner = moved.iter().find_map(|g| match &g.kind {
             ExternalGlobalKind::TableField(path, field, kind) if field == "owner" && path == &["Main", "child3"] => Some(kind),

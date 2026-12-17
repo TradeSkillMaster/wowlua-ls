@@ -13,7 +13,7 @@ use crate::syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 pub(super) struct CallLocal<'a> {
     /// The local's name, unique in the file: `name#n` for the `n`th such local
     /// named `name`. A Lua name has no `#`, so it never collides with a file
-    /// local's name (`ExternalGlobal::guessed_local` / `assigned_call_local`).
+    /// local's name (`ExternalGlobal::through_local` / `assigned_call_local`).
     pub key: String,
     pub call: FunctionCall<'a>,
     /// Assigned again (`f = v`, `function f() end`): its value isn't only the call's.
@@ -37,7 +37,7 @@ pub(super) struct FunctionLocals<'a> {
     bindings: HashMap<u32, FunctionBinding>,
 }
 
-/// Whether `key` (an `ExternalGlobal::guessed_local` or `assigned_call_local`)
+/// Whether `key` (an `ExternalGlobal::through_local` or `assigned_call_local`)
 /// is a [`CallLocal::key`] rather than a file local's name.
 pub(crate) fn is_call_local_key(key: &str) -> bool {
     key.contains('#')

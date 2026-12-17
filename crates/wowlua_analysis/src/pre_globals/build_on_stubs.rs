@@ -1942,15 +1942,15 @@ impl PreResolvedGlobals {
     ) -> PreResolvedGlobals {
         let mut returns_enum_paths = stubs_base.returns_enum_paths.clone();
         returns_enum_paths.extend(crate::annotations::build_returns_enum_paths(ws_globals));
-        // A built-in class no workspace file declares: a call returning one creates
-        // an instance of it, not the class.
+        // A call names its local's class when its callee's declaration says so —
+        // but not a built-in class no workspace file declares: a call returning one
+        // creates an instance of it, not the class.
         let ws_class_names: HashSet<&str> = ws_classes.iter().map(|c| c.name.as_str()).collect();
-        // A call names its local's class when its callee's declaration says so.
         let mut class_naming = stubs_base.class_naming_functions();
         class_naming.extend(crate::annotations::class_naming_functions(ws_globals, ws_classes));
-        let ws_globals = &*crate::annotations::apply_instance_guesses(ws_globals, |name, callee| {
-            (stubs_base.classes.contains_key(name) && !ws_class_names.contains(name))
-                || !callee.is_some_and(|callee| class_naming.contains(callee))
+        let ws_globals = &*crate::annotations::settle_call_classes(ws_globals, |name, callee| {
+            (ws_class_names.contains(name) || !stubs_base.classes.contains_key(name))
+                && callee.is_some_and(|callee| class_naming.contains(callee))
         });
         let ws_classes = &*crate::annotations::apply_enum_calls(ws_classes, &returns_enum_paths);
         let ws_globals = &*crate::annotations::apply_enum_call_globals(ws_globals, &returns_enum_paths);

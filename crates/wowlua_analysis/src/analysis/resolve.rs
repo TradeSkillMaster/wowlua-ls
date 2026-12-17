@@ -544,6 +544,7 @@ impl<'a> Analysis<'a> {
         self.warm_unresolved_field_reads();
         self.warm_slot_write_targets();
         self.warm_class_ctor_entries();
+        self.warm_listed_placeholders();
         self.ir.refresh_class_field_copies();
         self.finalize_enum_kinds();
         self.populate_deferred_overlay();
@@ -601,6 +602,60 @@ impl<'a> Analysis<'a> {
         }
         for func in functions {
             self.ir.ensure_overlay(func);
+        }
+    }
+
+    /// Read the placeholder fields of every table a value of this file holds or a
+    /// constructor of it builds — the fields the workspace build only says exist
+    /// (`field_is_coarse_placeholder`: written a call, a local, a reference) — as a
+    /// read of them would (`fetch_cross_file_field`), so a hover listing the table
+    /// shows the type the files writing them give them, not the build's `any`. A
+    /// table this file builds empty at a cross-file path lists the workspace's
+    /// (`Ir::exported_tables`). Top-level analyses only: a harvest lists nothing.
+    /// A field the build types already lists that type; warming it too would
+    /// harvest files nothing else reads.
+    fn warm_listed_placeholders(&mut self) {
+        let ext = &self.ir.ext;
+        if crate::analysis::deferred::harvesting()
+            || (ext.deferred_class_field_paths.is_empty() && ext.deferred_call_fields.is_empty()
+                && ext.deferred_table_fields.is_empty() && ext.deferred_slot_fields.is_empty())
+        {
+            return;
+        }
+        let mut tables: Vec<TableIndex> = self.resolved_expr_cache.iter().flatten()
+            .chain(self.ir.symbols.iter().flat_map(|s| s.versions.iter().filter_map(|v| v.resolved_type.as_ref())))
+            .filter_map(|t| match t {
+                ValueType::Table(Some(idx)) => Some(*idx),
+                _ => None,
+            })
+            .chain(self.ir.local_exprs().filter_map(|(_, expr)| match expr {
+                Expr::TableConstructor(idx) => Some(*idx),
+                _ => None,
+            }))
+            .collect();
+        let exported: Vec<TableIndex> = tables.iter()
+            .filter(|&&idx| {
+                let table = self.ir.table(idx);
+                table.fields.is_empty() && table.class_name.is_none() && table.value_type.is_none()
+            })
+            .filter_map(|idx| self.ir.exported_tables.get(idx).copied())
+            .collect();
+        tables.extend(exported);
+        tables.sort();
+        tables.dedup();
+        for idx in tables {
+            let mut names: Vec<String> = std::iter::once(idx).chain(self.ir.table(idx).parent_classes.iter().copied())
+                .flat_map(|t| self.ir.table(t).fields.keys().cloned().collect::<Vec<_>>())
+                .collect();
+            names.sort();
+            names.dedup();
+            for name in names {
+                let placeholder = self.ir.get_field(idx, &name)
+                    .is_some_and(|fi| fi.expr.is_external() && crate::analysis::deferred::field_is_coarse_placeholder(fi, &self.ir.ext));
+                if placeholder {
+                    self.fetch_cross_file_field(idx, &name);
+                }
+            }
         }
     }
 
