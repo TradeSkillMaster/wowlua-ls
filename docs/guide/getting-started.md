@@ -2,10 +2,6 @@
 
 ## Installation
 
-::: tip Switching from LuaLS?
-Turn LuaLS off for your addon, or every hover, completion and diagnostic shows up twice, and move your `.luarc.json` settings to `.wowluarc.json`, since wowlua-ls doesn't read LuaLS's config. [Coming from LuaLS](/guide/coming-from-luals) covers both, and what else differs.
-:::
-
 ### VS Code
 
 Install the **wowlua-ls** extension from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls). It bundles the language server binary - no separate install needed. On a platform it has no bundled server for, see [Platforms without a bundled server](#platforms-without-a-bundled-server).
@@ -61,22 +57,13 @@ To run a server you built yourself that isn't on your `$PATH`, point the extensi
 }
 ```
 
-Inlay hints are off by default in Zed; turn them on with `"inlay_hints": { "enabled": true }` under `languages.Lua`. Leave the top-level `"code_lens"` setting off: Zed renders the lenses, but the "N usages" and "overrides X" lenses run editor-side commands that only the VS Code and JetBrains clients implement, so clicking one does nothing.
+Inlay hints are off by default in Zed; turn them on with `"inlay_hints": { "enabled": true }` under `languages.Lua`. Leave the top-level `"code_lens"` setting off: Zed shows the lenses, but clicking one does nothing.
 
 ### Neovim
 
 Neovim has built-in LSP client support - no plugin required, just configuration.
 
-**1. Get the binary.** Either download a release from [GitHub Releases](https://github.com/TradeSkillMaster/wowlua-ls/releases), or build from source. Building needs [Git LFS](https://git-lfs.com), which stores the WoW API stubs; install it before you clone:
-
-```bash
-git clone https://github.com/TradeSkillMaster/wowlua-ls.git
-cd wowlua-ls
-cargo build --release
-# Binary is at target/release/wowlua_ls
-```
-
-If you cloned without Git LFS, the build stops and says so: run `git lfs install` and `git lfs pull` in the checkout, then build again. `cargo install --git` and source archives don't fetch LFS files, so build from a clone.
+**1. Get the binary.** Either download a release from [GitHub Releases](https://github.com/TradeSkillMaster/wowlua-ls/releases), or [build it from source](#other-editors).
 
 **2. Configure the LSP client.** Add this to your Neovim config (requires Neovim 0.11+):
 
@@ -151,7 +138,7 @@ require('lspconfig').wowlua_ls.setup({})
 ```
 
 ::: tip
-If you also use a general-purpose Lua language server (e.g. lua_ls), you may want to disable it for WoW addon projects to avoid duplicate diagnostics. You can do this by checking for `.wowluarc.json` in your lua_ls config's `root_dir` or using a filetype autocmd. [Coming from LuaLS](/guide/coming-from-luals) covers moving your lua_ls settings over.
+If you also use lua_ls, disable it for your addon projects to avoid duplicate diagnostics, for example by checking for `.wowluarc.json` in its `root_dir` or with a filetype autocmd.
 :::
 
 ### Other editors
@@ -181,22 +168,11 @@ On any other platform - another CPU architecture, FreeBSD, or a musl-based Linux
 - **VS Code**: set `wowlua-ls.server.path` to the binary's absolute path in your User settings. When VS Code is connected to a dev container, WSL or an SSH host, set it in that window's Remote settings instead, since the binary has to be on the remote machine. The server restarts when the setting changes.
 - **JetBrains IDEs**: set **Settings → Languages & Frameworks → WoW Lua LS → Server path**, or put `wowlua_ls` on your `PATH`. Applying the setting restarts the server.
 
-Workspace settings and project files can't set either one: it names a program to run, and opening someone else's addon mustn't be able to choose that program. The same settings run a server you built yourself in place of the bundled one on a supported platform.
+Workspace settings and project files can't set either one, since it names a program to run. The same settings run a server you built yourself in place of the bundled one on a supported platform.
 
 ## Your first project
 
-Open a WoW addon folder in your editor. wowlua-ls will automatically:
-
-1. Scan all `.lua`, `.xml`, and `.toc` files in the workspace
-2. Load the built-in WoW API stubs (retail, classic, classic era, and WoW Forever)
-3. Resolve cross-file classes, globals, and addon namespaces
-4. Extract frame and template types from XML files
-5. Provide [interactive editing support](/guide/toc-files) for TOC files
-6. Start reporting diagnostics
-
-No configuration file is required to get started. The defaults are sensible for most addons.
-
-Files are analyzed whatever encoding they were saved in, as the game loads them: a byte order mark is ignored, and a file with a few bytes that aren't UTF-8 (a `©` or an accented name saved as Windows-1252, say) is read like any other, those characters shown as `�`, as your editor shows them. A file that can't be read at all, such as one saved as UTF-16 (save it as UTF-8) or one you aren't allowed to open, is named in a warning that says why, and the rest of the workspace is analyzed without it. A `.wowluarc.json` may be saved as UTF-16.
+Open a WoW addon folder in your editor. wowlua-ls scans its `.lua`, `.xml`, and [`.toc`](/guide/toc-files) files, loads the built-in WoW API stubs (retail, classic, classic era, and WoW Forever), and starts reporting diagnostics. No configuration file is required.
 
 ## Adding a configuration file
 
@@ -256,7 +232,7 @@ Now `AuctionEntry` is a named type. You can reference it in `@param` and `@retur
 
 ### When to use `@type`
 
-`@type` forces a variable's type. It's most useful when the LS can't infer what you need. For cases where the LS already has the answer, it's up to you: the annotation won't hurt, but you can save yourself the effort:
+`@type` forces a variable's type. It's most useful when the LS can't infer what you need; where the LS already has the answer, it's optional:
 
 ```lua
 -- Useful: tells the LS what this empty table will hold

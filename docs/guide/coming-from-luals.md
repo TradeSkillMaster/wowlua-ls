@@ -1,6 +1,6 @@
 # Coming from LuaLS
 
-wowlua-ls reads the same `---@` annotation syntax as LuaLS, so most annotations written for LuaLS keep working. It isn't LuaLS, though, and doesn't aim to be compatible with it: it has its own config file, checks your code as WoW's Lua rather than a Lua version you choose, ignores a few LuaLS annotations, and has its own diagnostics, with their own names, defaults and rules. This page lists what differs and what to do about each difference.
+wowlua-ls reads the same `---@` annotation syntax as LuaLS, so most annotations written for LuaLS keep working. Beyond that it doesn't aim to be compatible: the config file, a few annotations and the diagnostics all differ. This page covers what to change when you switch.
 
 ## Turn off LuaLS for your addon {#turn-off-luals}
 
@@ -28,9 +28,7 @@ LuaLS has a built-in code formatter, on by default. wowlua-ls doesn't format cod
 
 ## Move your settings to `.wowluarc.json` {#settings}
 
-wowlua-ls reads only `.wowluarc.json` files. It doesn't read `.luarc.json`, or the `Lua.*` settings in your editor's settings. Renaming `.luarc.json` doesn't help either: the key names and value formats differ, a key wowlua-ls doesn't know does nothing, and a value of the wrong type (LuaLS's `"diagnostics": { "enable": true }`, for instance) keeps the whole file from loading. wowlua-ls reports both on the file (see [Mistakes in a config](/guide/configuration#mistakes-in-a-config)), and in VS Code, the extension also validates `.wowluarc.json` as you type.
-
-Rewrite the settings you need by hand. The common ones map like this:
+wowlua-ls reads only `.wowluarc.json` files, not `.luarc.json` or the `Lua.*` settings in your editor. The keys and value formats differ, so renaming `.luarc.json` doesn't work: rewrite the settings you need by hand. The common ones map like this:
 
 | `.luarc.json` | `.wowluarc.json` |
 |---|---|
@@ -42,7 +40,7 @@ Rewrite the settings you need by hand. The common ones map like this:
 | `diagnostics.enable` | No equivalent. `diagnostics.enable` here is a list of codes to turn on, not an on/off switch. |
 | `workspace.library` | [`library`](/reference/configuration#library): scanned for types, with no diagnostics reported in it. Leave out entries for WoW API annotations, such as Ketho's: the stubs are built in. |
 | `workspace.ignoreDir` | [`ignore`](/reference/configuration#ignore) |
-| `runtime.version` | No equivalent: see [WoW's Lua](#wows-lua). |
+| `runtime.version` | No equivalent: files are always checked as WoW's Lua 5.1. |
 
 Relative paths in `ignore` and `library` start from the folder holding the `.wowluarc.json`, and every path is taken literally: `${workspaceFolder}`, `${3rd}` and `~` aren't expanded. Patterns aren't `.gitignore` syntax: `Tests/` matches only the `Tests` folder next to the config file, while `**/Tests/**` matches a `Tests` folder at any depth.
 
@@ -80,18 +78,11 @@ becomes this `.wowluarc.json`:
 
 `MyAddonDB` is a `SavedVariables` global from the addon's `.toc`, so it's already allowed. `param-type-mismatch` is written as wowlua-ls's `type-mismatch`. `runtime.version` and `lowercase-global` have no counterpart and are dropped. See the [Configuration guide](/guide/configuration) for every other setting.
 
-## WoW's Lua, not a version you choose {#wows-lua}
-
-There's no `runtime.version` to set: every file is checked as WoW's Lua 5.1, against the game's globals.
-
-- Syntax from later Lua versions is a `syntax` error: labels (`::continue::`), integer division (`//`), and the bitwise operators (`&`, `|`, `~`, `<<`, `>>`). Use WoW's `bit` library (`bit.band`, `bit.bor`, …) instead of the operators. `goto` isn't a keyword in Lua 5.1, so `goto continue` is read as two names and reported as `undefined-global`.
-- Standard library parts WoW doesn't have are reported: `require`, `io`, `os`, `debug`, `load` and `utf8` as `undefined-global`, and `table.unpack` as `undefined-field`. WoW has `unpack`, `loadstring`, `time`, `date` and `debugstack` instead.
-
 ## Annotations
 
 ### What carries over
 
-wowlua-ls supports `@param`, `@return`, `@class`, `@field`, `@type`, `@alias` (with `---|` member lines; a `---|>` line is a member like the others), `@enum`, `@generic`, `@overload`, `@cast` (including `+` and `-` forms such as `---@cast x -?`), `@as`, `@deprecated`, `@nodiscard`, `@see`, `@private`, `@protected`, `@meta` and `@diagnostic`. String literal types can use either quote style. On `@type`, `@alias`, `@cast` and `@class` lines, the rest of the line after a complete type is a comment; right after a `@class` name with no parents, start it with `--` or `#` (see [Documentation comments](/guide/basic-annotations#documentation-comments)). The [annotation reference](/reference/annotations) lists everything wowlua-ls supports, including its WoW-specific annotations.
+wowlua-ls supports `@param`, `@return`, `@class`, `@field`, `@type`, `@alias` (with `---|` member lines), `@enum`, `@generic`, `@overload`, `@cast` (including `+` and `-` forms such as `---@cast x -?`), `@as`, `@deprecated`, `@nodiscard`, `@see`, `@private`, `@protected`, `@meta` and `@diagnostic`. On `@type`, `@alias`, `@cast` and `@class` lines, the rest of the line after a complete type is a comment; right after a `@class` name with no parents, start it with `--` or `#` (see [Documentation comments](/guide/basic-annotations#documentation-comments)). The [annotation reference](/reference/annotations) lists everything wowlua-ls supports, including its WoW-specific annotations.
 
 ### Accepted, with no effect
 
@@ -104,11 +95,9 @@ These LuaLS annotations don't produce a diagnostic, but wowlua-ls doesn't act on
 | `@class (exact)` and `@class (partial)` | Nothing: the modifier is read and ignored. |
 | `@package`, `@public`, `@async`, `@module`, `@source`, `@version`, `@nodoc` | Nothing. |
 
-### `@meta` files and copies of the WoW API
+### Copies of the WoW API annotations
 
-A `@meta` file still gets the annotation checks: an undefined type name, a malformed annotation or a `@field` outside a class is reported there as anywhere else. And in a `@meta` file, an annotated method of a built-in class replaces the built-in signature, which is how you [correct a built-in stub](/reference/annotations#meta-and-overriding-built-in-stubs).
-
-That second rule matters if your addon keeps its own copy of the WoW API annotations, such as a folder copied from Ketho's extension so LuaLS could find it. The copy's methods replace the built-in ones, so wherever the copy is older or less complete, correct calls are reported as wrong. Delete the copy, or add it to `ignore`.
+If your addon keeps its own copy of the WoW API annotations, such as a folder copied from Ketho's extension so LuaLS could find it, delete it or add it to `ignore`. In a `@meta` file, an annotated method of a built-in class [replaces the built-in signature](/reference/annotations#meta-and-overriding-built-in-stubs), so wherever the copy is older or less complete than the built-in stubs, correct calls are reported as wrong.
 
 ## Diagnostics {#diagnostics}
 

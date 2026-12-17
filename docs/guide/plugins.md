@@ -295,14 +295,12 @@ A workspace's `.wowluarc.json` lists its own plugins, so wowlua-ls treats plugin
   - `table`: `concat`, `foreach`, `foreachi`, `getn`, `insert`, `maxn`, `remove`, `sort`
   - `math`: everything except `random` and `randomseed`
 
-  Nothing else exists. There is no `io`, `os`, `debug`, `package`, `require`, `module`, `load`, `loadstring`, `loadfile`, `dofile`, `getfenv`, `setfenv`, `newproxy`, `collectgarbage`, `coroutine` or `string.dump`, so a plugin can't touch files, start processes, load code, or reach another environment. A plugin file must be Lua source of at most 1 MiB; precompiled bytecode is rejected. Lua 5.1 has no `goto`, so skip loop iterations with nested `if` blocks.
-- **CPU limits:** loading a plugin file, and each `run(ctx)` call, may execute 1,000,000 instructions and take 1 second. Library work counts toward the instruction limit too: pattern-matching steps (`string.find`, `match`, `gmatch`, `gsub`), the elements `table.insert` and `table.remove` shift, and `table.sort`'s comparisons. A pattern may nest at most 200 levels deep (deeper ones fail with "pattern too complex"). A call that exceeds a limit fails, even if the plugin catches the error with `pcall`. Library and API functions that call back into the plugin (a `gsub` replacement function, or a metamethod they trigger) can nest at most 20 deep.
+  Nothing else exists, so a plugin can't touch files, start processes, load code, or reach another environment.
+- **CPU limits:** loading a plugin file, and each `run(ctx)` call, may execute 1,000,000 instructions and take 1 second. Library work counts toward the instruction limit too: pattern-matching steps (`string.find`, `match`, `gmatch`, `gsub`), the elements `table.insert` and `table.remove` shift, and `table.sort`'s comparisons. A call that exceeds a limit fails, even if the plugin catches the error with `pcall`.
 - **Memory limit:** each plugin's VM may hold 32 MiB.
-- **Output limits:** a run keeps its first 1,000 diagnostics, and cuts each message at 4,096 bytes. `print()` writes to the LS log with a `[plugin]` prefix, up to 16 KiB per call (load or run), prefixes included. A plugin's `code` may be at most 64 bytes.
+- **Output limits:** a run keeps its first 1,000 diagnostics. `print()` writes to the LS log with a `[plugin]` prefix, up to 16 KiB per call (load or run).
 - **Objects belong to their run:** `ctx` and every object reached through it work only during the `run(ctx)` call that produced them. Using one kept from an earlier run raises an error.
-- **Failure tolerance:** a plugin that fails 5 times in a row, by erroring or exceeding a limit, is automatically disabled until the LS is restarted. A plugin that crashes its VM is disabled at once.
-
-`xpcall` calls its message handler after the failed call has unwound, rather than before. An error inside the handler makes `xpcall` return `false, "error in error handling"`.
+- **Failure tolerance:** a plugin that fails 5 times in a row, by erroring or exceeding a limit, is automatically disabled until the LS is restarted.
 
 ## Suppressing plugin diagnostics
 

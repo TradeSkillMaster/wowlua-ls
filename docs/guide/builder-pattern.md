@@ -1,6 +1,6 @@
 # Builder Pattern
 
-Some WoW addons define data schemas through method-chaining builders: each call adds a typed field, and a final call returns the accumulated type. wowlua-ls tracks these chains and gives you full completion and type checking on the result.
+Some WoW addons define data schemas through method-chaining builders: each call adds a typed field, and a final call returns the accumulated type. wowlua-ls tracks these chains and gives you completion and type checking on the result.
 
 ## Basic builder
 
@@ -35,8 +35,6 @@ local inst = Schema:AddString("label"):AddNumber("count"):Build()
 inst.label -- string
 inst.count -- number?
 ```
-
-Each `@builds-field` call adds a field. `@return self` propagates the growing type through the chain. `@return built` returns the final result with all accumulated fields.
 
 ## Naming built types (`@built-name`)
 
@@ -92,8 +90,6 @@ inst.name       -- string (inherited from BaseState)
 inst.level      -- number? (inherited from BaseState)
 ```
 
-Multi-level extension works. Grandchild inherits from child and base.
-
 ## Lateinit fields (`T!`)
 
 Builder fields support the `!` suffix for lateinit semantics:
@@ -119,7 +115,7 @@ A `@class` declaration with the same name as a `@built-name` type merges its `@f
 ---@field computed string
 ```
 
-If `PlayerState` is also created via `@built-name`, the `@field` declarations overlay the built fields. This lets you declare computed or virtual fields that aren't part of the builder chain.
+This lets you declare computed or virtual fields that aren't part of the builder chain.
 
 ## Inheriting from a parent class
 

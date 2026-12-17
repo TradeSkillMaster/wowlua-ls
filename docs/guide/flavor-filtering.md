@@ -2,9 +2,11 @@
 
 WoW ships four game versions (retail, classic, classic era, and World of Warcraft: Forever) and their APIs differ. If your addon targets more than one, calling an API that doesn't exist in one of your targets is a runtime error you won't catch until someone reports it. wowlua-ls catches it at edit time.
 
+If your addon only targets one flavor, you don't need any of this: with no `flavors` list and no flavor-specific `.toc`, `wrong-flavor-api` stays off.
+
 ## Setup
 
-There are two ways to configure flavor filtering: manually via `.wowluarc.json`, or automatically from your `.toc` files. Both can be used together - when they are, the effective flavor for each file is the **intersection** of the two.
+There are two ways to configure flavor filtering: manually via `.wowluarc.json`, or automatically from your `.toc` files. They can be used together.
 
 ### Option 1: `.wowluarc.json` (project-wide)
 
@@ -27,9 +29,9 @@ Accepted values:
 
 ### Option 2: TOC-based detection (per-file)
 
-If your addon uses [flavor-specific TOC files](https://warcraft.wiki.gg/wiki/TOC_format), the LS reads the file listings from each TOC and automatically determines which flavors each `.lua` file is loaded for. A file that only some flavors load is checked against those flavors with no `.wowluarc.json` configuration.
+If your addon uses [flavor-specific TOC files](https://warcraft.wiki.gg/wiki/TOC_format), the LS reads each TOC's file list to work out which flavors load each `.lua` file, and checks a file that only some flavors load against those flavors.
 
-A file that every flavor loads (one listed in all of your TOCs, or every file of an addon with a single unsuffixed TOC) counts as unrestricted, so it gets no `wrong-flavor-api` warnings (unless the addon's `## Interface:` lines declare [Forever](#world-of-warcraft-forever): see [Flavor-aware deprecation](#flavor-aware-deprecation)). The LS can't tell such a file in a multi-flavor addon from the files of an addon that only ships one TOC, so to have your shared files checked, declare your targets with `flavors` ([Option 1](#option-1-wowluarc-json-project-wide)).
+A file that every flavor loads (one listed in all of your TOCs, or every file of an addon with a single unsuffixed TOC) gets no `wrong-flavor-api` warnings, unless the addon's `## Interface:` lines declare [Forever](#world-of-warcraft-forever) (see [Flavor-aware deprecation](#flavor-aware-deprecation)). To have your shared files checked, declare your targets with `flavors` ([Option 1](#option-1-wowluarc-json-project-wide)).
 
 **Filename suffixes:**
 
@@ -51,9 +53,7 @@ MyAddon/
 └── MyAddon_Vanilla.toc   # Loaded on Classic Era
 ```
 
-A file listed in `MyAddon_Mainline.toc` is treated as retail-only. A file listed in both `_Mainline.toc` and `_Vanilla.toc` is available on retail and classic era. A file in the base `MyAddon.toc` covers whichever flavors don't have a suffixed TOC.
-
-**XML includes:** a `.xml` file a TOC lists loads its `<Script file="…"/>` and `<Include file="…"/>` files on the same flavors, through any depth of nested includes. A file only `modules_Classic.xml` reaches, listed only by the Classic TOCs, is Classic-only, just as if those TOCs listed it directly.
+**XML includes:** a `.xml` file a TOC lists loads its `<Script file="…"/>` and `<Include file="…"/>` files on the same flavors, including through nested includes.
 
 **`AllowLoadGameType` / `ExcludeLoadGameType` restrictions:**
 
@@ -70,13 +70,11 @@ TableBuilder.lua [ExcludeLoadGameType vanilla tbc wrath]
 SharedCode.lua
 ```
 
-`ExcludeLoadGameType` is the inverse of `AllowLoadGameType`: the file loads on every flavor except the ones listed. Values may be separated by commas or plain whitespace.
+`ExcludeLoadGameType` is the inverse of `AllowLoadGameType`: the file loads on every flavor except the ones listed.
 
 Because wowlua-ls groups WoW's game types into four flavors, an exclusion removes a flavor only once every game type in it is listed. `[ExcludeLoadGameType vanilla tbc wrath]` above still loads on Cataclysm and Mists, so it counts as Retail + Classic; `[ExcludeLoadGameType vanilla tbc wrath cata mists]` is what leaves Retail alone. `classic` and `mainline` stand for all of their game types, and `mainline` includes Forever's `camelot` (also written `forever`).
 
-The directive may follow the file path (the form the WoW client documents, shown above) or precede it (`[AllowLoadGameType mainline] RetailUI.lua`). These intersect with the TOC's suffix flavor, further restricting which flavors a file is loaded for.
-
-Other per-line conditions (`[AllowLoadTextLocale ...]`, `[AllowLoad ...]`) and path variables (`[Family]`, `[Game]`, `[TextLocale]`) are recognized in either position, but only the game-type conditions affect flavor: the rest are parsed so they don't corrupt the file path. See the [TOC file guide](./toc-files.md#per-line-directives) for the full list.
+These intersect with the TOC's suffix flavor, further restricting which flavors a file is loaded for. Other per-line conditions (`[AllowLoadTextLocale ...]`, `[AllowLoad ...]`) don't affect flavor; see the [TOC file guide](./toc-files.md#per-line-directives) for the full list.
 
 **Path variables (`[Family]` and `[Game]`):**
 
@@ -86,14 +84,12 @@ TOC files can use `[Family]` and `[Game]` variables in file paths to load differ
 Compat/[Game]/Init.lua
 ```
 
-The LS expands each variable to all possible values and checks which files exist on disk:
+The LS expands each variable to every value below, and each resulting file that exists on disk gets that value's flavors:
 
 | Variable | Values |
 |---|---|
 | `[Family]` | `Mainline` (retail + Forever), `Classic` (classic + classic era) |
 | `[Game]` | `Standard` (retail), `Camelot`/`Forever` (Forever), `Vanilla` (classic era), `Cata`/`Wrath`/`TBC`/`Mists` (classic) |
-
-Each expanded file gets the flavor mask of its expansion value. Files that don't exist on disk are skipped.
 
 **Intersection with `.wowluarc.json`:**
 
@@ -113,12 +109,11 @@ Hovering over a WoW API function shows its availability, e.g. `Flavors: Retail, 
 
 ## Flavor-aware deprecation
 
-WoW API deprecations are retail-side (Forever, which runs the retail client, included): many functions Blizzard marks `@deprecated`
+WoW API deprecations are retail-side (Forever included): many functions Blizzard marks `@deprecated`
 (e.g. `GetMerchantItemInfo`, replaced on retail by `C_MerchantFrame.GetItemInfo`)
-remain the live, correct API on Classic and Classic Era. The `deprecated`
-diagnostic accounts for this. It won't flag a call when the API is still live in
-a flavor your addon targets (and the editor won't strike the call through
-either: the semantic-token "deprecated" styling follows the same rule):
+remain the live, correct API on Classic and Classic Era. So `deprecated` doesn't
+flag a call, and the editor doesn't strike it through, when the API is still live
+in a flavor your addon targets:
 
 ```lua
 -- In a Classic Era addon (or a multi-flavor addon that includes Classic):
@@ -132,8 +127,8 @@ The addon's targeted flavors are taken from your `.wowluarc.json` `flavors`, els
 a flavor-specific `.toc` (suffix / `AllowLoadGameType`), else the `.toc`
 `## Interface:` version line, so a config-less multi-version addon
 (`## Interface: 120005, 50503, 11508`) is still recognized as targeting Classic.
-If there is no flavor signal at all, the warning fires as before. The same
-targeted flavors also scope [secret values](/guide/secrets) and flavor guards.
+With no flavor signal at all, every deprecated call is reported. The same
+targeted flavors also scope [secret values](/guide/secrets).
 Without a `flavors` config, `wrong-flavor-api` reads the `## Interface:` lines
 only when one of them declares [Forever](#world-of-warcraft-forever), and then
 holds each file to the flavors those lines declare.
@@ -180,8 +175,6 @@ if not IsRetail() then return end
 C_WeeklyRewards.HasAvailableRewards() -- no warning
 ```
 
-An early exit (or an `assert`) narrows only the code after it; the code above it, and the exit branch itself, run on every flavor the enclosing block does.
-
 #### Boolean flavor guards
 
 A boolean variable or field assigned a `WOW_PROJECT_ID` comparison is a flavor guard on its own, with no annotation needed (`~=` guards every other flavor):
@@ -194,7 +187,7 @@ if isRetail then
 end
 ```
 
-This is especially useful with the addon namespace pattern, where the boolean is set in one file and used across others:
+This also works through the addon namespace, with the boolean set in one file and tested in others:
 
 ```lua
 -- In init.lua:
@@ -249,9 +242,3 @@ if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMEL
     -- Narrowed to retail and Forever
 end
 ```
-
-## When to use it
-
-Flavor filtering is most valuable for addons that ship a single codebase across retail and classic. Without it, you won't know about missing APIs until a classic player reports a Lua error.
-
-If your addon only targets one flavor, you don't need any of this: with no `flavors` list and no flavor-specific `.toc`, the diagnostic stays off.

@@ -67,7 +67,7 @@ A JSON Schema is provided for autocompletion and validation. The VS Code extensi
 ```
 
 ::: info Key naming
-Multi-word keys are `camelCase` (e.g. `addonRoot`, `backwardParamTypes`). The former `snake_case` spellings (`addon_root`, `backward_param_types`, …) are still accepted for backward compatibility — the JSON Schema marks them deprecated, so editors flag them with a strikethrough rather than as invalid — but the camelCase form is canonical and recommended.
+Multi-word keys are `camelCase` (e.g. `addonRoot`, `backwardParamTypes`). The former `snake_case` spellings (`addon_root`, `backward_param_types`, …) still work, but the JSON Schema marks them deprecated, so editors show them struck through.
 :::
 
 ## Fields
@@ -90,7 +90,7 @@ Not needed for single-addon projects.
 - **Type:** `string[]`
 - **Default:** `[]`
 
-Paths to Lua diagnostic plugin scripts. Relative to the config file's directory. Isolated per file: only the plugins declared by a file's nearest config run against it. Plugin lists are not inherited from parent configs. Plugins load when the language server starts, so a newly added entry takes effect after a restart. See the [Diagnostic Plugins guide](/guide/plugins) for the full API.
+Paths to Lua diagnostic plugin scripts. Relative to the config file's directory. Only the plugins declared by a file's nearest config run against it. Plugins load when the language server starts, so a newly added entry takes effect after a restart. See the [Diagnostic Plugins guide](/guide/plugins) for the full API.
 
 ```json
 { "plugins": [".wowlua-ls/my-check.lua"] }
@@ -107,8 +107,8 @@ Path prefixes to exclude from scanning. Relative to the config file's directory.
 { "ignore": ["Libs/", "External/*.lua", "Generated/**/*.lua"] }
 ```
 
-::: tip Built-in default
-`.github/` directories are **always** skipped - no configuration needed. They hold GitHub repository metadata and CI/build tooling (build scripts run by the standalone Lua interpreter, where `io`/`os`/etc. are real standard-library globals), never addon code that ships in-game, so analyzing them as WoW Lua would only produce spurious diagnostics. Anything you add to `ignore` is excluded *in addition* to this default.
+::: tip Built-in defaults
+`.github/` directories, and files starting with a shebang (`#!/usr/bin/lua`), are always skipped. Anything you add to `ignore` is excluded in addition to these.
 :::
 
 ### `library`
@@ -116,21 +116,19 @@ Path prefixes to exclude from scanning. Relative to the config file's directory.
 - **Type:** `string[]`
 - **Default:** `[]`
 
-Paths to scan for type information but with all diagnostics suppressed. Useful for third-party libraries where you want classes, globals, and type information available to the rest of your project, but can't fix any diagnostic issues in the library code. Relative entries use the same pattern syntax as `ignore`. Absolute paths, and relative paths that point *outside* the workspace (for example `../shared`), are also supported for libraries that live next to your addon rather than inside it.
+Paths to scan for type information but with all diagnostics suppressed, for third-party libraries whose classes, globals and types you want available to the rest of your project but whose code you can't fix. Unlike `ignore`, which skips files entirely, `library` files are fully scanned and analyzed; only their diagnostics are suppressed.
 
 ```json
 { "library": ["Libs/", "../shared-libs", "/home/user/shared-libs/"] }
 ```
 
-Unlike `ignore` (which skips files entirely), `library` files are fully scanned and analyzed: their `@class`, `@alias`, global functions, and other type information are available throughout the workspace. Only diagnostic output is suppressed.
+Relative entries use the same pattern syntax as `ignore`. An entry can also point outside the workspace, as an absolute path or a relative path containing `..` (resolved against the directory holding the `.wowluarc.json`); it's scanned as an extra directory, so a library doesn't have to live inside your workspace.
 
-External library directories are automatically added as extra scan directories, so libraries don't need to be inside your workspace. A relative entry that escapes the workspace root (one containing `..`) is resolved against the directory holding the `.wowluarc.json` and scanned as an external directory. Prefer this over an absolute path for libraries checked into version control, since it stays portable across machines.
-
-Marking a directory as a library suppresses diagnostics for the **whole subtree**, including any nested `.wowluarc.json` files inside it. A vendored library that ships its own `.wowluarc.json` (for example one pulled in via a symlink) cannot re-enable diagnostics for itself. The parent's `library` declaration wins. See [Hierarchy behavior](#hierarchy-behavior) for how this differs from other settings.
+Marking a directory as a library suppresses diagnostics for the **whole subtree**: a `.wowluarc.json` inside it can't re-enable them. See [Hierarchy behavior](#hierarchy-behavior).
 
 #### Symlinked or duplicated library paths are scanned once
 
-If the same physical library is reachable through several workspace paths — for example a library that is both its own workspace folder *and* symlinked into each addon's `Libs/` — the language server detects the shared filesystem identity (device + inode) and analyzes it a single time. Go-to-definition, find-references, and code-lens counts resolve to the real source rather than a vendored alias, and you do **not** need to `ignore` the extra copies to avoid duplicate definitions. This applies to symlinks, hardlinks, and Windows junctions; two genuinely separate copies of a library on disk (each a real file with its own inode) are still analyzed independently. A link to a folder the scan has already entered, or to one above the workspace, isn't followed, so a cycle of links can't stall the scan.
+If the same physical library is reachable through several workspace paths, for example a library that is both its own workspace folder *and* symlinked into each addon's `Libs/`, it's analyzed once. Go-to-definition, find-references and code-lens counts resolve to the real source, and you don't need to `ignore` the extra copies to avoid duplicate definitions. This applies to symlinks, hardlinks and Windows junctions; two separate copies of a library on disk are still analyzed independently.
 
 ### `framexml`
 
@@ -147,9 +145,9 @@ Whether FrameXML API globals are available. Set to `false` to treat FrameXML-spe
 
 WoW flavor names the project targets. Enables the `wrong-flavor-api` diagnostic when non-empty. Without it, files listed in a flavor-specific `.toc` (e.g. `MyAddon_Vanilla.toc`) are still checked against that `.toc`'s flavors.
 
-> **Note:** Flavor filtering can also be derived automatically from `.toc` file listings - see the [Flavor Filtering guide](/guide/flavor-filtering). When both sources are present, the effective flavor for each file is the intersection of the project-level `flavors` and the TOC-derived per-file flavor.
+> **Note:** When a file also has flavors derived from `.toc` listings, its effective flavors are the intersection of the two. See the [Flavor Filtering guide](/guide/flavor-filtering).
 
-> **Note:** The `deprecated` diagnostic is also flavor-aware: a retail-only deprecation (e.g. `GetMerchantItemInfo`) isn't flagged in an addon that targets Classic, where the API is still live. It derives the addon's targeted flavors from this setting, else a flavor-specific `.toc`, else the `.toc` `## Interface:` versions (so it works even without a `flavors` config). See [Flavor-aware deprecation](/guide/flavor-filtering#flavor-aware-deprecation).
+> **Note:** The `deprecated` diagnostic is also flavor-aware: a retail-only deprecation (e.g. `GetMerchantItemInfo`) isn't flagged in an addon that targets Classic, where the API is still live. It takes the addon's targeted flavors from this setting, else a flavor-specific `.toc`, else the `.toc` `## Interface:` versions. See [Flavor-aware deprecation](/guide/flavor-filtering#flavor-aware-deprecation).
 
 ### `globals.read`
 
@@ -162,9 +160,9 @@ Global names that may be accessed without triggering `undefined-global`. Entries
 { "globals": { "read": ["LibStub", "MyAddon*Mixin"] } }
 ```
 
-> **Tip:** `SavedVariables` and `SavedVariablesPerCharacter` declared in `.toc` files are automatically added to both `globals.read` and `globals.write` - no manual configuration needed.
+> **Tip:** `SavedVariables` and `SavedVariablesPerCharacter` declared in `.toc` files are automatically added to both `globals.read` and `globals.write`.
 
-> **Quick fix:** An `undefined-global` warning offers **"Add `<name>` to allowed read globals in `.wowluarc.json`"** (alongside "Add `local` declaration"), which appends the name to this list in the nearest config file. It is offered only when a `.wowluarc.json` already governs the file.
+> **Quick fix:** An `undefined-global` warning offers **"Add `<name>` to allowed read globals in `.wowluarc.json`"**, which appends the name to this list in the nearest config file. It is offered only when a `.wowluarc.json` already governs the file.
 
 ### `globals.write`
 
@@ -177,24 +175,24 @@ Global names that may be created/assigned without triggering `create-global`. Na
 { "globals": { "write": ["MyAddon*", "SavedVar*"] } }
 ```
 
-> **Quick fix:** A `create-global` warning offers **"Add `<name>` to allowed write globals in `.wowluarc.json`"** (alongside "Add `local` declaration"), appending the name to this list. Like the read fix, it is offered only when a `.wowluarc.json` already governs the file.
+> **Quick fix:** A `create-global` warning offers **"Add `<name>` to allowed write globals in `.wowluarc.json`"**, appending the name to this list. Like the read fix, it is offered only when a `.wowluarc.json` already governs the file.
 
 ### `globals.allowSlashCommands`
 
 - **Type:** `boolean`
 - **Default:** `true`
 
-Automatically treat globals matching `SLASH_*` as allowed write/read globals. WoW slash commands are defined by assigning `SLASH_COMMANDNAME1`, `SLASH_COMMANDNAME2`, etc. to global variables, so these are always intentional. Set to `false` to require explicit listing in `globals.write`.
+Treat globals matching `SLASH_*` (slash command definitions such as `SLASH_MYADDON1`) as allowed write/read globals. Set to `false` to require explicit listing in `globals.write`.
 
 ### `globals.allowBindingGlobals`
 
 - **Type:** `boolean`
 - **Default:** `true`
 
-Automatically treat globals matching `BINDING_HEADER_*` and `BINDING_NAME_*` as allowed write/read globals. WoW keybinding labels are defined by assigning `BINDING_HEADER_ADDON` and `BINDING_NAME_ACTION` to global variables, and the binding system reads them at runtime. Set to `false` to require explicit listing in `globals.write`.
+Treat globals matching `BINDING_HEADER_*` and `BINDING_NAME_*` (key binding labels) as allowed write/read globals. Set to `false` to require explicit listing in `globals.write`.
 
 ::: info Automatically allowed globals
-In addition to the settings above, the language server automatically detects dynamic global creation via `_G["PREFIX" .. key] = value` (or `_G[name .. "SUFFIX"]`) patterns in your workspace. When detected, a wildcard glob (e.g. `PREFIX*`) is registered so reads of those globals don't trigger `undefined-global`. This requires no configuration. The prefix/suffix must be at least 3 characters to avoid overly broad matching.
+When your workspace writes globals through `_G["PREFIX" .. key] = value` (or `_G[name .. "SUFFIX"]`), reads of any global matching `PREFIX*` (or `*SUFFIX`) don't trigger `undefined-global`. The prefix or suffix must be at least 3 characters.
 
 Names your `.xml` files bind are also allowed, for both reads and writes: `mixin=` / `secureMixin=` table names and `<On… function="…">` script-handler function names.
 :::
@@ -232,7 +230,7 @@ Master switch for inlay hints. When `false`, no inlay hints are shown regardless
 - **Type:** `boolean`
 - **Default:** `true`
 
-Show parameter name hints at call sites (e.g. `foo(/*name:*/ "hello")`). Suppressed when the argument text already matches the parameter name, and on a trailing call/`...` argument that sits before another named parameter (e.g. `foo(unpack(t))` where `foo` takes two params) — its values may fan out across those later params, so a single name label would misrepresent the mapping.
+Show parameter name hints at call sites (e.g. `foo(/*name:*/ "hello")`). Suppressed when the argument text already matches the parameter name, and on a trailing call or `...` argument that more parameters follow (e.g. `foo(unpack(t))` where `foo` takes two), since its values may fill several of them.
 
 ### `hint.variableTypes`
 
@@ -313,7 +311,7 @@ Automatically insert `end` or `until` when Enter is pressed after a block-openin
 - **Type:** `boolean`
 - **Default:** `true`
 
-Emit snippet completions (`InsertTextFormat.Snippet`). This covers both function-call parameter auto-fill and annotation-tag bodies (e.g. `@param`). Set to `false` to disable all snippet completions; items then insert plain text only. Requires snippet support from the editor.
+Offer snippet completions: both function-call parameter auto-fill and annotation-tag bodies (e.g. `@param`). Set to `false` to disable all snippet completions; items then insert plain text only. Requires snippet support from the editor.
 
 ### `completion.callSnippets`
 
@@ -351,9 +349,9 @@ Override severity for specific diagnostic codes. `"info"` is accepted as a short
 
 When `.wowluarc.json` files are nested, settings combine according to one of these policies:
 
-- **Isolated**: the single **nearest** ancestor config fully determines the setting. Keys it does not set fall back to their **default**, *not* to a parent config's value. This applies to everything that affects diagnostics, so that running a check from a subdirectory produces the same results as running it from the project root (configs above the scan root are never consulted).
+- **Isolated**: the single **nearest** ancestor config fully determines the setting. Keys it does not set fall back to their **default**, *not* to a parent config's value. This applies to everything that affects diagnostics, so that running a check from a subdirectory produces the same results as running it from the project root (configs above the scan root are never consulted). For example, a subdirectory config that only sets `diagnostics.enable` loses a parent's `flavors` and `framexml` unless it repeats them.
 - **Inherited**: the deepest config that sets the key wins, falling back to ancestor configs and then the default. This applies to editor-experience settings that do not affect diagnostics.
-- **Inherited downward**: the `library` setting alone uses this: once any ancestor config marks a subtree as a library, every file beneath it has diagnostics suppressed, and a nested config inside that subtree cannot opt back in. (Whether a subtree *is* a library still affects only diagnostics, so this is the one diagnostics setting that is not isolated. Its entire purpose is to silence a whole vendored subtree, including any config files that subtree carries.)
+- **Inherited downward**: the `library` setting alone uses this: once any ancestor config marks a subtree as a library, every file beneath it has diagnostics suppressed, and a nested config inside that subtree cannot opt back in.
 
 | Setting | Policy |
 |---|---|
@@ -365,19 +363,13 @@ When `.wowluarc.json` files are nested, settings combine according to one of the
 | `globals.allowSlashCommands` | **Isolated** |
 | `globals.allowBindingGlobals` | **Isolated** |
 | `framexml` | **Isolated** |
-| `flavors` | **Isolated** (then intersected with any TOC-derived per-file mask) |
+| `flavors` | **Isolated** (then intersected with the file's `.toc`-derived flavors, if any) |
 | `inference.*` | **Isolated** |
 | `ignore` | **Isolated**: nearest config's patterns, relative to its directory |
-| `library` | **Inherited downward**: any ancestor config that marks a subtree as a library suppresses diagnostics for that whole subtree, and a nested config inside it cannot un-mark itself; absolute library directories are scanned workspace-wide |
+| `library` | **Inherited downward**; absolute library directories are scanned workspace-wide |
 | `plugins` | **Isolated**: only the nearest config's plugins run against a file |
 | `hint.*` | Inherited |
 | `codeLens.*` | Inherited |
 | `editor.*` | Inherited |
 | `completion.*` | Inherited |
 | `addonRoot` | Nearest (deepest) `addonRoot: true` wins (structural) |
-
-::: warning Isolated settings do not inherit
-If a nested directory has its own `.wowluarc.json`, it only inherits the **inherited** settings above. Any **isolated** setting it does not restate reverts to its default. It does *not* pick up the parent's value. For example, a subdirectory config that only sets `diagnostics.enable` will lose a parent's `flavors` and `framexml` settings unless it repeats them. Auto-discovered `.toc` `SavedVariables` are not part of any config: the game defines them as ordinary globals once their addon loads, so they apply to every file in the workspace (an options addon may reset its main addon's database), and a `.toc` never replaces the `.wowluarc.json` above it.
-
-The one exception is [`library`](#library), which is inherited downward.
-:::

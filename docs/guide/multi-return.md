@@ -1,6 +1,6 @@
 # Multi-Return Functions
 
-Lua functions can return multiple values, and WoW addon code uses this constantly: `pcall` returns `ok, result`, lookup functions return `value, error`, iterators return `key, value`. wowlua-ls has first-class support for typing multi-return functions, including correlated narrowing across return positions.
+Lua functions can return multiple values, and WoW addon code uses this constantly: `pcall` returns `ok, result`, lookup functions return `value, error`. wowlua-ls can type the combinations a function returns, so checking one value narrows the others.
 
 ## Tuple-union returns
 
@@ -24,14 +24,12 @@ But it also knows the cases are correlated: when you narrow one position, the in
 
 ### Labels
 
-Names in the first tuple become labels for all cases:
+Names in the first tuple become labels for all cases, shown in hover and signature help. A case can continue on its own `---|` line:
 
 ```lua
 ---@return (string name, number level)
 ---      | (nil, nil)
 ```
-
-Position 0 is labeled `name`, position 1 is labeled `level`. Labels show in hover and signature help.
 
 ### Per-case descriptions
 
@@ -43,17 +41,6 @@ Add trailing text after `)` to describe each case:
 ```
 
 The `@` prefix on the description is optional. Descriptions show in hover next to each case.
-
-### Continuation lines
-
-Use `---|` to continue a tuple-union across lines:
-
-```lua
----@return (number uuid, ...any)
----      | (nil)
-```
-
-Single-position tuples like `(nil)` are allowed on continuation lines.
 
 ### Mismatched arity
 
@@ -88,14 +75,7 @@ local uuid, a, b, c = getStuff()
 -- uuid: number, a: any, b: any, c: any
 ```
 
-Variadic returns combine with tuple-union cases:
-
-```lua
----@return (number uuid, ...any)
----      | (nil)
-```
-
-After narrowing past the nil case, the vararg tail fills all remaining positions.
+`...T` also works inside tuple-union cases, as in the [mismatched arity](#mismatched-arity) example above.
 
 ## Number-literal cases
 
@@ -107,9 +87,8 @@ A tuple-union case can use a number literal (`0`, `-1`, `0xFF`) as a sentinel:
 function GetStats() end
 ```
 
-The literal keeps its spelling on hover (the slot-0 union `number | 0` collapses
-to `number`), and it participates in correlated narrowing. A numeric comparison
-against the literal eliminates the case it discriminates:
+The literal takes part in correlated narrowing: a numeric comparison against it
+eliminates the case it discriminates:
 
 ```lua
 local total, topAddon, elapsed = GetStats()
@@ -119,9 +98,6 @@ if total > 1 then
     -- topAddon: string   elapsed: number
 end
 ```
-
-Number literals decay to plain `number` under arithmetic - they only model
-distinct values for case discrimination, not numeric ranges.
 
 ## The `grouped-return-mismatch` diagnostic
 
@@ -185,21 +161,12 @@ into
 ---@return (boolean success, number? numInvalidItems, number? numChangedOperations)
 ```
 
-The action only appears when there are two or more contiguous `@return` lines. Per-position
-trailing prose descriptions are dropped, since the tuple shorthand carries only a type and
-an optional name per position.
+Per-position trailing descriptions are dropped, since the tuple shorthand carries only a type
+and an optional name per position.
 
-## Legacy syntax
+## Separate `@return` lines
 
-The legacy multi-line `@return` syntax still works:
-
-```lua
----@return string name
----@return number level
-function getInfo() end
-```
-
-Don't mix legacy `@return` lines with tuple-union syntax on the same function. The LS will emit `malformed-annotation`.
+A function's returns can also be written one `@return` line each, as in LuaLS, but not alongside tuple-union syntax on the same function: mixing the two is reported as `malformed-annotation`.
 
 ## Comma-separated returns
 
@@ -213,6 +180,3 @@ function getInfo() end
 ---@return string, boolean   -- names are optional
 function parse() end
 ```
-
-A comma inside a return's free-text *description* is not a separator, so
-`---@return number red Red color, from 0 to 1` stays a single return.

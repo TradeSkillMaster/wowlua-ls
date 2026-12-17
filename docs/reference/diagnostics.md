@@ -7,7 +7,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | Code | Description |
 |---|---|
 | `syntax` | Lua syntax error: code that doesn't parse |
-| `safety-limit` | Analysis of the file hit an internal limit and stopped early, so some types and diagnostics may be missing. Reported at the top of the file — except for code too deeply nested or chained to analyze (an expression chain of about 10,000 operations, like `a + b + …` or `t.a.b…`, or nesting several hundred levels deep, deeper than Lua itself loads), which is reported where it starts and left unanalyzed from there |
+| `safety-limit` | Analysis of the file hit an internal limit and stopped early, so some types and diagnostics may be missing. Reported at the top of the file, or, for an expression chain too long to analyze, where it starts (see [the guide](/guide/diagnostics#safety-limit)) |
 
 ## Warning severity
 
@@ -47,7 +47,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `doc-field-no-class` | `@field` on a non-`@class` table |
 | `doc-func-no-function` | Function-level annotation (`@param`, `@return`, etc.) not attached to a function definition |
 | `circle-doc-class` | Circular `@class` inheritance chains |
-| `malformed-annotation` | Unknown or incomplete `---@` annotations, and types nested more than 64 levels deep (read as `any` past that depth) |
+| `malformed-annotation` | Unknown or incomplete `---@` annotations |
 | `builds-field-not-self` | `@builds-field` method uses `@return ClassName` instead of `@return self` |
 | `unknown-diag-code` | Unknown code in `@diagnostic` directives |
 | `unknown-cast-variable` | `@cast` of a variable that isn't in scope |
@@ -102,7 +102,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 
 ### `missing-param-annotation` / `missing-return-annotation`
 
-Flag functions that lack `@param` / `@return` documentation. Both are off by default. Enable them when you want every public function fully documented:
+Flag functions that lack `@param` / `@return` documentation. Enable them when you want every public function fully documented:
 
 ```json
 {
@@ -114,7 +114,7 @@ Flag functions that lack `@param` / `@return` documentation. Both are off by def
 
 `missing-param-annotation` fires once per source parameter without a matching `@param` (the implicit `self` of a colon method and the conventional `_` throwaway are skipped). `missing-return-annotation` fires once on a function whose body returns a value but has no `@return`.
 
-**Scope: only functions reachable beyond their file are checked.** Checked:
+**Only functions reachable beyond their file are checked.** Checked:
 
 - ✅ Global functions: `function GlobalFn() end`
 - ✅ Methods/fields on a global table: `function GlobalApi.Run() end`
@@ -129,9 +129,7 @@ Skipped:
 - ❌ Bare `function foo()` that reassigns a forward-declared `local foo`
 - ❌ **Methods on a file-private local table** (`local cache = {}; function cache.get() end`) that never escapes the file
 
-The escape test for table methods reuses the workspace global scan: a method is "reachable" exactly when the language server registers it as a cross-file symbol, so this stays consistent with go-to-definition and find-references.
-
-This differs from `incomplete-signature-doc`, which fires only when a signature is *partially* annotated (and regardless of where the function lives). `missing-*-annotation` fires even on a completely undocumented function, but only for non-file-local ones. The two can be enabled together; a partially-annotated global will then report under both.
+This differs from `incomplete-signature-doc`, which fires only when a signature is *partially* annotated (and regardless of where the function lives). `missing-*-annotation` fires even on a completely undocumented function, but only for non-file-local ones. With both enabled, a partially-annotated global reports under both.
 
 ### `redundant-condition`
 
@@ -142,14 +140,14 @@ Flags `if`/`elseif`/`while`/`repeat...until` conditions that are provably always
 - **Type-incompatible equality**: `==`/`~=` between values whose types can never match at runtime (e.g. `num == "hello"`, `nonNilVar == nil`).
 - **Literal-union miss**: `x == "c"` where `x` is typed as `"a"|"b"` and `"c"` is not a member.
 - **Two-literal comparison**: both sides are concrete literals (e.g. `1 == 2`, `"a" == "a"`, `3 < 2`).
-- **Self-comparison**: `x < x` or `x > x` (always false; NaN-safe). `<=`/`>=`/`==`/`~=` self-comparisons are excluded because NaN breaks them.
+- **Self-comparison**: `x < x` or `x > x` (always false). `<=`/`>=`/`==`/`~=` self-comparisons are left alone, since NaN breaks them.
 - **Redundant `type()` guard**: `type(x) == "number"` where `x` is already known to be a `number` (always true) or can never be a `number` (always false).
 
-Loop idioms (`while true`, `repeat...until false`) are not flagged. Conditions referencing variables reassigned inside loops are suppressed to avoid false positives.
+Loop idioms (`while true`, `repeat...until false`) are not flagged, and neither are conditions referencing variables reassigned inside loops.
 
 ### `unused-function`
 
-Flags function definitions that are never referenced anywhere in the workspace. Covers top-level global functions, methods defined on tables (e.g. `function NS.Method()`), and `local` functions. An unused `local function f()` reports `unused-function`, not `unused-local`.
+Flags function definitions that are never referenced anywhere in the workspace. Covers top-level global functions, methods defined on tables (e.g. `function NS.Method()`), and `local` functions (an unused `local function f()` reports `unused-function`, not `unused-local`).
 
 **What counts as "used":**
 
@@ -161,11 +159,7 @@ Flags function definitions that are never referenced anywhere in the workspace. 
 
 - Functions whose name starts with `_` (convention for intentionally unused)
 - Functions defined in library files (directories marked with `library` in `.wowluarc.json`)
-- Interface methods: if 2+ distinct tables define a method taking `self` (`function T:Method()` or `function T.Method(self)`) with the same name, those methods are treated as a framework callback pattern (duck-typing dispatch). This also covers a method and its override in a subclass. Static functions such as `function Module.Reset()` are always checked and don't count toward the 2.
-
-**Cross-file behavior:**
-
-This diagnostic requires a multi-file workspace scan. It compares definitions from all files against references from all files. In single-file mode (e.g. `evaluate`), only per-file unused functions are detected.
+- Interface methods: if 2+ distinct tables define a method taking `self` (`function T:Method()` or `function T.Method(self)`) with the same name, those methods are treated as callbacks a framework calls. This also covers a method and its override in a subclass. Static functions such as `function Module.Reset()` are always checked and don't count toward the 2.
 
 ## TOC file diagnostics
 
@@ -188,8 +182,6 @@ These diagnostics apply to `.toc` files only. See the [TOC Files guide](/guide/t
 | `param-type-mismatch` | `type-mismatch` |
 | `return-type-mismatch` | `return-mismatch` |
 
-Diagnostic codes that LuaLS defines but wowlua_ls has no equivalent for (e.g.
-`lowercase-global`, `cast-type-mismatch`, `unused-label`) are accepted silently
-in `---@diagnostic` directives - they suppress nothing here, but won't trip
-`unknown-diag-code`, so a project that also runs LuaLS can keep its suppressions
-without noise.
+LuaLS codes with no equivalent here (e.g. `lowercase-global`, `cast-type-mismatch`,
+`unused-label`) are accepted in `---@diagnostic` directives without an
+`unknown-diag-code` warning. They suppress nothing.

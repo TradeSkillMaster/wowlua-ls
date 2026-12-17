@@ -85,7 +85,7 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 | Annotation | Description |
 |---|---|
 | `@secret-guard param kind` | Guard function: its boolean result proves `param` (`...` for varargs) secret or not. `kind` is `is-secret`, `accessible`, or `any-secret`. A function whose body is a single `return` of a guard call on its parameter (`return issecretvalue(value)`) is one without it, for callers in the same file. |
-| `@secret-args none\|tainted\|untainted [param...]` | Secret arguments: `none` never accepted, `untainted` accepted only from Blizzard code — both reported in addon code ([`secret-argument`](/reference/diagnostics)); `tainted` accepted from addon code, and the results carry the arguments' secrecy. With parameter names (`...` for the varargs), the policy applies to those parameters only; the Lua library uses this for its number-typed parameters. Leave the annotation off a function that accepts secrets and returns ordinary values. |
+| `@secret-args none\|tainted\|untainted [param...]` | Secret arguments: `none` never accepted, `untainted` accepted only from Blizzard code — both reported in addon code ([`secret-argument`](/reference/diagnostics)); `tainted` accepted from addon code, and the results carry the arguments' secrecy. With parameter names (`...` for the varargs), the policy applies to those parameters only. Leave the annotation off a function that accepts secrets and returns ordinary values. |
 | `@secret-unless param value...` | A call passing one of these string literals for `param` returns ordinary values (`@secret-unless unit player pet`). |
 | `@secret-when Predicate [description]` | The restriction under which results (or an `@event`'s payload) may be secret. Shown in hover; secret results are still typed in `@return`. On a `@class`, the restriction under which its `secret<T>` fields hold secrets. A [context guard](/guide/secrets#guarding-by-context) that clears every predicate of a call or class makes its results or fields ordinary. |
 | `@secret-clears Predicate[,Predicate...] [binding...] [== Value]` | Context guard: a `false` result (or one equal to `Value`) clears the listed predicates in the code it guards. Each binding is a parameter of the guard, optionally followed by `=` and the names the cleared APIs give that same value (`unit=unit,unitToken`): a later call is cleared only where its argument for one of those parameters is the same local, field, or literal. `*` in place of the predicates clears every secret in that code and takes no bindings. |
@@ -99,11 +99,11 @@ Retail only. A value that may be secret is typed `secret<T>` (see [Type syntax](
 | Annotation | Description |
 |---|---|
 | `@alias Name type` | Type alias. Supports parameters: `@alias Name<K,V> V[]`, including constrained parameters: `@alias Box<T: Frame> { value: T }`. Use `@alias (opaque) Name type` for a nominally distinct type, and `@alias (case-insensitive) Name type` for string literals compared without regard to case (see below). |
-| `@alias Name` + `---\|` lines | Multi-line alias: each `---\| "value"` line adds a member, optionally followed by a `# description`. A `---\|>` line (LuaLS's default-value marker) is a member like the others. Redeclaring an existing alias (a built-in one or another file's) with only literal members adds them to it, e.g. your own widget names to `AceGUIWidgetType`. |
+| `@alias Name` + `---\|` lines | Multi-line alias: each `---\| "value"` line adds a member, optionally followed by a `# description`. Redeclaring an existing alias (a built-in one or another file's) with only literal members adds them to it, e.g. your own widget names to `AceGUIWidgetType`. |
 | `@deprecated [message]` | Mark a function/method as deprecated. Call sites are struck through and get a [`deprecated`](/reference/diagnostics) warning; the name shows a deprecation notice in hover and completion. Optional trailing text (e.g. the replacement API) is shown in the hover notice and appended to the warning. |
 | `@nodiscard` | Warn if return value is ignored. |
 | `@noreturn` | Calls to the function never return (it always raises an error). A call to it ends its block like `return` does: an `if` branch ending in one narrows the code after the `if`, and a function ending in one doesn't get [`missing-return`](/reference/diagnostics). For the narrowing, a file-local helper must be defined above the `if`. `error` has this tag. [Guide](/guide/nil-safety#early-exit-if-not-x-then-return-end) |
-| `@meta` | Declaration-only file. Suppresses runtime/behavior diagnostics, but annotation-integrity checks still fire: a malformed, misplaced, or dangling annotation is a real error even in a stub. This covers undefined type/class references ([`undefined-doc-name`](/reference/diagnostics), [`undefined-doc-class`](/reference/diagnostics)), malformed annotations, `@field`/`@param` not attached to a `@class`/function ([`doc-field-no-class`](/reference/diagnostics), [`doc-func-no-function`](/reference/diagnostics)), invalid `@diagnostic` codes, and `nil` table-key types. An annotated declaration here can also [override a built-in stub](#meta-and-overriding-built-in-stubs) of the same name. |
+| `@meta` | Declaration-only file. Suppresses runtime/behavior diagnostics, but the annotations are still checked: undefined type/class references ([`undefined-doc-name`](/reference/diagnostics), [`undefined-doc-class`](/reference/diagnostics)), malformed annotations, `@field`/`@param` not attached to a `@class`/function ([`doc-field-no-class`](/reference/diagnostics), [`doc-func-no-function`](/reference/diagnostics)), invalid `@diagnostic` codes, and `nil` table-key types are reported. An annotated declaration here can also [override a built-in stub](#meta-and-overriding-built-in-stubs) of the same name. |
 | `@diagnostic disable: code[, code...]` | Suppress diagnostics from this line on; `enable` turns them back on. `disable-line` covers the same line and `disable-next-line` the line below. Without codes, applies to every diagnostic. [Guide](/guide/diagnostics#suppressing-diagnostics) |
 | `@see symbol` | Cross-reference shown in hover. |
 | `@constructor` | Above a method: marks it as the class constructor. Fields it assigns to `self` don't trigger [`inject-field`](/reference/diagnostics), and calling the class table (`MyClass(...)`) checks the arguments against its parameters. |
@@ -118,16 +118,13 @@ The LuaLS tags `@operator`, `@vararg`, `@package`, `@public`, `@async`, `@module
 
 ### `@creates-global N`
 
-Some functions create a global as a side effect of being called - for example
-World of Warcraft's `CreateFrame("Frame", "MyFrame")` defines `_G.MyFrame`. Mark
-such a function so that reading the created name in another file does not produce
-a false [`undefined-global`](/reference/diagnostics) diagnostic:
+Some functions create a global as a side effect of being called: World of
+Warcraft's `CreateFrame("Frame", "MyFrame")` defines `_G.MyFrame`. `N` (1-based)
+is the parameter whose **string-literal** argument names the created global, so
+reading that name in another file doesn't produce a false
+[`undefined-global`](/reference/diagnostics).
 
-- `N` (1-based) is the parameter whose **string-literal** argument names the
-  created global.
-
-The created global's **type is the call's actual return type**; you don't
-specify it. This means a call carrying a template/mixin gets the full type: a
+The created global's type is the call's return type: a
 `CreateFrame("Frame", "MyFrame", parent, "MyTemplate")` global is typed
 `Frame & MyTemplate`, not a bare `Frame`.
 
@@ -144,8 +141,7 @@ function CreateFrame(frameType, name, ...) end
 function CreateFont(name) end
 ```
 
-Only string-literal arguments are detected; dynamic names (e.g.
-`CreateFrame("Frame", varName)`) are not registered.
+A name passed in a variable (`CreateFrame("Frame", varName)`) is not registered.
 
 ::: info
 Currently, only functions defined in API stubs are detected as `@creates-global`
@@ -175,9 +171,9 @@ function CallbackRegistryMixin:GenerateCallbackEvents(events) end
 
 The receiver must be a single-name class (e.g. `ScrollBoxListMixin`, not a dotted
 chain). Each array entry contributes one `string` member: string literals use
-their value, and field references (`SomeEvents.OnFoo`) use the leaf name `OnFoo`,
-matching the value-equals-name convention. Accessing an event that isn't in the
-array still resolves leniently: the synthesized table is not closed.
+their value, and field references (`SomeEvents.OnFoo`) use the leaf name `OnFoo`.
+Accessing an event that isn't in the array still resolves leniently: the
+synthesized table is not closed.
 
 ```lua
 ScrollBoxListMixin:GenerateCallbackEvents({
@@ -213,12 +209,9 @@ array resolved across files), the language server then:
 function CallbackRegistryMixin:RegisterCallback(event, func, owner, ...) end
 ```
 
-The registry receiver is matched by name (a global, a class, or an
-`addonTable.X` namespace field; the addon-namespace alias is normalized so the
-declaration and the call sites agree across files, and scoped by addon so separate
-addons in one workspace don't share an event set). When a registry's event set
-can't be fully determined, validation is suppressed for it so no false positives
-are reported.
+The registry can be a global, a class, or an `addonTable.X` namespace field. When
+a registry's event set can't be fully determined, event names passed to it aren't
+checked.
 
 ### `@returns-enum`
 
@@ -260,12 +253,10 @@ built-in stubs annotate `EnumUtil.MakeEnum`.
 
 ### `@meta` and overriding built-in stubs
 
-A `@meta` file is a declaration-only stub — the workspace analogue of the
-built-in WoW API stubs. Besides suppressing runtime diagnostics, a `@meta` file
-can **override** a built-in stub: an annotated method declared in a `@meta` file
-that reuses a built-in class + method name replaces the stub's signature, so
-hover, signature help, and completion use your declaration. Go-to-definition
-still offers both sites (your override and the original stub).
+An annotated method declared in a `@meta` file that reuses a built-in class +
+method name replaces the stub's signature, so hover, signature help, and
+completion use your declaration. Go-to-definition still offers both sites (your
+override and the original stub).
 
 This is how you correct or refine a bundled library annotation. For example, to
 give `AceDB-3.0:New` your own signature, put it in a `types.lua`:
@@ -285,11 +276,9 @@ Rules:
 
 - **`@meta` only.** An annotated method in an ordinary (non-`@meta`) workspace
   file does **not** override a stub — it merges additively, keeping the stub's
-  type. This keeps normal addon code that happens to reuse a built-in method name
-  from silently clobbering the stub, and leaves a vendored *copy* of a library's
-  real source (which is not `@meta`) additive.
+  type.
 - **Annotated only.** A bare (unannotated) method in a `@meta` file leaves the
-  richer stub in place — a typeless declaration never downgrades a typed stub.
+  stub in place.
 - A colliding `@class` field (`---@field New fun(...)`) overrides the same way.
 
 ## Opaque aliases
@@ -388,9 +377,9 @@ The built-in WoW types the game resolves without regard to case are declared thi
 
 ### `keyof T`
 
-`keyof self` / `keyof ClassName` is a first-class type: a string that must be one
-of the target's field/method names. `self` resolves to the call receiver at each
-call site. On such an argument the language server:
+`keyof self` / `keyof ClassName` is a string that must be one of the target's
+field/method names. `self` resolves to the call receiver at each call site. On
+such an argument the language server:
 
 - **completes** the receiver's member names inside the string,
 - **go-to-definition** and **hover** jump to / show the named member, and

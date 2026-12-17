@@ -1,6 +1,6 @@
 # Custom Type Guards
 
-wowlua-ls narrows types automatically for built-in patterns like `if x then`, `type(x) == "string"`, and `assert()`. But WoW addons often have their own type-checking functions. Utility functions that return a condition work as guards without annotations, and the `@type-narrows` annotation covers checks the LS can't see from a function's body.
+wowlua-ls narrows types for built-in patterns like `if x then`, `type(x) == "string"`, and `assert()`. Your own checking functions can narrow too: one that returns a condition works as a guard without annotations, and the `@type-narrows` annotation covers checks the LS can't see from a function's body.
 
 ## Guard functions {#guard-functions}
 
@@ -21,7 +21,7 @@ function TableFrame:Update()
 end
 ```
 
-The condition can test a parameter or a field chain below one (`self.a.b`) with `~= nil` / `== nil`, truthiness, or `type(x) == "table"`, combined with `not`, `and`, and `or`. The call narrows everywhere the condition would, including the code its `false` result reaches:
+The condition can test a parameter or a field chain below one (`self.a.b`) with `~= nil` / `== nil`, truthiness, or `type(x) == "table"`, combined with `not`, `and`, and `or`. Like the condition, the call narrows on a `false` result too:
 
 ```lua
 ---@param v any
@@ -91,8 +91,8 @@ end
 
 The `classname` argument can be either a string literal (e.g. `"ScrollFrame"`) or
 a single-name identifier that matches a known `@class` (e.g. `ScrollFrame`, the
-class table itself). Dotted names like `MyLib.Dog` are not supported. This matches
-idiomatic class-library patterns like `obj:isA(Class)`.
+class table itself, as in `obj:isA(Class)`). Dotted names like `MyLib.Dog` are not
+supported.
 
 ## Method-style form
 
@@ -122,7 +122,7 @@ end
 
 ## Return-value class guard (`@returns-class-name`) {#returns-class-name}
 
-Some methods return a *string naming the receiver's runtime class* rather than a boolean. WoW's `FrameScriptObject:GetObjectType()` is the canonical example. It returns `"Button"`, `"FontString"`, etc. Mark such a method with `@returns-class-name` and comparing its result to a class-name literal narrows the receiver:
+Some methods return a *string naming the receiver's runtime class* rather than a boolean, like WoW's `FrameScriptObject:GetObjectType()`, which returns `"Button"`, `"FontString"`, etc. Mark such a method with `@returns-class-name` and comparing its result to a class-name literal narrows the receiver:
 
 ```lua
 ---@returns-class-name
@@ -139,7 +139,7 @@ function example(region)
 end
 ```
 
-The receiver is narrowed in the then-branch of `==` (and the `~=` early-exit / `assert` complements), in either operand order (`"FontString" == region:GetObjectType()` works too). Comparing against a non-literal or an unknown class name narrows nothing. This is the equality-comparison counterpart to `@type-narrows` on a boolean guard like `IsObjectType`.
+The receiver is narrowed in the then-branch of `==`, after a `~=` early exit, and by `assert`. Comparing against a non-literal or an unknown class name narrows nothing.
 
 ## Where narrowing applies
 
@@ -155,7 +155,7 @@ The narrowed value can be a field as well as a local: `if self.pet:IsDog() then`
 
 ## In-place argument narrowing (`@narrows-arg`) {#narrows-arg}
 
-`@narrows-arg N` narrows the Nth argument's type to the function's return type when the call is a bare statement (not assigned to a variable). This is useful for functions that mutate a value in-place, like WoW's `Mixin()`:
+`@narrows-arg N` narrows the Nth argument's type to the function's return type when the call is a bare statement (not assigned to a variable). This is for functions that mutate a value in place, like WoW's `Mixin()`:
 
 ```lua
 ---@generic T, ...M
@@ -166,7 +166,7 @@ The narrowed value can be a field as well as a local: `if self.pet:IsDog() then`
 function Mixin(object, ...) end
 ```
 
-When you call `Mixin` without capturing the return value, the first argument's type is narrowed:
+A bare `Mixin` call narrows its first argument:
 
 ```lua
 ---@type Frame
@@ -178,7 +178,7 @@ Mixin(frame, DraggableMixin)
 frame:StartDragging() -- no warning
 ```
 
-The index is 1-based and refers to call-site argument position (not counting `self`). Only bare function call statements trigger the narrowing - assignments like `local x = Mixin(f, M)` use the return type instead.
+The index is 1-based and refers to call-site argument position (not counting `self`).
 
 The callee can be any expression that resolves to such a function: a method of a library object, a local alias (`local Mixin = Mixin`), a namespace field. The built-in stubs declare the Ace3 libraries' `Embed` this way, so embedding a library into a table gives it the library's methods:
 
@@ -209,7 +209,7 @@ function MyPanelMixin:Refresh()
 end
 ```
 
-The field's type becomes `Frame & SplitterMixin`, so the mixin's methods resolve on every read of `self.Splitter`, including from other methods of the same table. The same works for a field on a plain local table (`obj.x = ...; Mixin(obj.x, M)`).
+The field's type becomes `Frame & SplitterMixin` on every read of `self.Splitter`. The same works for a field on a plain local table (`obj.x = ...; Mixin(obj.x, M)`).
 
 ## Literal boolean discrimination
 
@@ -234,14 +234,14 @@ function handle(row)
 end
 ```
 
-No `@type-narrows` needed - the literal boolean return types are enough. Requirements:
+Requirements:
 - All union members must define the method
 - Every return must be literal `true` or literal `false` (not generic `boolean`)
 - At least one of each
 
 ## Field presence narrowing
 
-When a variable is typed as a union of classes, checking a field's truthiness narrows the variable to only the union members where that field is **required** (non-optional). This lets you model mutually exclusive fields without boilerplate:
+When a variable is typed as a union of classes, checking a field's truthiness narrows the variable to only the union members where that field is **required** (non-optional). This lets you model mutually exclusive fields:
 
 ```lua
 ---@class ScrollTable.ColInfo.WithTitle
@@ -266,7 +266,7 @@ function setupColumn(col)
 end
 ```
 
-The LS splits the union: members where the checked field is required go to the then-branch; members where it's absent or optional go to the else-branch.
+The LS splits the union: members where the checked field is required go to the then-branch; members where it's absent or optional go to the else-branch. If every member has the field as required, nothing narrows.
 
 This works everywhere narrowing applies:
 
@@ -285,9 +285,3 @@ function example(col)
     col -- WithTitle
 end
 ```
-
-**Rules:**
-- A field is "required" if it exists on the class and is non-optional (no `?` suffix)
-- A field is "absent or optional" if the class doesn't define it, or defines it with `?`
-- If all union members have the field as required, no narrowing occurs (can't discriminate)
-- Works with unions of 2+ members - narrows to whichever subset has the field

@@ -1,6 +1,6 @@
 # CLI Tools
 
-wowlua-ls includes command-line tools for linting and documentation generation outside an editor, useful for CI pipelines and batch analysis.
+wowlua-ls includes command-line tools for linting and documentation generation outside an editor.
 
 ## `check`: Lint a project
 
@@ -28,17 +28,6 @@ Exit code is `1` if any reported diagnostic is found (hidden hints don't count),
   run: wowlua_ls check . --severity warning
 ```
 
-## `dump-stubs`: Dump global stub types
-
-Output every global name from the precomputed stubs and its resolved type, one per line (tab-separated). Useful for diffing before and after stub regeneration:
-
-```bash
-wowlua_ls dump-stubs > before.txt
-# ... regenerate stubs ...
-wowlua_ls dump-stubs > after.txt
-diff before.txt after.txt
-```
-
 ## `profile`: Measure analysis time
 
 Time each startup phase (stub loading, workspace scan, per-file analysis) on an addon directory and list the ten slowest files. Useful for tracking down a file that makes the language server slow:
@@ -55,7 +44,7 @@ Generate markdown API documentation snippets from annotated Lua source:
 wowlua_ls doc path/to/addon --out-dir docs/api
 ```
 
-This scans the project for `@class` definitions and produces one `.md` snippet per class plus an `index.md` in the output directory. Classes from WoW API stubs are excluded. Only classes defined within the scanned directory are included.
+This scans the project for `@class` definitions and produces one `.md` snippet per class plus an `index.md` in the output directory. Only classes defined within the scanned directory are included.
 
 To document only specific classes, pass `--class` (repeatable). Named classes are included even when they come from the WoW API stubs:
 
@@ -75,7 +64,7 @@ Overview of what ReactiveState does, with examples...
 <!--@include: ./api/ReactiveState.md-->
 ```
 
-The included content starts at `## Fields` / `## Methods` level, so it integrates naturally under your page's `# Title`.
+The included content starts at `## Fields` / `## Methods` level.
 
 ### CI example
 
@@ -91,8 +80,8 @@ The included content starts at `## Fields` / `## Methods` level, so it integrate
 wowlua_ls --version
 ```
 
-Prints the release the binary was built from, or `0.0.0` for a build from source. The language server reports the same version to your editor: it logs `Starting wowlua_ls <version>` at startup and returns it as `serverInfo` in its `initialize` response.
+Prints the release the binary was built from, or `0.0.0` for a build from source. The language server logs the same version at startup: `Starting wowlua_ls <version>`.
 
 ## Contributor tools
 
-The remaining subcommands are for working on wowlua-ls itself: `evaluate` and `test-query` (see [Debugging tools](/guide/testing#debugging-tools)), `dump-types` (see [Hover regression testing](/guide/development#hover-regression-testing)), `crossfile-types` (see [Cross-file type consistency](/guide/development#cross-file-type-consistency)), and `regenerate-stubs` (see [Stub Generation](/guide/stub-generation)).
+The remaining subcommands are for working on wowlua-ls itself: `evaluate` and `test-query` (see [Debugging tools](/guide/testing#debugging-tools)), `dump-types` (see [Hover regression testing](/guide/development#hover-regression-testing)), `crossfile-types` (see [Cross-file type consistency](/guide/development#cross-file-type-consistency)), and the stub tools `regenerate-stubs` and `dump-stubs` (see [Stub Generation](/guide/stub-generation)).

@@ -12,7 +12,7 @@ local name = UnitName("target")         -- secret<string>
 local myName = UnitName("player")       -- string: the player's identity is never secret
 ```
 
-Secrecy follows the value: storing it in a local or a table field, returning it from a function, and concatenating it all keep the `secret<T>`. There is no separate "always secret" type: every secret-producing API depends on game state, so `secret<T>` is the only secrecy there is (a hand-written `T|secret<T>` means the same thing).
+Secrecy follows the value: storing it in a local or a table field, returning it from a function, and concatenating it all keep the `secret<T>`.
 
 Hovering an API shows a **Secrecy** section with Blizzard's documentation of when it returns secrets:
 
@@ -51,7 +51,7 @@ Other APIs that accept secrets from addon code (`string.format`, formatters, cur
 
 Most of the API accepts secret values only from Blizzard's own code: calling one from an addon raises `Secret values are only allowed during untainted execution for this argument`. The builtins that exist to work with secrets — `issecretvalue`, `canaccessvalue`, `canaccessallvalues`, `hasanysecretvalues`, `issecrettable`, `canaccesstable`, `secretwrap`, `secretunwrap`, `scrub`, `scrubsecretvalues`, `mapvalues`, `dumpobject`, `securecallmethod`, `Mixin`, and `CreateFromMixins` — take them from anywhere.
 
-An operation that errors is reported once: its result is treated as an ordinary value, so later uses of it aren't flagged again. The same goes for a call that rejects a secret argument (`math.min(hp, 5)`). Later uses of a variable, or a field chain on one, that may be secret are folded into the report on an earlier use of the same kind that always runs before them — that error stops the code first, and one guard where the value is fetched covers every use — and the report says how many uses it stands for (`(and 3 more uses below)`). A use after a branch or loop the earlier one sits in, in another function, or of another kind keeps its own report, as does a new value assigned to the variable. Every report offers a quick fix that wraps the statement in a `canaccessvalue` guard.
+An operation that errors, or a call that rejects a secret argument (`math.min(hp, 5)`), is reported once: its result is treated as an ordinary value, so later uses of it aren't flagged again. Later uses of a possibly-secret variable or field chain are folded into the report on an earlier use of the same kind that always runs before them, and the report says how many uses it stands for (`(and 3 more uses below)`): one guard where the value is fetched covers them all. Every report offers a quick fix that wraps the statement in a `canaccessvalue` guard.
 
 ```lua
 local hp, maxHp = UnitHealth("target"), UnitHealthMax("target")
@@ -76,7 +76,7 @@ if issecretvalue(hp) then return end
 local low = hp < 1000          -- hp: number for the rest of the scope
 ```
 
-Narrowing works with `not`, `elseif`, `and` / `or`, `assert`, early exits, field chains (`self.health`), local aliases, and a boolean holding the guard's result (`local ok = canaccessvalue(hp)`), until that variable is written again. A variable written inside a branch isn't trusted after it, since the other branch may have written something else. For addons that also load on older clients, it sees through the existence check `if issecretvalue and issecretvalue(hp) then`, the `local issecret = issecretvalue or function() return false end` polyfill, and a flavor guard that holds wherever secrets exist: past `if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE and issecretvalue(hp) then return end`, `hp` is readable on every flavor.
+Narrowing works with `not`, `elseif`, `and` / `or`, `assert`, early exits, field chains (`self.health`), local aliases, and a boolean holding the guard's result (`local ok = canaccessvalue(hp)`), until that variable is written again. For addons that also load on older clients, it sees through the existence check `if issecretvalue and issecretvalue(hp) then`, the `local issecret = issecretvalue or function() return false end` polyfill, and a flavor guard that holds wherever secrets exist: past `if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE and issecretvalue(hp) then return end`, `hp` is readable on every flavor.
 
 The fields of an API structure are secret together: one field proven readable proves the structure's others readable too.
 
@@ -87,8 +87,6 @@ if aura.spellId == SPELL_ID then        -- aura.spellId: number
     print(aura.applications + 1)
 end
 ```
-
-A field that is never secret (`aura.auraInstanceID`) proves nothing about the others, and a value assigned to the variable afterwards is a new structure.
 
 ### Custom guards
 
@@ -142,7 +140,7 @@ if not InCombatLockdown() then
 end
 ```
 
-Guards work in either branch of `if`/`elseif`/`else`, with `not`, on the right side of `and`/`or`, before early exits, in `assert` and `while`, through a boolean holding the result (`local secretAuras = C_Secrets.ShouldAurasBeSecret()`) until it is written again — a variable written inside a branch isn't trusted after it — and behind the `C_Secrets and C_Secrets.ShouldAurasBeSecret()` check older clients need. `C_RestrictedActions.GetAddOnRestrictionState(type) == Enum.AddOnRestrictionState.Inactive` counts as an inactive restriction (`Activating` counts as active). Write the restriction as `Enum.AddOnRestrictionType.Combat` or through a local alias of the enum.
+Guards work in either branch of `if`/`elseif`/`else`, with `not`, on the right side of `and`/`or`, before early exits, in `assert` and `while`, through a boolean holding the result (`local secretAuras = C_Secrets.ShouldAurasBeSecret()`) until it is written again, and behind the `C_Secrets and C_Secrets.ShouldAurasBeSecret()` check older clients need. `C_RestrictedActions.GetAddOnRestrictionState(type) == Enum.AddOnRestrictionState.Inactive` counts as an inactive restriction (`Activating` counts as active). Write the restriction as `Enum.AddOnRestrictionType.Combat` or through a local alias of the enum.
 
 A guard covers the code it guards in the same function: an API result fetched before the guard stays secret (fetch it inside), and a function defined inside the guard runs later, so its body isn't covered. Structure fields are the exception — they clear wherever they are *read*, however the structure was obtained. Guards about a unit, spell, power type, or slot clear only later calls passing the same local, field (`self.unit`), or literal for that value, wherever the API takes it; guards about a pair of units need both to match.
 
@@ -189,7 +187,7 @@ Mark your own context guards with [`@secret-clears`, `@secret-restriction-guard`
 
 The retail API stubs are generated from Blizzard's API documentation, which marks the functions, event payloads, and structure fields that may be secret, the conditions under which they are, and which callers each API accepts secret arguments from. A few details:
 
-- **Player exemptions.** Unit APIs whose restriction never applies to the player (`UnitName`, `UnitClass`, `UnitCastingInfo`, `UnitPowerMax`, …) return ordinary values for a literal `"player"` (and `"pet"` where documented). The stubs express this with `@secret-unless`.
+- **Player exemptions.** Unit APIs whose restriction never applies to the player (`UnitName`, `UnitClass`, `UnitCastingInfo`, `UnitPowerMax`, …) return ordinary values for a literal `"player"` (and `"pet"` where documented).
 - **Structures the documentation doesn't describe.** Blizzard's documentation returns `AuraData` without listing its fields, so their secrecy comes from warcraft.wiki.gg: every field may be secret except the ones it marks as never secret (`auraInstanceID`, `isHarmful`, `isHelpful`, …).
 - **Constant accessors.** Some object methods accept secret arguments without marking their object secret, and return secrets exactly when an argument is secret (`formatter:Format(secretSeconds)` is `secret<string>`, `curve:Evaluate(0.5)` is `number`).
 - **Preconditions.** Some APIs check a precondition first and return nothing (`UnitIsUnit` with units that can't be compared) or raise an error (the `C_UnitAuras` family without aura access) when it fails. Hover lists them, and the returns of the ones that return nothing are nilable. A guard that proves the precondition holds drops that `nil`: inside `if C_Secrets.CanCompareUnitTokens(a, b) then`, `UnitIsUnit(a, b)` returns a plain `secret<boolean>`.
@@ -201,7 +199,7 @@ The retail API stubs are generated from Blizzard's API documentation, which mark
 Secret values only exist on the retail client (retail and [Forever](/guide/flavor-filtering#world-of-warcraft-forever)), so the checks follow the same flavor signals as [flavor filtering](/guide/flavor-filtering):
 
 - **Declared flavors.** A `.wowluarc.json` `flavors` list, or the `.toc` files (`## Interface:` versions, `_Vanilla`/`_Classic` suffixes, `AllowLoadGameType`, and the files a listed `.xml` includes). A file that never loads on retail or Forever sees plain types, no **Secrecy** hover section, and no `secret-*` diagnostics. No flavor signal at all counts as retail.
-- **Guards.** Nothing is reported inside `if WOW_PROJECT_ID == WOW_PROJECT_CLASSIC then`, after an early exit like `if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT then return end` (the code above the exit is still checked), under a [`@flavor-narrows`](/guide/flavor-filtering#conditional-narrowing) guard or a boolean initialized from a `WOW_PROJECT_ID` comparison (`local isClassicEra = WOW_PROJECT_ID == WOW_PROJECT_CLASSIC`) or from a `@flavor-narrows` function, or on the right side of an `and` whose left side is such a guard (`if isClassicEra and hp > 0 then`). This works with or without a `flavors` declaration, and hover, inlay hints, completion, and signature help hide secrecy there too. A flag of your own that the LS can't trace to a `WOW_PROJECT_ID` comparison needs `@flavor-narrows` where it is tested; see [Boolean flavor guards](/guide/flavor-filtering#boolean-flavor-guards).
+- **Guards.** Nothing is reported inside `if WOW_PROJECT_ID == WOW_PROJECT_CLASSIC then`, after an early exit like `if WOW_PROJECT_ID == WOW_PROJECT_MAINLINE or WOW_PROJECT_ID == WOW_PROJECT_CAMELOT then return end`, under a [`@flavor-narrows`](/guide/flavor-filtering#conditional-narrowing) guard or a boolean initialized from a `WOW_PROJECT_ID` comparison (`local isClassicEra = WOW_PROJECT_ID == WOW_PROJECT_CLASSIC`) or from a `@flavor-narrows` function, or on the right side of an `and` whose left side is such a guard (`if isClassicEra and hp > 0 then`). This works with or without a `flavors` declaration, and hover, inlay hints, completion, and signature help hide secrecy there too. A flag of your own that the LS can't trace to a `WOW_PROJECT_ID` comparison needs `@flavor-narrows` where it is tested; see [Boolean flavor guards](/guide/flavor-filtering#boolean-flavor-guards).
 
 ## Testing
 
@@ -220,7 +218,5 @@ Every restriction can be forced from anywhere, so each report can be reproduced 
 
 ## Limitations
 
-- A guard helper is recognized without an annotation only when its body is a single `return` of a guard call on its parameter, the call is in the same file, and the helper is a method or table function or is defined above the call. Annotate any other with `@secret-guard` (or `@secret-clears` / `@secret-restriction-guard`).
 - A secret stored through a local or an expression (`ns.label = name .. "!"`) and read in another file loses its secrecy.
-- Widget getters (`GetText`, `GetValue`, …) are typed as plain values even after the widget was given a secret, so operations on their results aren't reported.
 - Secrecy that depends on runtime state (which spell is being cast, for instance) is reported as if the value were secret. Suppress a report you know is safe with `---@diagnostic disable-next-line: secret-comparison` (or the relevant code).

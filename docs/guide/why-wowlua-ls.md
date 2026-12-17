@@ -1,24 +1,16 @@
 # Why wowlua-ls
 
-WoW addon development has a tooling problem. Lua is dynamically typed, WoW's API is enormous, and the patterns the community uses (factory functions, builder chains, mixins, multi-return APIs) are exactly the patterns that generic Lua tooling struggles with.
+LuaLS is a good general-purpose Lua language server, but it wasn't built for WoW. wowlua-ls was built from scratch for WoW addon development. [Compared with LuaLS](#compared-with-luals) sums up the differences.
 
-LuaLS is a good general-purpose Lua language server. But it wasn't built for WoW, and it shows. wowlua-ls was built from scratch specifically for WoW addon development, and it's opinionated about what matters.
-
-::: tip The short version
-Most of what follows works **out of the box, no annotations required**: WoW API stubs, event payloads, XML frames, `.toc` files, mixins, and multi-flavor guards. It reads the same `---@` syntax as LuaLS, so most of your annotations carry over, but it isn't a drop-in replacement: [Coming from LuaLS](/guide/coming-from-luals) covers what to change. Skip straight to the [full comparison](#compared-with-luals).
-:::
-
-## WoW-native, not bolted on
+## WoW-native
 
 ### 9,000+ WoW API stubs, zero setup
 
 wowlua-ls ships with complete WoW API stubs: retail, classic, classic era, and WoW Forever. Every function, frame type, enum, and global variable is typed. Hover over `CreateFrame` and you get the full signature. Access a field on a `Frame` and get completion for every method.
 
-The stubs are precomputed and compressed into the binary. They load instantly at startup and are shared across all files - never re-parsed per file.
-
 ### Event handlers typed automatically
 
-Every WoW addon writes event handlers. wowlua-ls types them end-to-end (`self`, the event name, and the per-event payload) with no manual annotations needed in your code:
+wowlua-ls types event handlers end-to-end (`self`, the event name, and the per-event payload) with no manual annotations needed in your code:
 
 ```lua
 local f = CreateFrame("Frame")
@@ -34,9 +26,9 @@ f:SetScript("OnEvent", function(self, event, ...)
 end)
 ```
 
-This works for all 1,000+ WoW events. The `"OnEvent"` literal selects the overload that types the handler callback. Inside the handler, narrowing `event` to a specific string activates per-event payload typing on `...`.
+This works for all 1,000+ WoW events: once `event` is narrowed to a specific event name, `...` has that event's payload types.
 
-The same system works for `"OnUpdate"` (typed `elapsed: number`), `"OnClick"` (typed `button: string, down: boolean`), and all other script types, each with the correct parameters.
+The same goes for `"OnUpdate"` (typed `elapsed: number`), `"OnClick"` (typed `button: string, down: boolean`), and all other script types.
 
 For custom event systems, the `@event` annotation + `...params<EventType>` projection gives you the same experience. See the [Events guide](/guide/events).
 
@@ -52,7 +44,7 @@ wowlua-ls automatically scans your `.xml` files and understands WoW's XML frame 
 - **Intrinsic elements** (`intrinsic="true"`) define custom element types
 - **`KeyValue` elements** with type declarations (string, number, boolean) are typed
 
-No annotations needed. wowlua-ls reads the XML and infers the types.
+See the [XML Frame Scanning guide](/guide/xml-scanning).
 
 ### TOC file support
 
@@ -108,7 +100,7 @@ local f = CreateFrame("Button", nil, nil, "BackdropTemplate")
 -- All methods from both Button and BackdropTemplate are available
 ```
 
-## Smart type inference
+## Type inference
 
 ### Metatable inference
 
@@ -134,7 +126,7 @@ This extends to chained metatables (grandparent resolution), self-referential me
 
 ### Correlated narrowing
 
-Check one return value, and the LS narrows the rest. This is automatic - no annotations needed in most cases:
+Check one return value, and the LS narrows the rest:
 
 ```lua
 ---@return (string name, number level) | (nil, nil)
@@ -196,13 +188,13 @@ end
 
 Inserting values of different types gives a union element type. A list annotated with `---@type Item[]`, or created with initial elements (`{ a, b }`), keeps that element type, and inserts are checked against it.
 
-A list held in a field (`self.items = {}`, `ns.queue = {}`) is typed the same way by what's inserted or appended (`t[#t + 1] = v`) through the field, including one created where it's first added to (`self.items = self.items or {}`). A table that's also written with other keys through the field is used as a map rather than a list, and keeps no element type. Other files see these element types too: through a function returning the list, or through the field itself (`holder.items[1]`, `ns.queue[1]`). The element type comes from the files that create the list, so a value another file inserts isn't checked against it.
+A list held in a field (`self.items = {}`, `ns.queue = {}`) is typed the same way by what's inserted or appended (`t[#t + 1] = v`) through the field. A table that's also written with other keys through the field is used as a map rather than a list, and keeps no element type. Other files see these element types too: through a function returning the list, or through the field itself (`holder.items[1]`, `ns.queue[1]`).
 
-A field written a table of `[k] = v` entries (`Data.Names = { [101] = "first", [102] = "second" }`) is typed by its entries in every file when they share one type (`string[]` here) or are all tables (the union of their shapes). When the entries are of different kinds (a settings table like `{ [A] = false, [B] = 5 }`), a field other files read keeps no element type, so a value read back through a key isn't checked against the union of every entry.
+A field written a table of `[k] = v` entries (`Data.Names = { [101] = "first", [102] = "second" }`) is typed by its entries in every file when they share one type (`string[]` here) or are all tables (the union of their shapes).
 
-## Generics that actually work
+## Generics
 
-LuaLS supports basic `@generic` but struggles with more advanced patterns. wowlua-ls's generic system handles parameterized classes, constrained type parameters, backtick factory annotations, and function-type projections:
+wowlua-ls's generic system handles parameterized classes, constrained type parameters, backtick factory annotations, and function-type projections:
 
 ```lua
 ---@class Pool<T>
@@ -251,7 +243,7 @@ schema.level  -- number
 schema.guild  -- Guild!
 ```
 
-Every field is typed. Every access is checked. The type is named `PlayerState` and can be referenced in annotations elsewhere.
+The type is named `PlayerState` and can be referenced in annotations elsewhere. See the [Builder Pattern guide](/guide/builder-pattern).
 
 ## 80+ diagnostics
 
@@ -290,7 +282,7 @@ return { ---@type wowlua.plugin.Plugin
 }
 ```
 
-Plugins run in a sandboxed environment with access to file-level variables, field reads/writes, method calls, and event declarations, and no access to files, processes, or other plugins. They're CPU- and memory-limited and fault-tolerant: a crashing plugin is automatically disabled after repeated failures. See the [Diagnostic Plugins guide](/guide/plugins) for the API.
+Plugins run in a sandboxed environment with access to file-level variables, field reads/writes, method calls, and event declarations, and no access to files, processes, or other plugins. See the [Diagnostic Plugins guide](/guide/plugins) for the API.
 
 ## CI-ready CLI
 
@@ -301,11 +293,11 @@ wowlua_ls check path/to/addon
 wowlua_ls check path/to/addon --severity hint
 ```
 
-Exit code is `1` if it reports any diagnostics (hints count only with `--severity hint`). Drop it straight into your CI pipeline.
+Exit code is `1` if it reports any diagnostics (hints count only with `--severity hint`). See the [CLI guide](/guide/cli).
 
 ## It's fast
 
-wowlua-ls is written in Rust. Workspace scanning is parallel (via rayon). The WoW API stubs are precomputed and compressed, loaded once at startup, shared across all files, never re-parsed. Per-file analysis runs in three phases with a fixpoint resolution loop, so even complex cross-file type chains converge quickly.
+wowlua-ls is written in Rust. Workspace scanning is parallel, and the WoW API stubs are precomputed, loaded once at startup, and shared across all files.
 
 ## Compared with LuaLS
 
@@ -343,12 +335,3 @@ What you gain:
 | Backward param inference | No | Infers types from function body usage |
 | Inlay hints (6 categories) | Partial | Param names, variable/return/param types, for-loop vars, chained returns |
 | Code lens | Partial | Usages, implementations, overrides |
-
-## Philosophy
-
-wowlua-ls is opinionated. It believes:
-
-- **The LS should carry its weight.** You can always add annotations, but you shouldn't *have* to annotate things the LS can figure out on its own. Backward parameter inference, metatable resolution, and correlated return detection all exist so you can focus your annotations where they matter most.
-- **Nil is the most important type to track.** Most WoW addon bugs at runtime are nil errors. The narrowing system is deliberately thorough because catching nil bugs at edit time is the single highest-value thing a language server can do.
-- **WoW patterns deserve first-class support.** Mixins and templates, class factories, addon namespaces, metatable OOP, XML frame definitions, flavor guards - these aren't edge cases, they're how addons are built. The LS should understand them without workarounds.
-- **Diagnostics should be actionable.** Every warning should either point to a real bug or a real improvement. Noisy diagnostics get disabled. That's why several checks are off by default and the severity system is fully configurable.

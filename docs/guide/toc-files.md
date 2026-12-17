@@ -1,16 +1,12 @@
 # TOC File Support
 
-wowlua-ls provides full language server features for WoW `.toc` files: syntax highlighting, hover documentation, completions, go-to-definition, and diagnostics.
+wowlua-ls supports WoW `.toc` files as soon as you open one. No `.wowluarc.json` settings are required.
 
 ## What it does
 
-Every WoW addon has a `.toc` file that declares metadata (title, dependencies, saved variables) and lists the Lua/XML files to load. Editing these files without tooling means memorizing field names, manually checking file paths, and catching typos only at runtime.
-
-With TOC support enabled, you get:
-
 - **Syntax highlighting**: Header keys, values, comments, directives, and file paths are colorized
 - **Hover documentation**: Hover any standard field name to see what it does, or hover an Interface version to see which expansion it maps to
-- **Completions**: Type `## ` and get suggestions for all standard fields; type a value and get context-aware options (game types, boolean values, file paths). File paths continue with the separator you typed (`\` or `/`); before you've typed one, they use the one most of the TOC's file lines use, or `\`
+- **Completions**: Type `## ` and get suggestions for all standard fields; type a value and get context-aware options (game types, boolean values, file paths)
 - **Go-to-definition**: Click a file path to jump directly to that `.lua` or `.xml` file
 - **Diagnostics**: Catch common mistakes before you reload your addon
 
@@ -79,8 +75,7 @@ Additionally:
 
 TOC files support two kinds of bracketed tokens on file lines: **load conditions**
 that restrict when a file loads, and **path variables** that expand inline within
-the path. Conditions may appear before, after, or between path segments - the WoW
-client's documented form places them after the path:
+the path:
 
 ```
 Retail/FrameOverrides.lua [AllowLoadGameType mainline]
@@ -90,8 +85,6 @@ Localized.lua [AllowLoadGameType mainline] [AllowLoadTextLocale enUS]
 [Family]Shared/Utils.lua
 Locale/[TextLocale].lua
 ```
-
-The prefix form (`[AllowLoadGameType mainline] File.lua`) is also accepted.
 
 | Bracket | Kind | Description |
 |---|---|---|
@@ -103,15 +96,11 @@ The prefix form (`[AllowLoadGameType mainline] File.lua`) is also accepted.
 | `[Game]` | Path variable | Expands to the specific game subdirectory |
 | `[TextLocale]` | Path variable | Expands to the client text locale (e.g. `enUS`) |
 
-Game-type values may be separated by commas or plain whitespace — both forms
-appear in Blizzard's own TOC files. An `[ExcludeLoadGameType ...]` removes a
-[flavor](./flavor-filtering.md) once every game type in it is listed, so
-`[ExcludeLoadGameType vanilla tbc wrath]` still counts as loading on Cataclysm
-and Mists.
+An `[ExcludeLoadGameType ...]` removes a [flavor](./flavor-filtering.md) once
+every game type in it is listed, so `[ExcludeLoadGameType vanilla tbc wrath]`
+still counts as loading on Cataclysm and Mists.
 
-Only the game-type conditions affect [flavor filtering](./flavor-filtering.md);
-the other conditions are recognized and stripped but don't change a file's
-flavor. Hover a bracket to see its documentation.
+Hover a bracket to see its documentation.
 
 ## Diagnostics
 
@@ -128,10 +117,4 @@ TOC files have their own set of diagnostics:
 
 ## Go-to-definition
 
-Click any file path in a TOC file to navigate directly to that file. This works for both `.lua` and `.xml` references. Paths are resolved relative to the TOC file's directory.
-
-Paths that use the `[Family]`, `[Game]`, or `[TextLocale]` path variables can't be followed, since what they expand to depends on the client loading the addon. They're also skipped by `toc-nonexistent-file`.
-
-## No configuration needed
-
-TOC support is enabled automatically when you open a `.toc` file. No `.wowluarc.json` settings are required. The language server activates on `.toc` files the same way it does for `.lua` files.
+Go-to-definition can't follow a path that uses the `[Family]`, `[Game]`, or `[TextLocale]` path variables, since what they expand to depends on the client loading the addon. `toc-nonexistent-file` skips those paths too.

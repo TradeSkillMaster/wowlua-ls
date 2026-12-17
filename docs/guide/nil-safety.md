@@ -1,6 +1,6 @@
 # Nil Safety and Narrowing
 
-Most runtime crashes in WoW addons are nil errors. A function returns `nil` on failure, a field is unset, a table lookup misses, and your addon throws `attempt to index a nil value` in the middle of a raid. wowlua-ls is built to catch these at edit time.
+Most runtime errors in WoW addons are nil errors: a function returns `nil` on failure, a field is unset or a table lookup misses, and your addon throws `attempt to index a nil value`. wowlua-ls can report these as you edit.
 
 ## The `need-check-nil` diagnostic
 
@@ -26,12 +26,12 @@ This diagnostic is **off by default** because it can be noisy on unannotated cod
 `need-check-nil` covers indexing a possibly-nil value, calling a method on it, and passing it to a parameter that doesn't accept `nil`. Arithmetic, concatenation and `<`/`>` comparisons on one (`count + 1`, `"Level " .. level`) are reported by [`invalid-op`](/guide/diagnostics#invalid-op), which is also off by default. Several examples below are about avoiding those warnings, so add `"invalid-op"` to `enable` to see them.
 
 ::: tip Enable it early
-`need-check-nil` is the single most valuable diagnostic for catching real bugs. Enable it as soon as your core types are annotated. The false positives it produces are usually signals that your annotations are incomplete. Fixing them improves your type coverage everywhere.
+Enable `need-check-nil` as soon as your core types are annotated. The false positives it produces usually mean an annotation is incomplete, and fixing those improves your types everywhere.
 :::
 
 ## Narrowing
 
-Narrowing is how the LS tracks that a value is no longer nil after you've checked it. wowlua-ls understands every common Lua guard pattern:
+Narrowing is how the LS tracks that a value is no longer nil after you've checked it. It understands these guard patterns:
 
 ### `if x then` / `if x ~= nil then`
 
@@ -63,9 +63,7 @@ function processPlayer(player)
 end
 ```
 
-All early-exit forms work: `return`, `return value`, `error()`, `break` (in loops), and calls to your own functions tagged `@noreturn`.
-
-A function whose only job is to raise an error doesn't narrow anything on its own, because the language server doesn't know it never returns. Tag it `@noreturn` to make a call to it end its block like `error()` does:
+Any early exit works: `return`, `error()`, `break` (in loops), and a call to a function tagged `@noreturn`. The LS can't tell that your own error helper never returns, so tag it `@noreturn` to make a call to it end its block like `error()` does:
 
 ```lua
 ---@param msg string
@@ -138,9 +136,8 @@ if id == false then return end
 -- id: number for the rest of the function
 ```
 
-When the type is a union containing the literal, both branches narrow — the
-then-branch to the literal, the else-branch to the remaining members. The literal
-may sit on either side of the comparison:
+Both branches narrow: the then-branch to the literal, the else-branch to the rest of
+the union:
 
 ```lua
 ---@param status "active"|"paused"|"done"
@@ -156,11 +153,9 @@ end
 A value typed as plain `boolean` narrows in the then-branch only: `if flag == false`
 makes `flag` a `false` inside the branch, and leaves it `boolean` in the else.
 
-The narrowing starts at the guard — reads before it still see the full union.
-
 ### `while` post-conditions
 
-After a `while not x do` loop, the LS knows `x` is non-nil (since the loop only exits when the condition is false):
+After a `while not x do` loop, the LS knows `x` is non-nil:
 
 ```lua
 ---@type string?
@@ -231,7 +226,7 @@ Checking such a local before first use (`if not cache then cache = {} end`) is n
 
 ## Correlated multi-return narrowing
 
-This is where wowlua-ls really shines. When a function returns multiple values that are correlated (either all set or all nil), guarding **one** narrows **all of them**:
+When a function returns multiple values that are correlated (either all set or all nil), guarding **one** narrows **all of them**:
 
 ```lua
 ---@return (string name, number level) | (nil, nil)
@@ -245,10 +240,6 @@ if name then
     print(name .. " is level " .. level)
 end
 ```
-
-You checked `name`, but `level` also narrowed to non-nil. This works because the tuple-union `@return` tells the LS that `name` and `level` always come together: if one is non-nil, the other must be too.
-
-This eliminates a huge class of false positives. Without correlated narrowing, you'd either need to check every return value individually or suppress the warnings.
 
 ### How it works
 
@@ -353,29 +344,6 @@ if not tradeType then return end
 -- money is also narrowed to number
 ```
 
-No annotation needed. The LS detects the pattern automatically.
-
-## Guard implications
-
-An early-exit guard that combines two variables establishes a relationship the LS remembers for the rest of the function. A guard of the form `if a and not b then return end` says "if `a` is set, then `b` must also be set", so later, whenever `a` is narrowed truthy, `b` is narrowed non-nil too:
-
-```lua
----@param itemString string?
-local function filter(itemString)
-    local maxPrice = itemString and GetMaxPrice(itemString) or nil
-    if itemString and not maxPrice then
-        return true -- no price configured for this item
-    end
-    -- ...
-    if itemString then
-        return buyout > maxPrice -- maxPrice narrowed to number, no warning
-    end
-    return false
-end
-```
-
-The guard rules out the "`itemString` set but `maxPrice` nil" case, so inside the later `if itemString then` branch `maxPrice` can't be nil. The relationship is dropped if either variable is reassigned, and it only applies after a guard that always runs (a guard nested inside another conditional doesn't leak out).
-
 ### Manual `@correlated` for locals
 
 When the automatic inference can't detect the correlation (e.g. variables assigned together across loop iterations), you can declare it manually:
@@ -399,6 +367,27 @@ end
 
 Place the `---@correlated` annotation between the local declarations and the code that uses them. The annotation applies to local variables visible in the current scope.
 
+## Guard implications
+
+An early-exit guard that combines two variables establishes a relationship the LS remembers for the rest of the function. A guard of the form `if a and not b then return end` says "if `a` is set, then `b` must also be set", so later, whenever `a` is narrowed truthy, `b` is narrowed non-nil too:
+
+```lua
+---@param itemString string?
+local function filter(itemString)
+    local maxPrice = itemString and GetMaxPrice(itemString) or nil
+    if itemString and not maxPrice then
+        return true -- no price configured for this item
+    end
+    -- ...
+    if itemString then
+        return buyout > maxPrice -- maxPrice narrowed to number, no warning
+    end
+    return false
+end
+```
+
+The relationship is dropped if either variable is reassigned, and it only applies after a guard that always runs (a guard nested inside another conditional doesn't leak out).
+
 ## Lateinit fields (`T!`)
 
 Some fields are conceptually non-nil but may be nil at certain points in the object's lifecycle (like object pool acquire/release cycles). The `!` suffix declares a "lateinit" field:
@@ -418,8 +407,6 @@ Lateinit fields:
 self._frame = nil     -- OK (allowed for lateinit)
 self._frame:Show()    -- OK (no nil check needed)
 ```
-
-This is similar to Swift's `T!` (implicitly unwrapped optionals) or Kotlin's `lateinit`.
 
 ## `x = x or y` coalesce narrowing
 

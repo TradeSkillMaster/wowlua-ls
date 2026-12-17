@@ -102,8 +102,6 @@ Test subdirectories can include a `.wowluarc.json` to control behavior. Tests th
 }
 ```
 
-This mirrors how users configure their own projects, and the test harness applies the same config path the LSP server uses.
-
 ## Debugging tools
 
 When a test fails or you need to understand how the LS sees your code:

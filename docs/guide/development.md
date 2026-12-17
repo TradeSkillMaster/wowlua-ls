@@ -65,7 +65,7 @@ src/                     # wowlua_ls binary
 └── lib.rs               # Re-exports every crate's modules as wowlua_ls::<module>
 ```
 
-For a file-by-file map, see [`CLAUDE.md`](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/CLAUDE.md) in the repository.
+For a file-by-file map, see [`CLAUDE.md`](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/CLAUDE.md) in the repository, and for the internals, [`.claude/ARCHITECTURE.md`](https://github.com/TradeSkillMaster/wowlua-ls/blob/main/.claude/ARCHITECTURE.md).
 
 ## How analysis works
 
@@ -105,25 +105,17 @@ After type resolution, `run_all()` in `crates/wowlua_analysis/src/diagnostics/mo
 2. **`visit_node` passes**: walk the AST for syntax-level checks (empty blocks, `not` precedence, unused varargs)
 3. **`run_inject` passes**: the type-mismatch → inject-field pipeline, where type mismatch passes produce excess field info and `inject_field` consumes it last
 
-Every diagnostic code is a `DiagnosticDef` constant in `mod.rs`, listed in its `CATALOG` array. Each pass module implements the `DiagnosticPass` trait, emitting diagnostics via `CONSTANT_NAME.emit(diags, message, start, end)`. See [Adding a Diagnostic](./adding-diagnostics) for the full walkthrough.
+See [Adding a Diagnostic](./adding-diagnostics) to write one.
 
 ## Hover regression testing
 
-The `dump-types` subcommand outputs the hover type for every identifier in a project. The output is deterministic and sorted by file, making it suitable for diffing against a saved baseline to catch hover/type regressions.
-
-```bash
-wowlua_ls dump-types path/to/addon --with-stubs
-```
-
-Each line has the format:
+The `dump-types` subcommand outputs the hover type for every identifier in a project, one line each:
 
 ```
 File.lua:line:col name → type
 ```
 
-Identifiers that don't resolve show `→ <none>`.
-
-Save a baseline, then diff after making changes:
+Identifiers that don't resolve show `→ <none>`. The output is deterministic and sorted by file, so you can save a baseline and diff against it after making changes:
 
 ```bash
 # Save baseline
@@ -171,7 +163,7 @@ Three [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets live in `fuz
 | `fuzz_parser` | Recursive descent parser via `Parser::new(s).parse()` |
 | `fuzz_analysis` | Full pipeline: parse → `Analysis::new_with_tree` → `resolve_types()` |
 
-All targets require valid UTF-8 input (non-UTF-8 bytes are rejected early). The `fuzz_analysis` target uses `PreResolvedGlobals::empty()` (no WoW API stubs) to keep iterations fast, and caches it in a `OnceLock` so it's built only once.
+The `fuzz_analysis` target uses `PreResolvedGlobals::empty()` (no WoW API stubs) to keep iterations fast.
 
 ### Setup
 
@@ -207,19 +199,3 @@ The minimized input should be added as a regression test or kept in the seed cor
 ### Seed corpus
 
 Hand-written seed files live in `fuzz/corpus/<target>/` (small `.lua` files covering representative syntax). Auto-generated corpus entries (hex-named files created by libFuzzer during runs) are gitignored.
-
-## The two-tier index space
-
-External globals (WoW API stubs) use indices ≥ `EXT_BASE` (2^60). Per-file locals use indices below that, a bound no file's arenas can reach. This means lookups like `sym()`, `func()`, and `table()` route through an `idx >= EXT_BASE` check: external data lives in the shared `PreResolvedGlobals` while local data is on the per-file `Analysis`.
-
-This avoids cloning ~170,000 external symbols per file, and external indices are stable across files, which is what makes workspace-wide find-references and rename work.
-
-## Workspace startup
-
-Before any files are analyzed, the LS scans the workspace (`crates/wowlua_lsp/src/lsp/main_loop/scan.rs`) to collect cross-file information:
-
-1. **Pass 1** (runs while the stubs load): scan `.xml` files for frames and templates, then parse every `.lua` file and collect its annotations (`@class`, `@alias`, `@event`) and file-level globals. The parse trees are kept for the later passes.
-2. **Pass 2** (needs the stubs): discover `@defclass` factory calls, `@built-name` builder classes, named globals created by `@creates-global` calls (`CreateFrame(type, "Name")`), and `@generates-events` callback registries.
-3. **Pass 3**: scan methods of known classes for `self.field = …` assignments.
-
-The results are layered onto the precomputed stub database by `PreResolvedGlobals::build_on_stubs()`, which registers classes and aliases, populates fields, builds methods, resolves inheritance, and sets up global entries.

@@ -1,12 +1,6 @@
 # Expression Strings
 
-Some addons embed Lua expressions inside string literals. For example, [LibTSMReactive](https://github.com/TradeSkillMaster/LibTSMReactive) evaluates expressions against state fields when dependencies change. wowlua-ls supports the `expression<C, R>` type to bring full language server features into these embedded expressions:
-
-- **Hover** on identifiers inside expression strings
-- **Completions** for available fields
-- **Go-to-definition** for field declarations
-- **Diagnostics** for undefined variables and type mismatches
-- **Syntax highlighting** for identifiers, keywords, numbers, and operators
+Some addons embed Lua expressions inside string literals. For example, [LibTSMReactive](https://github.com/TradeSkillMaster/LibTSMReactive) evaluates expressions against state fields when dependencies change. A parameter typed `expression<C, R>` gets hover, completion, go-to-definition, diagnostics and syntax highlighting inside the strings passed to it.
 
 ## Basic usage
 
@@ -32,11 +26,11 @@ state:Publisher([[scanProgress == 1 and not isScanning]])
 --                                          ^ completions: scanProgress, isScanning, doneScanning, ...
 ```
 
-Identifiers inside the expression string resolve against the fields of `ScanState`. Unknown identifiers produce an `undefined-field` warning.
+Identifiers inside the expression string resolve against the fields of `ScanState`, including fields it inherits. Unknown identifiers produce an `undefined-field` warning.
 
 ## `expression<self>`
 
-Use `expression<self>` to resolve fields from the receiver's actual class at the call site. This is how LibTSMReactive's `Publisher` method works - the same method supports any state schema:
+Use `expression<self>` to resolve fields from the receiver's actual class at the call site, so one method works for any state schema. This is how LibTSMReactive's `Publisher` method works:
 
 ```lua
 ---@class ReactiveState
@@ -72,7 +66,7 @@ The optional second type parameter constrains what the expression must evaluate 
 function ScanState:PublishBool(expr) end
 ```
 
-With a return type constraint, the LS infers the expression's type and warns if it doesn't match:
+With a return type constraint, the LS infers the expression's type and reports a `type-mismatch` if it doesn't match:
 
 ```lua
 -- OK: comparison returns boolean
@@ -89,7 +83,7 @@ Without the second parameter (`expression<C>`), any return type is accepted.
 
 ## Inferring the result type with a generic
 
-When the second type parameter is a `@generic`, it is **inferred** from the expression body rather than checked against it, and the inferred type flows into the method's return type. This lets a single method return a result type that depends on what the caller's expression evaluates to:
+When the second type parameter is a `@generic`, it is **inferred** from the expression body rather than checked against it, and the inferred type flows into the method's return type:
 
 ```lua
 ---@class ReactivePublisherSchema<R>
@@ -138,25 +132,11 @@ state:Publisher([[min(baseItemBagQuantity, maxItemStack)]])
 --                   ^ completions: ..., min, max
 ```
 
-You can intersect any number of classes: `expression<State & Builtins & MoreStuff>`.
-
-All identifiers in the expression (including function call names) must be declared in one of the context classes, or they will produce an `undefined-field` warning.
-
-## What counts as an expression
-
-Expression strings are parsed as Lua expressions (not statements). Valid expressions include:
-
-- Field references: `scanProgress`, `isScanning`
-- Comparisons: `scanProgress == 1`, `quantity > maxCanAfford`
-- Boolean operators: `not isScanning`, `doneScanning or scanIsPaused`
-- Arithmetic: `num1 + num2`, `-1 * num1`
-- String concatenation: `prefix .. suffix`
-- Literals: `true`, `nil`, `42`, `"hello"`
-- Parenthesized groups: `(doneScanning or scanIsPaused) and not pausePending`
+A function called in an expression must be declared in one of the classes, like any other identifier, or it's reported as `undefined-field`.
 
 ## Type inference rules
 
-The LS uses simple rule-based inference for expression return types:
+Expression strings are parsed as Lua expressions, not statements. Their type is inferred by these rules:
 
 | Expression | Inferred type |
 |---|---|
@@ -173,41 +153,3 @@ The LS uses simple rule-based inference for expression return types:
 | String literal | `string` |
 | `true`, `false` | `boolean` |
 | `nil` | `nil` |
-
-## String formats
-
-Expression strings work with all Lua string literal formats:
-
-```lua
-state:Publisher([[scanProgress == 1]])       -- long brackets (most common)
-state:Publisher("scanProgress == 1")         -- double quotes
-state:Publisher('scanProgress == 1')         -- single quotes
-state:Publisher([=[scanProgress == 1]=])     -- level-1 long brackets
-```
-
-## Diagnostics
-
-Expression strings reuse existing diagnostic codes:
-
-- **`undefined-field`**: identifier not found in the expression class's fields
-- **`type-mismatch`**: expression return type doesn't match the declared constraint
-
-Both can be suppressed with `@diagnostic disable:code` as usual.
-
-## Inheritance
-
-Expression fields are resolved from the class and all its parent classes:
-
-```lua
----@class BaseState
----@field enabled boolean
-
----@class ScanState : BaseState
----@field scanProgress number
-
----@param expr expression<ScanState>
-function ScanState:Publisher(expr) end
-
--- Both 'enabled' (from BaseState) and 'scanProgress' are available
-state:Publisher([[enabled and scanProgress > 0]])
-```

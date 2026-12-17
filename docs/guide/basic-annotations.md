@@ -1,12 +1,12 @@
 # Basic Annotations
 
-Annotations are special comments that tell the language server about your code's types. They use the `---@` prefix (three dashes, then `@`), which is the same syntax as LuaLS. If you've used LuaLS before, most of your annotations carry over; a few LuaLS-only tags such as `@operator` and `@async` are accepted but have [no effect](/reference/annotations#metadata-annotations). [Coming from LuaLS](/guide/coming-from-luals#annotations) lists the differences.
+Annotations are comments that tell the language server about your code's types. They use the `---@` prefix, the same syntax as LuaLS, so most LuaLS annotations carry over; [Coming from LuaLS](/guide/coming-from-luals#annotations) lists the differences.
 
 ## Documentation comments
 
 A plain `---` comment (three dashes, **no** `@`) directly above a declaration becomes its documentation, shown in the hover and signature help.
 
-Your line structure is preserved: each line stays on its own line, and a blank `---` line becomes a paragraph break. To split a tooltip across multiple lines, just write multiple `---` lines:
+Each `---` line stays on its own line, and a blank `---` line starts a new paragraph:
 
 ```lua
 ---Gets the locale table.
@@ -26,7 +26,7 @@ The hover renders as:
 
 Doc comments are rendered as Markdown, so you can also use `**bold**`, lists, inline `` `code` ``, and links. The doc block must sit directly above the declaration — a truly blank line (one with no `---`) between them detaches it.
 
-Text after the type of a `@param`, `@return`, or `@field` is that item's description, with or without a leading `#`. On `@type`, `@alias`, `@cast`, and `@class` (after its name and parents), the rest of the line after a complete type is likewise a comment, whether it starts with `#`, `--`, or nothing: `---@alias ModelAsset number FileID` is a `number`, and `---@type number? -- last update` is a `number?`. The same goes for the other tags once their arguments end: after the names of `@generic`, `@requires`, `@correlated`, and `@flavor-narrows` (and their constraints), after an `@overload` signature, an `@event` name or payload, and the index or name an annotation like `@narrows-arg` or `@constructor` takes. So `---@generic T -- the element type` declares `T`, and `---@overload fun(x: number): string -- by index` returns a `string`. A list continues only through commas: in `---@generic K, V the value`, `the value` is the comment, and a `@flavor-narrows` flavor name with no comma before it (`retail classic`) is reported as `malformed-annotation`. Right after a `@class` name with no parents, start the comment with `--` or `#`: a single word there (`---@class Player Character`) reads as a parent missing its `:`, and is reported as `malformed-annotation`. Likewise, where a tag's last argument is optional, like `@constructor [method]` or `@generates-events N [Field]`, start the comment with `--` or `#`: a first word there is taken as that argument. A doc comment above `@class` describes the class:
+Text after the type of a `@param`, `@return`, or `@field` is that item's description, with or without a leading `#`. A doc comment above `@class` describes the class:
 
 ```lua
 ---A saved character profile.
@@ -40,9 +40,11 @@ Text after the type of a `@param`, `@return`, or `@field` is that item's descrip
 function FindProfile(name) end
 ```
 
-Hovering a function lists its parameter and return descriptions; hovering a parameter inside the function shows its own. Hovering a field shows its description, and a class's hover shows the class's doc comment, with each field's description as a trailing `-- comment` in the field list. The list follows the order the class defines its fields in: its `@field`s as written, then the fields and methods its code adds, then the ones it inherits. On `@return`, the first word after the type is the return's name (`profile` above), as in LuaLS; to describe an unnamed return, start the description with `#`: `---@return number # The count.`
+Hovering a function lists its parameter and return descriptions; hovering a parameter inside the function shows its own. Hovering a field shows its description, and a class's hover shows the class's doc comment, with each field's description as a trailing `-- comment` in the field list. On `@return`, the first word after the type is the return's name (`profile` above), as in LuaLS; to describe an unnamed return, start the description with `#`: `---@return number # The count.`
 
-A hover links the classes and aliases it names, so you can follow `Profile` from `FindProfile`'s hover. In JetBrains IDEs the type names in the hover are links: clicking one shows that type's own hover in the same popup (Back returns to the first), and **Jump to Source** (<kbd>F4</kbd>) opens its declaration. Other editors list the types on a **Go to:** line at the bottom of the hover, and clicking one opens its declaration.
+A hover links the classes and aliases it names, so you can follow `Profile` from `FindProfile`'s hover. In JetBrains IDEs the type names in the hover are links: clicking one shows that type's own hover in the same popup, and **Jump to Source** (<kbd>F4</kbd>) opens its declaration. Other editors list the types on a **Go to:** line at the bottom of the hover, and clicking one opens its declaration.
+
+On `@type`, `@alias`, `@cast`, and `@class` (after its name and parents), the rest of the line after a complete type is a comment, whether it starts with `#`, `--`, or nothing: `---@alias ModelAsset number FileID` is a `number`, and `---@type number? -- last update` is a `number?`. The same goes for the other tags once their arguments end, so `---@generic T -- the element type` declares `T`. Right after a `@class` name with no parents, start the comment with `--` or `#`: a single word there (`---@class Player Character`) reads as a parent missing its `:`, and is reported as `malformed-annotation`. Likewise, where a tag's last argument is optional, like `@constructor [method]`, start the comment with `--` or `#`: a first word there is taken as that argument.
 
 ## `@param`: Parameter types
 
@@ -116,7 +118,7 @@ function getInfo()
 end
 ```
 
-This is equivalent to separate `@return` lines but keeps the signature compact. Where it really shines is [tuple-union returns](/guide/multi-return) for correlated values.
+This is equivalent to separate `@return` lines. Tuples joined with `|` declare [tuple-union returns](/guide/multi-return) for correlated values.
 
 ### Optional returns
 
@@ -182,8 +184,6 @@ local x = getValue()
 `@cast` is useful after runtime checks that the LS can't follow - for example, after a custom validation function that you know guarantees a type.
 
 ## Type syntax
-
-Annotations use a rich type syntax for describing values:
 
 | Syntax | Meaning |
 |---|---|
@@ -293,7 +293,7 @@ Backward inference works from:
 - **Table keys**: `prices[x]` implies the table's key type when it's declared (`table<string, number>`) or comes from the table's constructor or list inserts. Keys written into a table later (`seen[k] = true`) don't type lookups, since a lookup with any other key just returns `nil`.
 
 ::: info Conflicting usages
-Backward inference treats each usage as an upper bound and intersects them. If a parameter is used in conflicting ways (passed to a function expecting `string` and another expecting `number`), the LS leaves it untyped rather than guessing wrong. When that happens, add an explicit `@param`. A body that reads a member the inferred type doesn't have, such as `pin:OnReleased()` after passing `pin` where a `Frame` is expected, means `pin` is more than a plain `Frame`: the parameter is still inferred as `Frame`, and that read isn't reported as an undefined field. If `pin` itself goes further (assigned to another variable, stored in a table, returned, passed to a generic function, or used in a nested function), the parameter stays untyped instead.
+If a parameter is used in conflicting ways (passed to a function expecting `string` and another expecting `number`), the LS leaves it untyped rather than guessing wrong. When that happens, add an explicit `@param`.
 :::
 
 The inference also bails when a function is called with incompatible types at different sites:
@@ -311,6 +311,8 @@ welcome(80)
 -- A string caller and a number caller → inference bails, player stays untyped
 ```
 
-This is intentional. The LS won't pick one caller's type and reject the other. Add `@param player string` to say which type you mean; the `welcome(80)` call is then reported.
+The LS won't pick one caller's type and reject the other. Add `@param player string` to say which type you mean; the `welcome(80)` call is then reported.
 
-A parameter given a default (`name = name or "x"`, or `if not name then name = "x" end`) is inferred optional: its other uses still decide its type, and the default adds `nil` (`string?` when it's then passed where a `string` is expected). The default value alone doesn't type it. Inferred parameter types apply wherever the function is called: other files show them in hover and signature help and check their arguments against them. Only calls in the defining file count toward the incompatible-callers rule above, so annotate a function that other files call with different types.
+A parameter given a default (`name = name or "x"`, or `if not name then name = "x" end`) is inferred optional: its other uses still decide its type, and the default adds `nil` (`string?` when it's then passed where a `string` is expected). The default value alone doesn't type it.
+
+Inferred parameter types apply wherever the function is called: other files show them in hover and signature help and check their arguments against them. Only calls in the defining file count toward the incompatible-callers rule above, so annotate a function that other files call with different types.

@@ -1,6 +1,6 @@
 # Adding a Diagnostic
 
-Diagnostics use a trait-based architecture. Each diagnostic pass lives in its own module under `crates/wowlua_analysis/src/diagnostics/` and implements the `DiagnosticPass` trait. All diagnostic codes are defined centrally in `crates/wowlua_analysis/src/diagnostics/mod.rs`.
+Each diagnostic pass lives in its own module under `crates/wowlua_analysis/src/diagnostics/` and implements the `DiagnosticPass` trait.
 
 ## 1. Define the diagnostic code
 
@@ -135,4 +135,4 @@ Examples: `need-check-nil`, `implicit-nil-return`, `unknown-param-type`.
 
 ## Hybrid modules
 
-Some diagnostic modules are "hybrid" - they implement `DiagnosticPass` for the post-analysis phase AND export `pub` helper functions called from `build_ir.rs` or `resolve.rs` during IR construction. Both roles share the same `DiagnosticDef` constants from the catalog. This is used when a diagnostic needs to emit during IR construction (e.g. when specific AST context is available) and also during post-analysis passes.
+Some diagnostic modules are "hybrid": they implement `DiagnosticPass` for the post-analysis phase and also export `pub` helper functions called from `build_ir.rs` or `resolve.rs` during IR construction. Both roles share the same `DiagnosticDef` constants from the catalog.

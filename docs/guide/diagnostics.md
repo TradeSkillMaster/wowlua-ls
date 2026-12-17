@@ -1,20 +1,16 @@
 # Diagnostics
 
-wowlua-ls ships 80+ diagnostics covering type safety, annotation correctness, code quality, and WoW-specific checks. Each one is individually suppressible and configurable.
-
-## How diagnostics work
-
-Diagnostics run automatically as you type. They're grouped by severity:
+Diagnostics run as you type. Each has a **code** (like `type-mismatch` or `unused-local`) that you use to suppress or configure it, and a severity:
 
 - **Error**: syntax errors, and `safety-limit` when analysis of a file stopped early
 - **Warning**: likely a bug or an annotation problem
 - **Hint**: code quality suggestions, unused variables, style issues
 
-Each diagnostic has a **code** (like `type-mismatch` or `unused-local`) that you use to suppress or configure it. This page covers the most common ones; see [All Diagnostics](/reference/diagnostics) for the complete list.
+[All Diagnostics](/reference/diagnostics) lists every code.
 
 ## Quick fixes
 
-Many diagnostics offer **quick fixes** (code actions — the lightbulb / <kbd>Ctrl</kbd>+<kbd>.</kbd> in most editors). Every diagnostic also always offers the three suppression actions (disable on this line / for this line above / for this file), and codes with two or more fixable instances get a "Fix all in this file" batch action.
+Many diagnostics offer **quick fixes** (code actions — the lightbulb / <kbd>Ctrl</kbd>+<kbd>.</kbd> in most editors). Every diagnostic also offers the three suppression actions (disable on this line / for this line above / for this file), and codes with two or more fixable instances get a "Fix all in this file" action.
 
 | Diagnostic | Quick fix |
 | --- | --- |
@@ -36,7 +32,7 @@ Many diagnostics offer **quick fixes** (code actions — the lightbulb / <kbd>Ct
 | `incomplete-signature-doc` | Generate the missing `@param` / `@return` annotations |
 | `trailing-space` | Remove the trailing whitespace |
 
-The config-editing fixes (`undefined-global`, `create-global`) only appear when a `.wowluarc.json` governs the file. The `wrong-flavor-api` guard compares `WOW_PROJECT_ID` against one constant for each flavor that runs the code (your target flavors, minus any an enclosing guard rules out) and has the API: `WOW_PROJECT_MAINLINE` (Retail), `WOW_PROJECT_CLASSIC` (Classic Era), `WOW_PROJECT_CAMELOT` (Forever). It isn't offered when Classic is among them, since Classic spans several expansion constants. The `secret-*` guard is offered only when each flagged value is a name or field chain and the statement is a call, assignment, `if`, `while`, or `repeat` (not a `local` declaration or `return`).
+The config-editing fixes (`undefined-global`, `create-global`) only appear when a `.wowluarc.json` governs the file. The `wrong-flavor-api` guard checks `WOW_PROJECT_ID` against each flavor that runs the code and has the API: `WOW_PROJECT_MAINLINE` (Retail), `WOW_PROJECT_CLASSIC` (Classic Era), `WOW_PROJECT_CAMELOT` (Forever). It isn't offered when Classic is among them, since Classic spans several expansion constants. The `secret-*` guard is offered only when each flagged value is a name or field chain and the statement is a call, assignment, `if`, `while`, or `repeat` (not a `local` declaration or `return`).
 
 ## Suppressing diagnostics
 
@@ -85,17 +81,9 @@ In `.wowluarc.json`:
 
 ### LuaLS compatibility aliases
 
-For compatibility with LuaLS suppress comments, these aliases are accepted:
-
-| Alias | Maps to |
-|---|---|
-| `invisible` | `access-private`, `access-protected` |
-| `param-type-mismatch` | `type-mismatch` |
-| `return-type-mismatch` | `return-mismatch` |
+LuaLS's `invisible`, `param-type-mismatch` and `return-type-mismatch` codes work in suppressions too: see [LuaLS compatibility aliases](/reference/diagnostics#luals-compatibility-aliases).
 
 ## Type safety diagnostics
-
-These catch type errors - the most valuable diagnostics for finding real bugs.
 
 ### `type-mismatch` <Badge type="warning" text="Warning" />
 
@@ -110,7 +98,7 @@ greet(42) -- type-mismatch: expected string, got number
 
 A function with `@overload`s is checked against the signature the call matches. A call that matches none is checked against the one with the fewest mismatched arguments, so an argument only another signature rejects isn't reported.
 
-A string or number written in the call is checked by its value against a literal type, so `"x"` doesn't satisfy `"A"|"B"|"C"` and `4` doesn't satisfy `1|2|3` (`1.0` and `0x1` do satisfy `1`). A `string` or `number` variable is accepted, since it may hold any member. The same goes for a returned value against `@return` (`return-mismatch`, `grouped-return-mismatch`), a field write or table constructor field against `@field` (`field-type-mismatch`), and a reassignment against `@type` (`assign-type-mismatch`). A literal argument also picks between overloads: `pick(2)` matches `fun(button: 2)` rather than `fun(button: 1)`.
+A string or number written in the call is checked by its value against a literal type, so `"x"` doesn't satisfy `"A"|"B"|"C"` and `4` doesn't satisfy `1|2|3`. A `string` or `number` variable is accepted, since it may hold any member. The same goes for a returned value against `@return` (`return-mismatch`, `grouped-return-mismatch`), a field write or table constructor field against `@field` (`field-type-mismatch`), and a reassignment against `@type` (`assign-type-mismatch`). A literal argument also picks between overloads: `pick(2)` matches `fun(button: 2)` rather than `fun(button: 1)`.
 
 Where the game reads a string argument without regard to case, any casing is accepted: `frame:SetPoint("topleft")`, `CreateTexture(nil, "overlay")` and `GetInventorySlotInfo("MainHandSlot")` are fine. This covers anchor points, draw layers, frame strata, text justification, orientation, animation looping and types, click registrations, frame types and inventory slot names. Other string enums, such as blend modes and tooltip anchors, must match exactly. See [Case-insensitive aliases](/reference/annotations#case-insensitive-aliases).
 
@@ -317,7 +305,7 @@ function getName(name)
 end
 ```
 
-A function that ends in a call to `error()`, or to a function tagged [`@noreturn`](/reference/annotations#metadata-annotations), doesn't fall off the end. Falling off the end is fine when every return is optional (`string?`) or variadic (`...T`), including a callback whose returns come from the parameter it's passed to (`xpcall(function() … end, handler)`).
+A function that ends in a call to `error()`, or to a function tagged [`@noreturn`](/reference/annotations#metadata-annotations), doesn't fall off the end. Falling off the end is fine when every return is optional (`string?`) or variadic (`...T`).
 
 ### `redundant-return-value` <Badge type="warning" text="Warning" />
 
@@ -353,7 +341,7 @@ Reference to an unresolved global name:
 print(MyUnknownGlobal) -- undefined-global
 ```
 
-Suppress with `globals.read` in `.wowluarc.json` for known external globals. Dynamic global patterns like `_G["PREFIX" .. key] = value` are detected automatically: reads matching the prefix won't trigger this diagnostic.
+For globals provided by other addons or libraries not in stubs, add them to [`globals.read`](/guide/configuration#globals) in `.wowluarc.json`. That section also lists the globals allowed without configuration, such as ones written through `_G["PREFIX" .. key]`.
 
 ### `undefined-field` <Badge type="warning" text="Warning" />
 
@@ -378,8 +366,7 @@ local function create(opts)
 end
 ```
 
-A field read used as a **defensive existence check** is not flagged - it is
-probing whether the field exists, not assuming it does. This covers the left
+A field read used as a **defensive existence check** is not flagged: the left
 operand of `and`/`or`, the condition of an `if`/`while`, and the access that such
 a guard protects:
 
@@ -448,7 +435,7 @@ end
 print(makePoint(1, 2).y)
 ```
 
-Fix the field name, or delete the assignment that's overwritten. Only writes separated by nothing but assignments to other tables' fields are reported, and not when one of those assignments, or the second write itself, reads the field (`q.z = p.x`, `p.x = p.x + 1`) or uses the table (`q.z = p`).
+Fix the field name, or delete the assignment that's overwritten. Only writes separated by nothing but assignments to other tables' fields are reported, and not when one of those assignments reads the field or uses the table (`q.z = p.x`, `q.z = p`).
 
 ### `create-global` <Badge type="warning" text="Warning" />
 
@@ -554,7 +541,7 @@ Circular inheritance chain:
 
 ### `malformed-annotation` <Badge type="warning" text="Warning" />
 
-Unknown or incomplete `---@` annotation, or a type nested more than 64 levels deep (`fun(a: fun(b: …))`), which reads as `any` past that depth.
+Unknown or incomplete `---@` annotation.
 
 ### `unknown-diag-code` <Badge type="warning" text="Warning" />
 
@@ -601,7 +588,7 @@ local scores = {}
 scores.Thrall = 10
 ```
 
-Drop the `?` from the key type (`table<string, number>`). If lookups may use a missing key, guard the key where you index instead. Checked in `@type`, `@param`, `@return`, `@overload`, `@field`, `@alias`, and `@class Name : table<K, V>`.
+Drop the `?` from the key type (`table<string, number>`). If lookups may use a missing key, guard the key where you index instead.
 
 ### `mixed-enum-values` <Badge type="warning" text="Warning" />
 
@@ -763,7 +750,7 @@ end
 log("loaded", 1, 2)
 ```
 
-Remove the `...`: Lua drops extra arguments to a function without one, so callers don't need to change. A `...` inside a nested function belongs to that function, so it doesn't count as a use.
+Remove the `...`: Lua drops extra arguments to a function without one, so callers don't need to change.
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["unused-vararg"] }`
 
@@ -936,9 +923,9 @@ Rename the class (`MyAddonButton`). Declaring a built-in name with no `@field`s,
 
 ### `safety-limit` <Badge type="danger" text="Error" />
 
-Analysis of the file stopped early because it hit an internal limit, so some types and diagnostics in the file may be missing. It's reported at the top of the file, except for an expression chained about 10,000 operations long (`a + b + c …`, `t.a.b.c…`) or code nested several hundred levels deep, which is reported where it's cut off and isn't analyzed past that point. These limits are far beyond hand-written code, so there's no short example; generated files are what reach them.
+Analysis of the file stopped early because it hit an internal limit, so some types and diagnostics in the file may be missing. It's reported at the top of the file, except for an expression chained about 10,000 operations long (`a + b + c …`, `t.a.b.c…`), which is reported where it's cut off and isn't analyzed past that point. These limits are far beyond hand-written code; generated files are what reach them.
 
-Split the long expression or deep nesting into smaller pieces. For generated data you don't need checked, move the file into a [`library`](/guide/configuration#library) directory, or disable the code for the file with `---@diagnostic disable: safety-limit` at the top.
+Split the long expression into smaller pieces. For generated data you don't need checked, move the file into a [`library`](/guide/configuration#library) directory, or disable the code for the file with `---@diagnostic disable: safety-limit` at the top.
 
 ## Strict typing diagnostics <Badge type="tip" text="Hint" />
 

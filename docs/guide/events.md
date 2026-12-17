@@ -1,19 +1,15 @@
 # Event Payloads
 
-WoW addon events carry typed payloads, and knowing the payload shape is critical when writing event handlers. wowlua-ls supports `@event` annotations that declare event payloads, giving you:
-
-- **Hover info** on event names in `RegisterEvent` calls
-- **Typed handler params** in `SetScript("OnEvent", handler)` callbacks
-- **Per-event vararg narrowing**: narrow `event` to a string literal and `...` resolves to that event's payload types
+WoW events carry payloads, and wowlua-ls knows the payload of every built-in event: handlers get typed parameters, and hovering an event name shows its payload. The `@event` annotation declares payloads for your own events.
 
 ## SetScript handler typing
 
-The most powerful feature of the event system: inline handler callbacks passed to `SetScript` get full type information automatically.
+Inline handlers passed to `SetScript` are typed automatically:
 
 ```lua
 local f = CreateFrame("Frame")
 f:SetScript("OnEvent", function(self, event, ...)
-    -- self: Frame (the receiver's actual type, not just "Frame")
+    -- self: Frame
     -- event: string
 
     if event == "ENCOUNTER_END" then
@@ -34,7 +30,7 @@ end)
 
 ### What gets typed
 
-1. **`self`**: typed as the receiver's actual type. If you call `myButton:SetScript(...)` where `myButton` is a `Button`, `self` is `Button`, not the generic `Frame` from the overload declaration.
+1. **`self`**: the receiver's type. In `myButton:SetScript(...)`, where `myButton` is a `Button`, `self` is `Button`.
 
 2. **`event`**: typed as `string` (the `FrameEvent` alias).
 
@@ -64,16 +60,6 @@ f:SetScript("OnShow", function(self)
 end)
 ```
 
-No annotations needed in your code - this comes from the built-in stubs.
-
-### How it works
-
-SetScript handler typing uses three mechanisms together:
-
-1. **Overload-based string dispatch**: the stub declares one `@overload` per script type with the exact handler signature
-2. **Contextual callback typing**: when an overload matches (by the string literal), its `fun(...)` parameter types propagate into the inline function's params
-3. **`params<FrameEvent>` projection**: the `OnEvent` overload uses `...params<FrameEvent>` to connect vararg types to the event payload registry
-
 ## Built-in WoW events
 
 All 1,000+ WoW API events are pre-loaded from [Ketho's vscode-wow-api](https://github.com/Ketho/vscode-wow-api) data. Hovering a WoW event name in a `RegisterEvent` call shows its payload:
@@ -89,8 +75,6 @@ frame:RegisterEvent("ENCOUNTER_END")
 --                       encounterUnitStatus: EncounterUnitStatus[]
 ```
 
-This works automatically with the built-in stubs - no configuration needed.
-
 ## How event hover works
 
 Event hover activates when a string literal is passed to a function whose parameter is typed with an event type name. The built-in WoW events use the type `FrameEvent` (matching Ketho's stubs):
@@ -100,9 +84,7 @@ Event hover activates when a string literal is passed to a function whose parame
 function Frame:RegisterEvent(eventName) end
 ```
 
-When hovering `"ENCOUNTER_END"` in `frame:RegisterEvent("ENCOUNTER_END")`, the LS sees that the parameter type is `FrameEvent`, looks up `ENCOUNTER_END` in the `FrameEvent` event registry, and shows the payload.
-
-Event type names like `FrameEvent` resolve to `string` for type-checking purposes; they're regular strings at runtime, but carry extra semantic information for the LS.
+For type checking, event type names like `FrameEvent` are just `string`.
 
 ## Declaring custom events (`@event`)
 
@@ -119,11 +101,15 @@ You can declare your own event types for addon-internal messaging systems:
 ---@event MyAddonEvent "CONFIG_CHANGED"
 ```
 
-Each `@event` block declares one event entry under a named event type. Subsequent `@param` lines describe the event's payload. Events with no `@param` lines have an empty payload.
+Each `@event` block declares one event, its name quoted, under a named event type. The `@param` lines below it describe the event's payload (`name?` for an optional one); an event with no `@param` lines has an empty payload. The payload can also go on the `@event` line itself, after `->`, so `SCAN_FAILED` could be written as:
+
+```lua
+---@event MyAddonEvent "SCAN_FAILED" -> reason: string
+```
 
 ### Batch declarations with `---|`
 
-When declaring many events of the same type, you can use a compact batch syntax with `---|` continuation lines:
+For many events of one type, use `---|` continuation lines:
 
 ```lua
 ---@event MyAddonEvent
@@ -132,9 +118,7 @@ When declaring many events of the same type, you can use a compact batch syntax 
 ---| "CONFIG_CHANGED"
 ```
 
-Each `---|` line declares one event. After the quoted event name, use `->` followed by comma-separated `name: type` pairs to declare inline parameters. Events with no `->` have an empty payload. Optional parameters use `name?: type`.
-
-This is equivalent to writing separate `@event` + `@param` blocks for each event, but much more concise when you have many events under one type. Both forms can coexist in the same file.
+Each `---|` line declares one event. After the quoted event name, use `->` followed by comma-separated `name: type` pairs to declare inline parameters. Events with no `->` have an empty payload. Optional parameters use `name?: type`. Both forms can coexist in the same file.
 
 ### Using custom event types for hover
 
@@ -178,14 +162,11 @@ obj:On("OnTick", function(self, dt)
 end)
 ```
 
-The `...params<MyAddonEvent>` projection tells the LS: "the varargs of this callback correspond to the payload of whatever event name the `event` param is narrowed to." This is the same mechanism the built-in `SetScript("OnEvent", ...)` uses.
+`...params<MyAddonEvent>` types the callback's varargs from the payload of whichever event its `MyAddonEvent`-typed parameter is narrowed to with `==`. The built-in `SetScript("OnEvent", ...)` works the same way.
 
 ### Register-by-name with `@generic E: EventType`
 
-The overload approach above relies on an in-body `if event == "X"` comparison to narrow the
-varargs. For a register-by-name API (where the caller passes a single event name and a
-callback dedicated to that event) bind a generic to the event name and project it into the
-callback's varargs directly:
+For a register-by-name API, where the caller passes one event name and a callback for that event alone, bind a generic to the event name and project it into the callback's varargs:
 
 ```lua
 ---Registers an event callback for a single event.
@@ -195,8 +176,7 @@ callback's varargs directly:
 function Event.Register(event, callback) end
 ```
 
-Calling with a string-literal event name types the callback's `...` from that event's payload -
-no in-body comparison needed:
+Calling with a string-literal event name types the callback's `...` from that event's payload, with no comparison needed in the body:
 
 ```lua
 Event.Register("BAG_UPDATE", function(...)
@@ -212,10 +192,7 @@ end)
 
 Chat text can be a [secret value](/guide/secrets) on retail, so `text` is `secret<string>`.
 
-`E` is constrained to `FrameEvent` (any event type works), so it binds to the literal event
-name passed in (`"BAG_UPDATE"`), and `...params<E>` resolves to that event's declared payload.
-If the event name is not a string literal, or names an event with no payload, the varargs
-degrade to `?`.
+The constraint can be any event type, not just `FrameEvent`. If the event name is not a string literal, or names an event with no payload, the varargs are untyped (`?`).
 
 The callback may also declare **named parameters** instead of `...`; they are typed
 positionally from the payload:
@@ -226,13 +203,9 @@ Event.Register("CHAT_MSG_CHANNEL", function(text)
 end)
 ```
 
-Extra named parameters beyond the payload length remain untyped (`?`); if fewer are
-declared, only those are typed.
-
 The callback signature may also carry a **leading parameter typed as the event type**
-before the payload: `fun(event: FrameEvent, ...params<E>)`. The event-typed parameter
-resolves to the event name (a `string`), and the payload maps onto the parameters after
-it:
+before the payload: `fun(event: FrameEvent, ...params<E>)`. That parameter is the event
+name (a `string`), and the payload maps onto the parameters after it:
 
 ```lua
 ---@generic E: FrameEvent
@@ -246,18 +219,16 @@ Event.Register("BAG_UPDATE", function(event, bagID)
 end)
 ```
 
-This is the shape the built-in **AceEvent-3.0** stub uses. Because a registered handler
-is invoked as `handler(event, ...)`, an inline function passed to
+The built-in **AceEvent-3.0** stub uses this shape, so an inline function passed to
 `self:RegisterEvent("BAG_UPDATE", function(event, ...) end)` gets its `event` and
-payload parameters typed automatically. A string handler name (or the omitted-callback
-form, where the event name doubles as the method) instead resolves to a method on the
-receiver via [`keyof self`](/reference/annotations#keyof-t).
+payload parameters typed. A string handler name (or the omitted-callback form, where
+the event name doubles as the method) resolves to a method on the receiver via
+[`keyof self`](/reference/annotations#keyof-t).
 
 #### Typing a named handler method's parameters
 
-When the handler is passed **by name** (a string naming a method on the receiver), that
-method's own parameters are typed from the event payload too; the method is dispatched
-exactly like the inline callback, so it receives `(self, event, ...payload)`:
+A method registered **by name** gets its parameters typed from the event payload too.
+It's called like the inline callback, so it receives `(self, event, ...payload)`:
 
 ```lua
 ---@class MyAddon : AceEvent-3.0
@@ -273,8 +244,7 @@ MyAddon:RegisterEvent("BAG_UPDATE", "OnBagUpdate")
 
 This applies only to **same-file** registrations of methods with **unannotated**
 parameters (an explicit `@param` always wins). A method registered for two events with
-**differing** payloads is a conflict and is left untyped, rather than guessing one
-event's payload.
+**differing** payloads is left untyped.
 
 #### Handlers owned by an argument (not `self`)
 
@@ -293,9 +263,8 @@ overload:
 function Lib.RegisterCallback(addonObject, event, callbackName) end
 ```
 
-The handler owner is resolved from the `keyof T` argument — here `addonObject` — so a
-string handler name is typed, navigable, and payload-projected just like the `keyof self`
-form:
+The handler name then resolves on `addonObject`, so it's typed, navigable, and
+payload-projected like the `keyof self` form:
 
 ```lua
 ---@class MyAddon
@@ -308,57 +277,5 @@ end
 Lib.RegisterCallback(MyAddon, "SCAN_COMPLETE", "OnScanComplete")
 ```
 
-Because this handler is invoked directly (`callback(...payload)`) rather than as a method,
-its `fun(...params<E>)` signature carries no leading `self`/`event`, and the payload maps
-straight onto its parameters.
-
-### Event name quoting
-
-Event names in `@event` declarations should be quoted to match how they appear at call sites:
-
-```lua
----@event MyEvents "ON_READY"   -- correct
-```
-
-## Annotation syntax
-
-### Single event
-
-```
----@event TypeName "EVENT_NAME"
----@param paramName type
----@param optionalParam? type
-```
-
-Or with inline parameters:
-
-```
----@event TypeName "EVENT_NAME" -> paramName: type, optionalParam?: type
-```
-
-- **TypeName**: the event type name (e.g. `FrameEvent`, `MyAddonEvent`). Becomes a type that resolves to `string`.
-- **EVENT_NAME**: the event name as a quoted string literal.
-- Parameters can be declared either with subsequent `@param` lines (same syntax as function `@param` annotations, including `?` for nilable) or inline after `->` with comma-separated `name: type` pairs.
-
-### Batch events
-
-```
----@event TypeName
----| "EVENT_A" -> param1: type1, param2: type2
----| "EVENT_B" -> param1: type1
----| "EVENT_C"
-```
-
-- `@event TypeName` with no event name opens a batch block.
-- Each `---|` line declares one event with an optional `-> param: type, ...` payload.
-- Use `name?: type` for nilable parameters.
-
-## `params<EventType>` projection
-
-`...params<EventType>` is a special form of the `params<>` utility type. When used in a callback's vararg position:
-
-1. The LS identifies which parameter in the callback has type `EventType`
-2. When that parameter is narrowed to a string literal (via `==` comparison), the LS looks up the corresponding event payload
-3. All `...` expressions in the narrowed scope resolve to the payload's declared types
-
-When the projected name is a declared `@generic` constrained to an event type (e.g. `@generic E: FrameEvent`), and the generic is bound to a string-literal event name at the call site, the callback's varargs are projected from that event's payload directly. See [Register-by-name with `@generic E: EventType`](#register-by-name-with-generic-e-eventtype). Otherwise, when the projected name is a generic bound to a function, the standard function-projection behavior applies.
+This handler is called directly (`callback(...payload)`), not as a method, so the
+payload maps straight onto its parameters, with no leading `self` or `event`.

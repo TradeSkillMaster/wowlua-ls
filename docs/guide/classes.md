@@ -1,6 +1,6 @@
 # Classes and Inheritance
 
-Lua doesn't have classes, but WoW addons use them everywhere - via metatables, factory libraries, or just convention. wowlua-ls gives you a way to tell it about your class structures so it can provide completion, type checking, and cross-file intelligence.
+Lua doesn't have classes, but WoW addons build them anyway, with metatables, factory libraries, or just convention.
 
 ## Defining a class
 
@@ -68,11 +68,10 @@ end
 
 The LS picks up `itemId`, `buyout`, and `seller` as fields. But explicit `@field` annotations are better because they:
 - Document the type (the LS might infer `any` from an ambiguous RHS)
-- Show up in completion before you've called `Init`
 - Enable diagnostics like `undefined-field` and `missing-fields`
 
 ::: tip Start with `@field`, fill in as you go
-You don't need to annotate everything at once. Add `@field` for your core data, and let the LS discover the rest from assignments. Once a class declares any `@field`, each field it discovers this way gets an `inject-field` hint, a reminder of what's left to declare. Over time, promote discovered fields to explicit `@field` declarations as your type coverage improves.
+You don't need to annotate everything at once. Once a class declares any `@field`, each field the LS discovers from an assignment gets an `inject-field` hint, a reminder of what's left to declare.
 :::
 
 ## Field visibility
@@ -104,7 +103,7 @@ LibFoo.callbackMap = LibFoo.callbackMap or {}   -- ok: initialized in its own fi
 for _, cb in pairs(LibFoo.callbackMap) do end   -- ok: used in its own file
 ```
 
-Inside the file that declares `---@class LibFoo`, the class's own table can freely read and write its private/protected fields — including the reload-safe `LibFoo.x = LibFoo.x or {}` idiom — and autocomplete and hover list them. The class's own table is **the variable the `---@class` is declared on**, whatever its name; other references in that file count too when they are named after the class (`LibFoo` for `---@class LibFoo`, `Foo` for `---@class Foo`). In **any other file** those fields are hidden from autocomplete and hover, and touching them raises `access-private` / `access-protected`:
+Inside the file that declares `---@class LibFoo`, the class's own table can freely read and write its private/protected fields, and autocomplete and hover list them. The class's own table is **the variable the `---@class` is declared on**, whatever its name; other references in that file count too when they are named after the class. In **any other file** those fields are hidden from autocomplete and hover, and touching them raises `access-private` / `access-protected`:
 
 ```lua
 -- SomeConsumer.lua
@@ -124,9 +123,9 @@ local function Constructor()
 end
 ```
 
-The leniency is only for the class's own table accessed directly. A handle *typed* as the class (`local h = {} ---@type LibFoo`) counts as a consumer even in the declaring file, and a *different* class reached through a field (`LibFoo.inner.secret`) is judged as itself — both still warn. Reach a private field through the class's own table (`LibFoo.callbackMap`) or a method.
+The leniency is only for the class's own table accessed directly. A handle *typed* as the class (`local h = {} ---@type LibFoo`) counts as a consumer even in the declaring file, and still warns. Reach a private field through the class's own table (`LibFoo.callbackMap`) or a method.
 
-Field visibility can be declared either in the `@class` block (`@field private`) or **inline on the assignment**, next to the code — handy when a field is initialized where it lives rather than up top:
+Field visibility can also be declared **inline on the assignment** instead of in the `@class` block:
 
 ```lua
 ---@class LibFoo
@@ -136,8 +135,6 @@ LibFoo = LibFoo or {}
 --- @type table<any, fun()>
 LibFoo.callbackMap = LibFoo.callbackMap or {}
 ```
-
-Both forms produce the same visibility; use whichever reads better.
 
 ### Implicit protected for `_` prefixes
 
@@ -163,7 +160,7 @@ function PlayerCache:Reset()
 end
 ```
 
-This only applies to data fields discovered at runtime (assignments, constructor fields), not to explicit `@field` declarations without a visibility keyword; those default to public since the author had the chance to write `protected`.
+This only applies to fields discovered from assignments and constructors: a `@field` declaration without a visibility keyword stays public.
 
 Methods are **not** affected by the `_` convention. A method named `_helper` stays public. Use `@private` or `@protected` explicitly for methods.
 
@@ -190,7 +187,7 @@ function MyClass:PublicMethod()
 end
 ```
 
-The accessor name (`__p`, `__pt`) is transparent: the methods are placed directly on the class, not on a sub-table. The accessor only controls visibility. Calling `obj:InternalUpdate()` from outside the class triggers an `access-private` diagnostic.
+The accessor name (`__p`, `__pt`) is transparent: the methods are placed directly on the class, not on a sub-table. Calling `obj:InternalUpdate()` from outside the class triggers an `access-private` diagnostic.
 
 ## Inheritance
 
@@ -293,25 +290,6 @@ local frames = {}
 local main = frames["Main"]  -- Frame
 ```
 
-The same holds in a field, an alias (`---@alias FrameRegistry Registry<string, Frame>`), inside another type (`Registry<string, Frame>[]`), and in a class parent (`---@class Scores : Registry<string, number>`).
-
-### Deep inheritance
-
-Inheritance chains work to arbitrary depth:
-
-```lua
----@class Base
----@field id number
-
----@class Middle : Base
----@field category string
-
----@class Leaf : Middle
----@field value number
-```
-
-`Leaf` has `id`, `category`, and `value`. The LS resolves the full chain.
-
 ### Protected access in subclasses
 
 Protected fields are accessible in subclasses:
@@ -354,18 +332,16 @@ button:SetBackdropColor(0, 0, 0, 0.8)  -- BackdropTemplate method
 
 With `"Frame"` the hover shows just `BackdropTemplate`: the template already includes every `Frame` method.
 
-No annotation needed; the `CreateFrame` stub handles this.
-
 ### Mixin(), CreateFromMixins(), CreateAndInitFromMixin()
 
-WoW's mixin functions are fully typed. They use variadic generics to support any number of mixins:
+WoW's mixin functions are typed for any number of mixins:
 
 ```lua
 local frame = Mixin(CreateFrame("Frame"), DraggableMixin, TooltipMixin, ScrollableMixin)
 -- frame: Frame & DraggableMixin & TooltipMixin & ScrollableMixin
 ```
 
-`Mixin()` also supports bare calls via `@narrows-arg`: the first argument's type is updated in-place:
+A bare `Mixin()` call updates the first argument's type in place:
 
 ```lua
 ---@type Frame
@@ -395,8 +371,7 @@ end
 ListLayout:GetKind()        -- OK: from LayoutBase
 ```
 
-This works like declaring `---@class ListLayout : LayoutBase` on the local, and
-the same goes for a function defined on the result of any other call. A method of
+This works like declaring `---@class ListLayout : LayoutBase` on the local. A method of
 the base that reads a field only the copy sets (`self.items` in a `LayoutBase`
 method) doesn't see it; declare the field on the base (`---@field items table?`)
 if every copy has it.
@@ -417,7 +392,7 @@ local frame = ns.BuildPanel(UIParent, DraggableMixin)
 frame:StartDragging() -- works
 ```
 
-This works across files too. Inside the helper, and wherever the mixin's type isn't known, the frame keeps accepting members the frame type lacks, such as `panel:Setup()` above, because the mixin may provide them.
+This works across files too.
 
 ### Annotating mixin parameters
 
@@ -467,7 +442,7 @@ end
 
 ## Partial classes
 
-The `(partial)` and `(exact)` modifiers are accepted by the parser for compatibility, but are currently ignored: they have no effect on diagnostics. This means code using `@class (partial)` won't cause parse errors, but the class is still treated as exact.
+The `(partial)` and `(exact)` modifiers are accepted for LuaLS compatibility, but ignored: they have no effect on diagnostics.
 
 ```lua
 ---@class (partial) AddonState  -- parsed, but treated the same as @class AddonState
@@ -554,7 +529,7 @@ getSetting("unknown")     -- OK (string-compatible, like all string enums)
 getSetting(42)            -- warning: type-mismatch
 ```
 
-Key enums are always string enums (since Lua table constructor keys are identifiers). The `mixed-enum-values` diagnostic does not apply to key enums; their values can be any type.
+Key enums are always string enums. The `mixed-enum-values` diagnostic does not apply to key enums; their values can be any type.
 
 WoW's built-in `Enum.*` types (like `Enum.PowerType`, `Enum.UnitSex`) are automatically treated as number enums, so `UnitPower("player", 0)` doesn't produce a type-mismatch warning.
 
@@ -652,12 +627,9 @@ Dog.__super -- typed as Animal
 ### Embedding libraries via varargs
 
 Some factories mix additional classes into the object they create, named by
-extra string arguments — the Ace3 idiom `NewAddon(name, "AceEvent-3.0", …)`, where
-each trailing library name is embedded (its methods become available on the addon).
-
-Give the `...` vararg a **backtick** type to model this: each string-literal
-argument past the class-name position is added as a parent (mixin) of the created
-class.
+extra string arguments, like Ace3's `NewAddon(name, "AceEvent-3.0", …)`. Give the
+`...` vararg a **backtick** type to model this: each string-literal argument past
+the class-name position is added as a parent (mixin) of the created class.
 
 ```lua
 local AceAddon = LibStub("AceAddon-3.0")
@@ -675,10 +647,9 @@ Addon:Print("hello")                           -- from AceConsole-3.0
 function Addon:OnLogin() end
 ```
 
-`MyAddon` is created inheriting `AceAddon` **and** `AceEvent-3.0` and
-`AceConsole-3.0`, so their instance methods resolve on the addon object (and on
-`self` inside its methods) without hand-writing `---@class MyAddon : AceEvent-3.0, …`.
-This is built into the bundled Ace3 typings for `NewAddon` and `NewModule`.
+The libraries' methods resolve on the addon object and on `self` inside its
+methods, without hand-writing `---@class MyAddon : AceEvent-3.0, …`. This is built
+into the bundled Ace3 typings for `NewAddon` and `NewModule`.
 
 Embedding a library into an existing table, `LibStub("AceTimer-3.0"):Embed(obj)`,
 is typed the same way through the bundled `Embed` typings, an

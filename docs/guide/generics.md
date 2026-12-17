@@ -16,7 +16,7 @@ local s = identity("hello") -- s: string
 local n = identity(42)       -- n: number
 ```
 
-The LS infers `T` from the argument and propagates it to the return type. No explicit type annotation needed at the call site.
+The LS infers `T` from the argument and propagates it to the return type.
 
 ### Constrained generics
 
@@ -77,11 +77,9 @@ function New(elementType) end
 New("")  -- suggests Element, SliderElement, ToggleElement - but never an unrelated class
 ```
 
-An unconstrained `` `T` `` (a bare `@generic T`) offers every known class, so adding a constraint (`@generic T: Base`) is the way to keep the suggestions focused on the relevant subtree.
-
 ## Parameterized classes
 
-Classes can declare type parameters that their methods and fields reference:
+Classes can declare type parameters that their methods and fields reference, without redeclaring them with `@generic`:
 
 ```lua
 ---@class Container<T>
@@ -106,14 +104,6 @@ local n = names:Get()   -- n: string
 names.items             -- string[]
 ```
 
-Methods on a parameterized class automatically inherit the class-level type parameters - no need to redeclare them with `@generic`:
-
-```lua
--- Just use T directly
----@param value T
-function MyClass:Set(value) end
-```
-
 ### Type argument checking at call sites
 
 When an argument and parameter are the same parameterized class (or the argument is
@@ -131,8 +121,7 @@ wantBool(nums)   -- type-mismatch: expected Container<boolean>, got Container<nu
 
 Every non-nil member of a union type argument must be compatible:
 `Container<boolean?>` passes as a `Container<boolean>`, but
-`Container<boolean | number>` warns. Positions whose expected or actual type
-argument is unconstrained (`any` or an unresolved generic) are skipped.
+`Container<boolean | number>` warns.
 
 ### Parameterized inheritance
 
@@ -154,11 +143,6 @@ local BoolBox = {}
 local b = {}
 local v = b:Get()   -- v: number  (inherited Box:Get with T = number)
 ```
-
-Only **identity forwarding** parents (`Child<T> : Parent<T>`, same parameters in the
-same order) are linked this way. A parent that binds a concrete type
-(`Child<T> : Parent<string>`) or reorders parameters is not registered as a
-parameterized subtype, since the type arguments can't be compared positionally.
 
 ### Type parameter constraints
 
@@ -240,9 +224,9 @@ w:Dispatch("Hide")   -- ok
 w:Dispatch("Nope")   -- generic-constraint-mismatch: "Nope" is not a method of Widget
 ```
 
-For subclasses, the receiver's full surface (own + inherited methods) satisfies the constraint, and completions, references, and rename all see the resolved set. `keyof self` only fires for method calls (`:` syntax). A direct function call where `self` is passed explicitly won't enforce the constraint.
+`keyof self` only applies to method calls (`:` syntax): a direct function call where `self` is passed explicitly won't enforce the constraint.
 
-`keyof self` / `keyof ClassName` is also usable directly as a parameter type (no generic needed), and composes in overloads and intersections - see [`keyof T`](/reference/annotations#keyof-t) in the annotation reference. That is how the built-in AceEvent-3.0 stub types its handler arguments, so `self:RegisterEvent("PLAYER_LOGIN")` navigates to and checks `self:PLAYER_LOGIN`.
+`keyof self` / `keyof ClassName` is also usable directly as a parameter type (no generic needed); see [`keyof T`](/reference/annotations#keyof-t) in the annotation reference. That is how the built-in AceEvent-3.0 stub types its handler arguments, so `self:RegisterEvent("PLAYER_LOGIN")` navigates to and checks `self:PLAYER_LOGIN`.
 
 ### Bracket-index fields
 
@@ -280,7 +264,7 @@ reg:Fire("event", 42, 5) -- type-mismatch: position 1 expects string
 ```
 
 - `params<F>` is only valid in the vararg slot (`@param ... params<F>`)
-- `returns<F>` resolves to F's return values: all of them when it is the last `@return` (`local ok, err = reg:Fire(...)` types both when F returns two values), only F's first when another `@return` follows it, as Lua truncates `return f(), x`
+- `returns<F>` resolves to F's return values: all of them when it is the last `@return` (`local ok, err = reg:Fire(...)` types both when F returns two values), only F's first when another `@return` follows it
 
 ### Projections in inline `fun()` return types
 
@@ -344,8 +328,6 @@ local result = Mixin(f, Draggable, Resizable, Scrollable)
 -- result: Frame & Draggable & Resizable & Scrollable
 ```
 
-There's no limit on the number of arguments - they all flow into the intersection.
-
 A variadic generic can also be the only generic parameter:
 
 ```lua
@@ -360,7 +342,7 @@ local obj = CreateFromMixins(Draggable, Resizable)
 
 The leading `&` makes the return a single value, the intersection of the arguments; a bare `@return ...M` would be a [variadic return](/guide/multi-return#variadic-returns-return-t) instead.
 
-When no excess arguments are provided, the variadic generic stays unbound and is filtered out, leaving just the non-variadic parts of the return type. An excess argument whose type isn't known contributes `any` (`Frame & any`), so the result isn't checked for members only that argument could provide.
+An excess argument whose type isn't known contributes `any` (`Frame & any`), so the result isn't checked for members only that argument could provide.
 
 ## How inference works
 
@@ -370,13 +352,11 @@ The LS infers generic bindings from multiple sources:
 2. **Structural matching**: `T[]` extracts T from an array's element type; `table<K,V>` extracts from map types
 3. **Backtick resolution**: `` `T` `` resolves a string literal as a class name
 4. **Function-type extraction**: `fun(): T` extracts T from a callback's return type
-5. **Receiver type_args**: for `@class Foo<T>`, calling a method on `---@type Foo<string>` binds T from the receiver
+5. **Receiver type arguments**: for `@class Foo<T>`, calling a method on `---@type Foo<string>` binds T from the receiver
 
-Inference runs per-call and doesn't persist. Each call site resolves its own bindings independently.
+An unannotated parameter can become a generic of its function. This happens when nothing else types it and the function returns a call that binds a generic from it, such as `return Mixin(f, mixin)` or `Mixin(f, mixin); return f` (`mixin: T1`). Calls of the function then bind it from their argument, as if you had written `@generic`; a call that leaves the argument out gets the rest of the type (`Frame`).
 
-An unannotated parameter can become a generic of its function. This happens when nothing else types it and the function returns a call that binds a generic from it, such as `return Mixin(f, mixin)` or `Mixin(f, mixin); return f` (`mixin: T1`). Calls of the function then bind it from their argument, as if you had written `@generic`; a call that leaves the argument out gets the rest of the type (`Frame`). A call that binds the generic from another argument as well, such as `next(t, key)`, doesn't make the parameter generic, and neither does a constrained generic such as `math.max`'s `Number: number` or a type-name string (`` `T` ``, `LibStub:NewLibrary(major)`).
-
-A function marked `@stores-into N` does type the list it stores into: a table created as `{}`, held in a local or a field, and passed as argument `N`, a `T[]` parameter, gets, as elements, the types of the arguments passed for that signature's `T` parameters. The built-in stubs mark `table.insert`, so `table.insert(list, item)` makes `list` an `Item[]`. Mark your own insert helpers the same way:
+A function marked `@stores-into N` types the list it stores into. When argument `N`, a `T[]` parameter, is a table created as `{}` and held in a local or a field, the arguments passed for the `T` parameters give it its element type. The built-in stubs mark `table.insert`, so `table.insert(list, item)` makes `list` an `Item[]`. Mark your own insert helpers the same way:
 
 ```lua
 ---@generic T

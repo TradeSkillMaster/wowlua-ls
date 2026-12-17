@@ -1,6 +1,6 @@
 # Metatable Inference
 
-WoW addon OOP is built on metatables. wowlua-ls understands `setmetatable`, `__index` chains, `__call`, operator metamethods, and `getmetatable` - often without any annotations at all.
+WoW addon OOP is built on metatables, and wowlua-ls follows them, often without any annotations at all.
 
 ## `setmetatable` + `__index`
 
@@ -17,28 +17,6 @@ end
 local obj = setmetatable({ name = "test" }, MyClass)
 obj:GetName() -- found on MyClass via __index
 obj.name      -- string (direct field, takes priority)
-```
-
-The LS traces the metatable chain: `obj` → metatable `MyClass` → `__index` is `MyClass` → `GetName` is found.
-
-### Self-referential metatables
-
-The `mt.__index = mt` pattern is the most common in WoW addons, and it's fully supported:
-
-```lua
-local M = {}
-M.__index = M
-
-function M.new()
-    return setmetatable({}, M)
-end
-
-function M:method()
-    return "hello"
-end
-
-local inst = M.new()
-inst:method() -- resolves through __index = M
 ```
 
 ### Chained metatables
@@ -163,8 +141,6 @@ c.x             -- number
 
 Supported metamethods: `__add` (+), `__sub` (-), `__mul` (*), `__div` (/), `__mod` (%), `__pow` (^), `__concat` (..), `__unm` (unary -), `__len` (#).
 
-The LS checks the table's metatable first, then the table itself (for `@class` tables with metamethods as direct fields).
-
 ## `getmetatable()`
 
 Returns the raw metatable:
@@ -191,14 +167,9 @@ local inst = setmetatable({}, Tooltip)
 inst:Show() -- resolved
 ```
 
-The LS tries three sources for the class name (in priority order):
-1. `__index` as a direct table with `class_name`
-2. The metatable itself having `class_name`
-3. `__index` as a function that returns access to a class-typed table
-
 ## Cross-file support
 
-Metatable inference works across files when the `__index` target is a `@class` table (since those are globally registered). For unannotated metatables in other files, add a `@class` annotation to get cross-file resolution.
+Metatable inference works across files when the `__index` target is a `@class` table. For unannotated metatables in other files, add a `@class` annotation to get cross-file resolution.
 
 The fields a constructor sets on the instance it builds with `setmetatable` (the entries of the table it passes, and the fields it writes on the instance afterwards) are fields of the instance's class, in every file:
 
@@ -235,4 +206,3 @@ The LS resolves a lot from metatables alone, but there are cases where annotatio
 | Factory returning `setmetatable({}, self)` | Add `@class ClassName` on the class table and `@return ClassName` on the factory |
 | Complex multi-file class | Use `@class` + `@field` |
 | Dynamic `__index` function | Inference may not follow - use `@class` |
-| `__index` from another file | Needs `@class` on the target for cross-file |
