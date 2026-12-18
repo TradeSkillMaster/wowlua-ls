@@ -145,6 +145,11 @@ impl AnalysisResult {
                             && let Some(refined) = self.refine_any_field_type(field_info)
                         {
                             (self.format_type_accessible(&refined, &[enclosing_class]), Some(refined), false)
+                        } else if matches!(ann, ValueType::Any)
+                            && let Some(listed) = self.ir.listed_placeholder_type(table_idx, &field_name)
+                        {
+                            // What a read of the field gives, where nothing in this file read it.
+                            (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
                         } else if let Some(enriched) = self.enrich_class_field(field_info, ann) {
                             // A class annotation the cross-file funcall scanner gave a
                             // `self.field = Lib("X"):New(...)` idiom field; in the
@@ -166,6 +171,9 @@ impl AnalysisResult {
                     {
                         let s = self.format_type_accessible(&written, &[enclosing_class]);
                         (s, Some(written), false)
+                    } else if let Some(listed) = self.ir.listed_placeholder_type(table_idx, &field_name) {
+                        // What a read of the field gives, where nothing in this file read it.
+                        (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
                     } else {
                         let (exprs, skip_primary) = self.field_union_exprs(field_info);
                         let mut types: Vec<ValueType> = Vec::new();

@@ -2290,15 +2290,9 @@ impl<'a> Analysis<'a> {
                                     if let Some(vt) = explicit_val {
                                         subs.insert(v_name.clone(), vt);
                                     } else {
-                                        let fields: Vec<(ExprId, Option<ValueType>)> = self.ir.table(table_idx).fields.values()
-                                            .map(|f| (f.expr, f.annotation.clone())).collect();
-                                        if !fields.is_empty() {
-                                            let field_types: Vec<ValueType> = fields.into_iter()
-                                                .filter_map(|(expr_id, ann)| self.field_value_type(expr_id, ann))
-                                                .collect();
-                                            if let Some(union_type) = Self::union_of(field_types) {
-                                                subs.insert(v_name.clone(), union_type);
-                                            }
+                                        let field_types = self.record_field_types(table_idx);
+                                        if let Some(union_type) = Self::union_of(field_types) {
+                                            subs.insert(v_name.clone(), union_type);
                                         }
                                     }
                                 }
@@ -2345,12 +2339,8 @@ impl<'a> Analysis<'a> {
                                         if !val_types.is_empty() {
                                             subs.insert(v_name.clone(), self.ir.dedupe_union_tables(ValueType::make_union(val_types)));
                                         } else {
-                                            // Collect fields first to avoid borrow conflict with resolve_expr
-                                            let fields: Vec<(ExprId, Option<ValueType>)> = table_indices.iter()
-                                                .flat_map(|&ti| self.ir.table(ti).fields.values().map(|f| (f.expr, f.annotation.clone())).collect::<Vec<_>>())
-                                                .collect();
-                                            let field_types: Vec<ValueType> = fields.into_iter()
-                                                .filter_map(|(expr_id, ann)| self.field_value_type(expr_id, ann))
+                                            let field_types: Vec<ValueType> = table_indices.iter()
+                                                .flat_map(|&ti| self.record_field_types(ti))
                                                 .collect();
                                             if let Some(union_type) = Self::union_of(field_types) {
                                                 subs.insert(v_name.clone(), self.ir.dedupe_union_tables(union_type));
@@ -2730,7 +2720,7 @@ impl<'a> Analysis<'a> {
     /// annotation (`---@type T` on a constructor entry, a class `@field`), else its
     /// value's type. A placeholder `any` annotation defers to the value, which
     /// refines it (`ctor_placeholder_fields`).
-    fn field_value_type(&mut self, expr: ExprId, annotation: Option<ValueType>) -> Option<ValueType> {
+    pub(super) fn field_value_type(&mut self, expr: ExprId, annotation: Option<ValueType>) -> Option<ValueType> {
         annotation.filter(|a| !matches!(a, ValueType::Any)).or_else(|| self.resolve_expr(expr))
     }
 

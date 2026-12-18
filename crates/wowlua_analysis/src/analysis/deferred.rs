@@ -1213,6 +1213,90 @@ impl Ir {
         true
     }
 
+    /// The type a read of `field_name` through `table_idx` would give a field the
+    /// build only says exists ([`field_is_coarse_placeholder`]) that nothing in this
+    /// file read, so no `ensure_*_overlay` installed: what a table's listing shows
+    /// for it (a hover of the table, at any depth). The same harvests, in the order
+    /// [`fetch_cross_file_field`](crate::analysis::Analysis) tries them, read without
+    /// overlaying: the class harvest of a workspace `@class`'s field, else a slot's
+    /// (before a call field's, the call being one write of it), a call field's, a
+    /// table field's. `None` in a harvest, which takes no more than its reads.
+    pub fn listed_placeholder_type(&self, table_idx: TableIndex, field_name: &str) -> Option<ValueType> {
+        if harvesting() {
+            return None;
+        }
+        let ext = &self.ext;
+        if ext.deferred_class_field_paths.is_empty() && ext.deferred_call_fields.is_empty()
+            && ext.deferred_table_fields.is_empty() && ext.deferred_slot_fields.is_empty()
+        {
+            return None;
+        }
+        let (slot, fi) = self.unrefined_field(table_idx, field_name)?;
+        // This file's copy of a workspace table's field (a table standing for a
+        // class, an imported parent field, a view of the addon namespace) lists
+        // the field of the table it copies: the class's own field, or the copy
+        // itself where the harvests key it by its value (a slot, a call field).
+        let (slot, fi) = if slot.is_external() {
+            (slot, fi)
+        } else {
+            if fi.written_in_file() || !fi.expr.is_external() {
+                return None;
+            }
+            match self.field_owner_table(slot, field_name).filter(|o| o.is_external()) {
+                Some(owner) => {
+                    if let Some(overlaid) = self.overlay_fields.get(&owner).and_then(|m| m.get(field_name)) {
+                        return (overlaid.expr == fi.expr).then(|| overlaid.annotation.clone()).flatten();
+                    }
+                    match ext.table(owner).fields.get(field_name).filter(|own| own.expr == fi.expr) {
+                        Some(own) => (owner, own),
+                        None => (slot, fi),
+                    }
+                }
+                None => (slot, fi),
+            }
+        };
+        if !field_is_coarse_placeholder(fi, ext) {
+            return None;
+        }
+        let reader = self.file_path.as_deref();
+        if let Some(class) = self.table(slot).class_name.as_ref().filter(|c| ext.deferred_class_field_paths.contains_key(*c))
+            && class_field_scan_typed(fi, ext, class, field_name)
+            && let Some(ty) = resolve_deferred_class_field_type_in(ext, class, field_name, reader)
+        {
+            return Some(match call_object_methods(self, fi) {
+                Some(methods) => with_class_call_object(ty, methods),
+                None => ty,
+            });
+        }
+        let expr = fi.expr;
+        let mut deps = HashSet::default();
+        let slot_type = |deps: &mut HashSet<PathBuf>| {
+            let spec = ext.deferred_slot_fields.get(&expr)?;
+            let scanned_table = matches!(fi.annotation, Some(ValueType::Table(Some(_))))
+                || matches!(ext.expr(expr), Expr::Literal(ValueType::Table(Some(_))));
+            deferred_slot_type(ext, spec, SlotKey::Field(expr), reader, deps)
+                .filter(|ty| !(scanned_table && contains_bare_table(ty)))
+        };
+        if ext.deferred_call_fields.contains_key(&expr) {
+            if let Some(ty) = slot_type(&mut deps) {
+                return Some(ty);
+            }
+            let methods = call_object_methods(self, fi);
+            return resolve_deferred_call_field_type(ext, expr)
+                .filter(|ty| !says_no_more_than_any(ty))
+                .map(|ty| match methods {
+                    Some(t) => with_call_object(ty, t),
+                    None => ty,
+                });
+        }
+        if ext.deferred_table_fields.contains_key(&expr)
+            && let Some(ty) = deferred_table_field_type(ext, expr, &mut deps).filter(|ty| !contains_bare_table(ty))
+        {
+            return Some(ty);
+        }
+        slot_type(&mut deps)
+    }
+
     /// The table holding the field a read of `field_name` through `table_idx` sees
     /// ([`field_slot`](Self::field_slot)) and the field there, unless this file
     /// already overlays it: the coarse field an `ensure_*_overlay` may refine.

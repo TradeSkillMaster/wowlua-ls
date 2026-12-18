@@ -883,12 +883,18 @@ What the scan's types used to stand in for, the harvest does:
   a run-time key of it as any entry or `nil`, as its file does. A table filled after it
   is built (`t = {}` then `t.k = v`, `t[k] = v`) isn't closed.
 - **Listings.** A hover listing a table in another file shows each field a read of it
-  would show: an analysis reads, after its fixpoint, the fields of every table its
-  values hold or its constructors build that the build only says exist
-  (`field_is_coarse_placeholder`: a call's, a local's, a reference's), and the
-  workspace table a constructor it builds empty stands for (`warm_listed_placeholders`).
-  Top-level analyses only, placeholders only: warming every listed field harvested
-  files nothing else reads (Baganator over its budget).
+  would show, at any depth: a field the build only says exists
+  (`field_is_coarse_placeholder`: a call's, a local's, a reference's) that nothing in
+  the file read is read through its harvest when the listing shows it
+  (`Ir::listed_placeholder_type`, from `format_listed_field_type` and a field's own
+  hover), in the order `fetch_cross_file_field` tries them — the class harvest, a
+  slot's, a call field's, a table field's — without overlaying it; a file's copy of the
+  field (its `---@class` local of a workspace class, a view of the addon namespace)
+  lists the field it copies. The harvests run when a hover asks, memoized as reads'
+  are: `check` and diagnostics never pay for a listing (warming every table's
+  placeholders after the fixpoint cost TSM 120 analyses and FramexmlAnnotations 751,
+  and still missed the tables a listing shows nested). Iterating a record
+  (`pairs(ns.Options)`) reads each field as a read of it would (`record_field_types`).
 - **Displays.** A slot's harvested function hovers as that function; a constructor
   entry's write site shows the constructor's value when the slot's copy says `any`; a
   scan-placeholder `any` beside a file's own writes is narrowed by `Mixin(f.x, M)` from

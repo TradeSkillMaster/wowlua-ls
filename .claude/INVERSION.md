@@ -785,6 +785,39 @@ before listing warming):
   `addon_ns_class_files`, `callable_classes`) and the scan's `MaybeCallable`, which
   the build reads as `Unknown` since the second round.
 
+## Slice 5 status (2026-12-18, seventh round)
+
+Listings read the harvest when they are shown (ARCHITECTURE.md, "Listings"). Round six
+warmed, after every top-level fixpoint, the placeholders of the tables the file's values
+held, which cost `check` analyses no hover asked for and missed every table a listing
+shows nested (`Search: { Events: {...} }`) or reaches through a file's `---@class` local
+of a workspace class. A field the build only says exists is now read through its
+harvest when a hover lists it, at any depth, or hovers it unread
+(`Ir::listed_placeholder_type`), and the warm is gone. Iterating a record reads each
+entry as a read does (`record_field_types`: `for _, option in pairs(ns.Options)`), which
+literal retirement needs.
+
+Gate against main: `check` and `crossfile-types` unchanged in every workspace;
+`dump-types` no hover typed on main is untyped, 11 gain a type (wow-ui-source
+iterations), and about 110,800 listed fields typed `any` on main show their type
+(DeadlyBossMods 39,187: the `DBM` and `bossModPrototype` class listings; wow-ui-source
+50,604, Auctionator 7,023, Baganator 6,263, TestProject 3,023, Coolinator 2,465). 61
+listed fields go `table` → `any?` (wow-ui-source `targetScale` 58, `playerActor` 3):
+the build's bare-`table` placeholder the warm left, where the defining files read
+`any?` too. Analyses (main → now): TSM 658 → 541 (698 files), DeadlyBossMods 269 → 227,
+Auctionator 348 → 341, Baganator 216 → 212, FramexmlAnnotations 751 → 0, wow-ui-source
+287 → 208, UtilityHub, NumyTest, Coolinator, PranGearView, NumyConfig and
+Numdelicious_QoL_Tweaks 2 fewer each; `check` times TSM 2.0 → 1.85 s, DeadlyBossMods
+2.1 → 1.9 s, Auctionator and Baganator unchanged. A cold hover of a large class listing
+(DBM's `---@class DBM` local) takes as long as on main, its harvests moved from the
+analysis to the hover.
+
+Measured with the build's literal typing off (as in round six), against main: 541 hovers
+lose their type (wow-ui-source 539, TravelAgent 2; Auctionator's and Baganator's
+`option` iterations now typed), listed fields 207,692 `any` (wow-ui-source 203,259, of
+which ~137,000 are `Enum` members `EnvironmentCleanup.lua` writes `nil`), Baganator 219
+analyses (budget 220).
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

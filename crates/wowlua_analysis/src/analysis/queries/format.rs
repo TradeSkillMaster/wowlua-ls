@@ -776,14 +776,24 @@ impl AnalysisResult {
 
     /// Format a single field line for enum or regular table display.
     /// Enum fields show `name = value`, non-enum fields show `name: type`.
-    pub(super) fn format_enum_field_line(&self, indent: &str, name: &str, field_info: &FieldInfo, is_enum: bool, depth: usize) -> String {
+    pub(super) fn format_enum_field_line(&self, indent: &str, table: TableIndex, name: &str, field_info: &FieldInfo, is_enum: bool, depth: usize) -> String {
         if is_enum
             && let Some(val) = self.get_field_literal_value(field_info)
         {
             return format!("{}{} = {}", indent, name, val);
         }
-        let type_str = self.format_field_type(field_info, depth);
+        let type_str = self.format_listed_field_type(table, name, field_info, depth);
         format!("{}{}: {}", indent, name, type_str)
+    }
+
+    /// The type a listing of `table` shows for its field `name` (`field_info`): a
+    /// field the build only says exists shows what a read of it would give
+    /// (`Ir::listed_placeholder_type`), else as [`Self::format_field_type`] does.
+    pub(super) fn format_listed_field_type(&self, table: TableIndex, name: &str, field_info: &FieldInfo, depth: usize) -> String {
+        match self.ir.listed_placeholder_type(table, name) {
+            Some(ty) => self.format_type_depth(&ty, depth + 1),
+            None => self.format_field_type(field_info, depth),
+        }
     }
 
     pub(super) fn narrow_type_for_display(&self, resolved: &ValueType, symbol_idx: SymbolIndex, offset: u32) -> Option<ValueType> {
@@ -1399,7 +1409,7 @@ impl AnalysisResult {
             let is_enum = self.table(table_idx).enum_kind.is_enum();
             let is_accessible = |fi: &FieldInfo| self.visible_from(fi.visibility, table_idx, viewers);
             for (owner, name, field_info) in self.class_fields_in_definition_order(table_idx, &mut seen, is_accessible) {
-                fields.push((self.format_enum_field_line(indent, name, field_info, is_enum, 0), self.field_description(owner, name)));
+                fields.push((self.format_enum_field_line(indent, owner, name, field_info, is_enum, 0), self.field_description(owner, name)));
             }
         }
         let last = fields.len().saturating_sub(1);
@@ -1860,7 +1870,7 @@ impl AnalysisResult {
                     let is_enum = table.enum_kind.is_enum();
                     let fields: Vec<String> = self.class_fields_in_definition_order(*table_idx, &mut HashSet::default(), |_| true)
                         .into_iter()
-                        .map(|(_, name, field_info)| self.format_enum_field_line(&indent, name, field_info, is_enum, depth))
+                        .map(|(owner, name, field_info)| self.format_enum_field_line(&indent, owner, name, field_info, is_enum, depth))
                         .collect();
                     if fields.is_empty() {
                         return class_name.clone();
@@ -1881,7 +1891,9 @@ impl AnalysisResult {
                     // Compact inline format for small nested anonymous tables
                     // (e.g. value_type in arrays: `{id: number, name: string}[]`)
                     let mut fields: Vec<String> = table.fields.iter().map(|(name, field_info)| {
-                        let type_str = self.format_field_type(field_info, depth);
+                        // This file's overlay of the field, as a read of it sees it.
+                        let field_info = overlay.and_then(|o| o.get(name)).unwrap_or(field_info);
+                        let type_str = self.format_listed_field_type(*table_idx, name, field_info, depth);
                         format!("{}: {}", name, type_str)
                     }).collect();
                     fields.sort();
@@ -1896,10 +1908,12 @@ impl AnalysisResult {
                     let copied = self.ir.is_call_object(*table_idx).then_some(&table.parent_classes).into_iter().flatten();
                     let copied_fields = copied.flat_map(|&parent| {
                         self.ir.overlay_fields.get(&parent).into_iter().flatten().chain(&self.table(parent).fields)
+                            .map(move |(name, fi)| (parent, name, fi))
                     });
-                    for (name, field_info) in overlay.into_iter().flatten().chain(&table.fields).chain(copied_fields) {
+                    let own_fields = overlay.into_iter().flatten().chain(&table.fields).map(|(name, fi)| (*table_idx, name, fi));
+                    for (owner, name, field_info) in own_fields.chain(copied_fields) {
                         if seen.insert(name.as_str()) {
-                            let type_str = self.format_field_type(field_info, depth);
+                            let type_str = self.format_listed_field_type(owner, name, field_info, depth);
                             fields.push(format!("{}{}: {}", indent, name, type_str));
                         }
                     }
