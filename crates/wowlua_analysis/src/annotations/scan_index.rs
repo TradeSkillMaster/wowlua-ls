@@ -76,6 +76,9 @@ pub fn read_by_scans(g: &ExternalGlobal) -> bool {
 impl StubScanIndex {
     /// The index of the stubs' declarations `globals` and `classes`.
     pub fn new(globals: &[ExternalGlobal], classes: &[ClassDecl]) -> Self {
+        // The stub sources' fields the scan only registers are typed as it reads
+        // them (`ClassDecl::inferred_field_types`): no harvest types them.
+        let classes = &*super::type_inferred_class_fields(classes);
         let returns = globals.iter()
             .filter(|g| !g.returns.is_empty())
             .filter_map(|g| {

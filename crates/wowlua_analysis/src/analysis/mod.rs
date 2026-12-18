@@ -1157,6 +1157,10 @@ pub struct Ir {
     /// class) — of a class whose only Lua file this is, or one other files write too:
     /// the class and field, whose writes on all of them the field reads.
     pub class_peers: HashMap<ExprId, (TableIndex, String)>,
+    /// Of the `class_peers`, those of a field only this file writes, which read a
+    /// constructor's `nil` entry among the copies' writes too, as the class harvest
+    /// reads them together (`deferred::accumulate_class_fields_in_file`).
+    pub class_peers_with_nil: HashSet<ExprId>,
     /// For each slot field this file writes, by its workspace value: an expr typed
     /// by what the other files writing it write there, the file's own writes aside
     /// (`Ir::slot_field_other_writes`), or `None` when that is unknown.
@@ -3026,6 +3030,26 @@ impl Ir {
 
     /// Whether `vt` says no more than "a table": a bare `table`, or a shapeless one
     /// (`TableInfo::is_shapeless`, a `{}`) this file adds no fields to.
+    /// Whether the first write of a field, `primary` (resolved to `primary_ty`), is
+    /// an empty table (`C.pages = {}`): one only initializing the field, as a `nil`
+    /// one does, when a later write replaces it with a table saying more
+    /// (`self.pages = { general = … }`, [`Self::is_typed_table_type`]), which the
+    /// class harvest drops beside it too (`deferred::gate_class_fields`).
+    pub fn empty_table_initializer(&self, primary: ExprId, primary_ty: Option<&ValueType>) -> bool {
+        !primary.is_external()
+            && matches!(self.expr(primary), Expr::TableConstructor(_))
+            && primary_ty.is_some_and(|ty| self.is_shapeless_table_type(ty))
+    }
+
+    /// Whether `vt` is a table saying more than "a table": fields or elements.
+    pub fn is_typed_table_type(&self, vt: &ValueType) -> bool {
+        match vt {
+            ValueType::Table(Some(_)) => !self.is_shapeless_table_type(vt),
+            ValueType::TableShape(_) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_shapeless_table_type(&self, vt: &ValueType) -> bool {
         match vt {
             ValueType::Table(None) => true,
@@ -3549,8 +3573,14 @@ impl Ir {
     /// the copies writing none left out. A constructor's `nil` entry only declares the
     /// field, as to the harvest (`accumulate_class_fields_in_file`).
     pub fn class_copy_writes(&self, class: TableIndex, field_name: &str) -> Vec<Vec<ExprId>> {
+        self.class_copy_writes_of(class, field_name, false)
+    }
+
+    /// [`Self::class_copy_writes`], a constructor's `nil` entry among them when
+    /// `with_nil`.
+    pub fn class_copy_writes_of(&self, class: TableIndex, field_name: &str, with_nil: bool) -> Vec<Vec<ExprId>> {
         let declared_nil = |t: TableIndex, e: ExprId| {
-            self.ctor_merged_class.contains_key(&t) && matches!(self.expr(e), Expr::Literal(ValueType::Nil))
+            !with_nil && self.ctor_merged_class.contains_key(&t) && matches!(self.expr(e), Expr::Literal(ValueType::Nil))
         };
         let tables = self.class_copies(class).filter_map(|t| Some((t, self.tables[t.val()].fields.get(field_name)?)));
         let overlay = self.overlay_fields.get(&class).and_then(|m| m.get(field_name)).map(|fi| (class, fi));
@@ -3562,11 +3592,25 @@ impl Ir {
             .collect()
     }
 
+    /// Whether this file writes the field `field_name` of the workspace class `class`
+    /// on more than one of its copies of the class, each holding writes the others
+    /// lack (a constructor's entry, `nil` included, and a method's `self` write) —
+    /// not copies sharing one field (a class declared more than once).
+    pub fn writes_spread_over_copies(&self, class: TableIndex, field_name: &str) -> bool {
+        let mut writes = self.class_copy_writes_of(class, field_name, true);
+        for copy in &mut writes {
+            copy.sort_unstable();
+        }
+        writes.sort_unstable();
+        writes.dedup();
+        writes.len() > 1
+    }
+
     /// The writes on all of this file's copies of a class field whose primary write
     /// is `primary`, for one read off all of them (`Self::class_peers`).
     pub fn class_peer_writes(&self, primary: ExprId) -> Vec<ExprId> {
         let Some((class, field)) = self.class_peers.get(&primary) else { return Vec::new() };
-        self.class_copy_writes(*class, field).into_iter().flatten().collect()
+        self.class_copy_writes_of(*class, field, self.class_peers_with_nil.contains(&primary)).into_iter().flatten().collect()
     }
 
     /// The first of this file's tables of the workspace class `class`
@@ -5393,6 +5437,7 @@ impl<'a> Analysis<'a> {
                 harvest_refined_fields: HashSet::default(),
                 carried_fields: HashSet::default(),
                 class_peers: HashMap::default(),
+                class_peers_with_nil: HashSet::default(),
                 slot_others: HashMap::default(),
                 class_slots: HashMap::default(),
                 own_map_slots: HashMap::default(),

@@ -507,6 +507,12 @@ impl AnalysisResult {
         let owner_field = slot
             .or(declared)
             .or_else(|| owners.iter().take(owners.len() - 1).find_map(|&t| self.get_field(t, field)).filter(says_something))
+            // A `---@class` constructor's entry is a field of the declaration it
+            // merges into, where it reads the file's writes on all its copies of
+            // the class (`Ir::class_peers`).
+            .or_else(|| self.ir.ctor_merged_class.get(&ctor)
+                .and_then(|&decl| self.get_field(decl, field))
+                .filter(|fi| self.ir.class_peers.contains_key(&fi.expr)))
             .or_else(|| class.and_then(|c| self.get_field(c, field)).filter(says_something));
         // A slot's copy of an entry that says no more than `any` there shows what
         // the constructor writes, which the slot's readers take.
@@ -689,6 +695,11 @@ impl AnalysisResult {
                 None => written,
             };
             self.format_type_depth(&written.widen_literals(), 1)
+        } else if let Some(listed) = chain.as_ref().and_then(|(table_idx, field_name, ..)| self.ir.listed_field_type(*table_idx, field_name)) {
+            // A field whose type other files give that nothing in the file read (a
+            // receiver this file only writes elements through) shows as its hover
+            // does (`Ir::listed_field_type`).
+            self.format_type_depth(&listed.widen_literals(), 1)
         } else {
             match field {
                 // Widened, as a global's: a field's writes hold the literals written. The

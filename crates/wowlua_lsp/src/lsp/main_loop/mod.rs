@@ -3709,7 +3709,10 @@ mod tests {
         let own = scan_paths_with_overrides(&user, &HashSet::default(), None, &none, &creates);
         let index = StubScanIndex::new(&stubs.globals, &stubs.classes);
         let split = ScanDecls::new(&index, &own.globals, &own.classes);
-        let joined = ScanDecls::new(&none, stubs.globals.iter().chain(&own.globals), stubs.classes.iter().chain(&own.classes));
+        // The stub declarations as the stub blob reads them: the fields the scan only
+        // registers typed as it reads them off their values.
+        let stub_classes = crate::annotations::type_inferred_class_fields(&stubs.classes);
+        let joined = ScanDecls::new(&none, stubs.globals.iter().chain(&own.globals), stub_classes.iter().chain(&own.classes));
 
         // What the views list, in order.
         let annotated = |d: &ScanDecls| d.annotated().map(|g| format!("{g:?}")).collect::<Vec<_>>();
@@ -3742,7 +3745,7 @@ mod tests {
 
         // The reverse-dependency graph: the index's edges joined with the workspace's.
         let joined_rev = crate::annotations::reverse_dependencies(
-            stubs.classes.iter().chain(&own.classes), std::iter::empty(), stubs.globals.iter().chain(&own.globals),
+            stub_classes.iter().chain(&own.classes), std::iter::empty(), stubs.globals.iter().chain(&own.globals),
         );
         let own_rev = crate::annotations::reverse_dependencies(&own.classes, std::iter::empty(), &own.globals);
         for (name, referrers) in &joined_rev {

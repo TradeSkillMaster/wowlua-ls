@@ -1636,6 +1636,7 @@ pub fn scan_method_typed_self_fields(
         results.push(TypedSelfField {
             visibility: default_visibility_for_name(&write.name, implicit_protected_prefix),
             class_name: write.class_name, field_name: write.name, annotation_type, byte_range: write.range, inferred: false,
+            inferred_type: None,
         });
     }
     results
@@ -1826,13 +1827,17 @@ pub fn scan_method_bare_self_fields(
     let mut results = Vec::new();
     for write in class_field_writes(root, known_classes) {
         if write.declared.is_some() { continue; }
-        let annotation_type = if write.mixed {
-            AnnotationType::Simple("any".into())
-        } else if write.call.is_some() {
-            continue;
-        } else {
-            let Some(annotation_type) = write.bare else { continue };
-            annotation_type
+        // The field exists; what its writes hold is the class harvest's
+        // (`deferred::class_field_scan_typed`): the scan types no value. An empty
+        // table is a table its writes fill (`Ir::is_bare_scan_placeholder`). The
+        // type it reads off the value is the stub blob's, which has no harvest
+        // (`ClassDecl::inferred_field_types`).
+        let (annotation_type, inferred_type) = match write.bare {
+            _ if write.mixed => (AnnotationType::Simple("any".into()), None),
+            _ if write.call.is_some() => continue,
+            None => continue,
+            Some(AnnotationType::Simple(name)) if name == "table" => (AnnotationType::Simple("table".into()), None),
+            Some(ty) => (AnnotationType::Simple("any".into()), Some(ty)),
         };
         if already_captured.contains(&(write.class_name.clone(), write.name.clone())) {
             continue;
@@ -1840,13 +1845,17 @@ pub fn scan_method_bare_self_fields(
         results.push(TypedSelfField {
             visibility: default_visibility_for_name(&write.name, implicit_protected_prefix),
             class_name: write.class_name, field_name: write.name, annotation_type, byte_range: write.range, inferred: true,
+            inferred_type,
         });
     }
     results
 }
 
-/// The type a bare write of `value` through a `kind` receiver registers its field
-/// with, `None` for a value another scan covers or that declares nothing (`nil`).
+/// What a bare write of `value` through a `kind` receiver tells of its field's type,
+/// to tell its writes apart (`FieldWrite::kind`); `None` for a value another scan
+/// covers or that declares nothing (`nil`). The bare scan registers the field
+/// existence-only whatever it says, an empty table as a table
+/// (`scan_method_bare_self_fields`).
 fn bare_write_type(
     value: Option<&Expression<'_>>,
     param_types: &HashMap<String, AnnotationType>,

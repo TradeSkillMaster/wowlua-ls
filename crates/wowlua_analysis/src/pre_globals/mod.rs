@@ -1048,6 +1048,7 @@ fn method_replaces_placeholder(
     ctor_functions: &HashSet<(&str, &str)>,
     target: TableIndex,
     method_name: &str,
+    ctor_method: bool,
 ) -> bool {
     let table = &tables[target.ext_offset()];
     let Some(fi) = table.fields.get(method_name) else { return false };
@@ -1056,7 +1057,10 @@ fn method_replaces_placeholder(
         None => is_function_placeholder(fi, exprs, true),
         Some(class) => is_function_placeholder(fi, exprs, false)
             || (ctor_functions.contains(&(class.as_str(), method_name)) && literal(ValueType::Function(None)))
-            || (fi.from_scan && fi.annotation == Some(ValueType::Any) && literal(ValueType::Any)),
+            // A constructor's function entry a `self` write replaced
+            // (`ClassDecl::ctor_function_entries`) is the field's writes', which the
+            // class harvest types: the default and what replaces it.
+            || (fi.from_scan && fi.annotation == Some(ValueType::Any) && literal(ValueType::Any) && !ctor_method),
     }
 }
 
@@ -2941,7 +2945,7 @@ impl BuildContext {
                 if g.is_override {
                     self.tables[local_idx].fields.insert(method_name.clone(), field_info);
                     self.override_methods.insert(func_idx);
-                } else if method_replaces_placeholder(&self.tables, &self.exprs, &ctor_functions, target_idx, method_name) {
+                } else if method_replaces_placeholder(&self.tables, &self.exprs, &ctor_functions, target_idx, method_name, g.ctor_method) {
                     self.tables[local_idx].fields.insert(method_name.clone(), field_info);
                 } else {
                     self.tables[local_idx].fields.entry(method_name.clone()).or_insert(field_info);
@@ -4302,6 +4306,9 @@ impl PreResolvedGlobals {
         external_aliases: &[AliasDecl],
     ) -> PreResolvedGlobals {
         let returns_enum_paths = crate::annotations::build_returns_enum_paths(globals);
+        // No harvest types the stub sources' fields: those the scan only registers
+        // are typed as it reads them off their values (`ClassDecl::inferred_field_types`).
+        let external_classes = &*crate::annotations::type_inferred_class_fields(external_classes);
         let external_classes = &*crate::annotations::apply_enum_calls(external_classes, &returns_enum_paths);
         let globals = &*crate::annotations::apply_enum_call_globals(globals, &returns_enum_paths);
         // The stub sources have no harvest: a write the scan reads a type off the
@@ -4515,7 +4522,21 @@ impl PreResolvedGlobals {
                         continue;
                     }
                 }
-                self.tables[class_local].fields.entry(name).or_insert(fi);
+                // The class's own field its methods' `self` writes only register (the
+                // scan's existence placeholder) is the namespace's field, a slot of the
+                // files writing it.
+                let slot = self.deferred_slot_fields.contains_key(&fi.expr);
+                match self.tables[class_local].fields.entry(name) {
+                    std::collections::hash_map::Entry::Occupied(mut own)
+                        if slot && own.get().from_scan && own.get().annotation_text.is_none() && matches!(own.get().annotation, Some(ValueType::Any)) =>
+                    {
+                        own.insert(fi);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(fi);
+                    }
+                }
             }
         }
     }
@@ -6088,7 +6109,7 @@ mod tests {
             bare_inferred_field_names: crate::collections::HashSet::default(),
             typed_ctor_entries: crate::collections::HashSet::default(),
             ctor_function_entries: crate::collections::HashSet::default(),
-            untyped_ctor_entries: crate::collections::HashSet::default(), inferred_ctor_entries: crate::collections::HashSet::default(),
+            untyped_ctor_entries: crate::collections::HashSet::default(), inferred_ctor_entries: crate::collections::HashSet::default(), inferred_field_types: Default::default(),
             deferred_field_call_ranges: crate::collections::HashMap::default(),
             enum_call: None,
             secret_when: Vec::new(),

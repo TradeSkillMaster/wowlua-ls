@@ -3177,6 +3177,21 @@ impl<'a> Analysis<'a> {
     /// (`finalize_enum_kinds`), resolve from the actual assignment instead of
     /// collapsing to `any`. New fields (not already on the class table) are
     /// inserted wholesale.
+    /// Point the copies of the field `name` this file's subclasses of `class` took
+    /// while it held `placeholder` (prescan's inheritance) at its `upgraded` value.
+    fn retarget_inherited_copies(&mut self, class: TableIndex, name: &str, placeholder: ExprId, upgraded: &FieldInfo) {
+        for idx in 0..self.ir.tables.len() {
+            let table = &mut self.ir.tables[idx];
+            if !table.parent_classes.contains(&class) {
+                continue;
+            }
+            if let Some(copy) = table.fields.get_mut(name).filter(|copy| copy.expr == placeholder) {
+                copy.expr = upgraded.expr;
+                copy.extra_exprs.clone_from(&upgraded.extra_exprs);
+            }
+        }
+    }
+
     pub(super) fn merge_runtime_fields_into_class(&mut self, class_table_idx: TableIndex, rhs_table_idx: TableIndex) {
         if class_table_idx.is_external()
             || rhs_table_idx.is_external()
@@ -3235,10 +3250,16 @@ impl<'a> Analysis<'a> {
                         // reads the real value for enum kinds. The constructor expr
                         // already carries its own literals, so no literal copy is
                         // needed here.
+                        let placeholder = e.get().expr;
                         e.get_mut().expr = field_info.expr;
                         if !field_info.extra_exprs.is_empty() {
                             e.get_mut().extra_exprs = field_info.extra_exprs;
                         }
+                        // The copies the file's subclasses took of the placeholder
+                        // (prescan's inheritance) read the value too.
+                        let upgraded = e.get().clone();
+                        let name = e.key().clone();
+                        self.retarget_inherited_copies(class_table_idx, &name, placeholder, &upgraded);
                     } else {
                         // Prescan-created fields don't have literals; copy from the
                         // constructor field so hover can show enum values like

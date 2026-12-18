@@ -2835,6 +2835,46 @@ fn ctor_entry_slots_agree_across_files() {
     }
 }
 
+// The class scanners register a field a literal, a parameter or a constructor is
+// written to without typing it: the class harvest types it, in every file
+// (inversion slice 5, `tests/class-scan-literals`). A file reading a field its own
+// constructor writes reads that write in its own harvest; an `@enum`'s entries stay
+// its values; an empty table a later record replaces only initializes the field;
+// the fields the addon's `@class` methods write through `self` are the addon's.
+#[test]
+fn class_scan_literals_crossfile() {
+    for (lua_file, with_stubs) in [
+        ("tests/class-scan-literals/timer_user.lua", true),
+        ("tests/class-scan-literals/widget_user.lua", true),
+        ("tests/class-scan-literals/colors_user.lua", false),
+        ("tests/class-scan-literals/canvas.lua", false),
+        ("tests/class-scan-literals/bar_options.lua", true),
+        ("tests/class-scan-literals/pool.lua", true),
+        ("tests/class-scan-literals/pool_user.lua", true),
+        ("tests/class-scan-literals/addon_core.lua", true),
+        ("tests/class-scan-literals/addon_utils.lua", true),
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs,
+            scan_dir: Some("tests/class-scan-literals"),
+        });
+    }
+}
+
+// `crossfile-types` reports no path whose type differs between files in
+// `tests/class-scan-literals`.
+#[test]
+fn class_scan_literals_agree_across_files() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wowlua_ls"))
+        .args(["crossfile-types", "tests/class-scan-literals"])
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run crossfile-types");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains(", 0 of which disagree"), "{report}");
+}
+
 // A function's signature reads alike in the file defining it and the files
 // calling it: the implicit `self`, backward-inferred parameters, `@param self`,
 // `@return built:`, function values a mixin stores on `self`, and methods defined
@@ -5136,15 +5176,16 @@ fn deferred_harvest_independent_of_harvest_order() {
     //   - `alpha.lua` and `beta.lua` read each other's body-inferred returns, so a
     //     harvest of beta harvests alpha with its read of beta cut;
     //   - `widget.lua`'s `GetOffset` returns a field of its own class, whose harvest
-    //     re-analyzes `widget.lua`: a back-edge, cut even when the field was harvested
-    //     first (reading that memo entry used to make the return `number`);
+    //     re-analyzes `widget.lua`: a back-edge, which reads the file's own writes of
+    //     the field whether or not the field was harvested first (reading that memo
+    //     entry once made the return `number` only then);
     //   - a harvest of `Owner` also accumulates the co-located `Helper`, but with
     //     `owner_lib.lua` in progress, which `Helper:Init` reads — so that result must
     //     not be kept for `Helper` (it used to be, making `amount` a bare `table`).
     let dir = std::path::Path::new("tests/deferred-harvest-order");
     for (warm_first, reader, expected) in [
         ("reads_beta.lua", "reads_alpha.lua", "(local) description: string"),
-        ("reads_field.lua", "reads_method.lua", "(local) offset: any"),
+        ("reads_field.lua", "reads_method.lua", "(local) offset: number"),
         ("reads_owner.lua", "reads_helper.lua", "(local) amount: number"),
     ] {
         let cold = last_local_hover(&fresh_workspace_globals(dir), dir, reader);

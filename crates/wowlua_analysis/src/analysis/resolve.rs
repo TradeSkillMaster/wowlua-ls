@@ -3050,8 +3050,8 @@ impl<'a> Analysis<'a> {
                 };
                 let table_type = annotation.or_else(|| {
                     // Mirror FieldAccess resolution: if there are reassignments and the
-                    // initial value is nil, skip the nil placeholder.
-                    let nil_primary = !extras.is_empty() && matches!(self.resolve_expr(expr), Some(ValueType::Nil));
+                    // initial value only initializes the field (`nil`, `{}`), skip it.
+                    let nil_primary = self.initializer_primary(expr, &extras);
                     let (all_exprs, skip_primary) = self.slot_union_exprs(expr, &extras, nil_primary);
                     let mut types: Vec<ValueType> = Vec::new();
                     let mut has_unresolvable = false;
@@ -5087,6 +5087,23 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Whether the first write of a field, `primary`, only initializes it ahead of
+    /// `extras`: a `nil`, or an empty table a later write replaces with a typed one
+    /// (`Ir::empty_table_initializer`).
+    fn initializer_primary(&mut self, primary: ExprId, extras: &[ExprId]) -> bool {
+        if extras.is_empty() {
+            return false;
+        }
+        let primary_ty = self.resolve_expr(primary);
+        if matches!(primary_ty, Some(ValueType::Nil)) {
+            return true;
+        }
+        if !self.ir.empty_table_initializer(primary, primary_ty.as_ref()) {
+            return false;
+        }
+        extras.iter().any(|&e| self.resolve_expr(e).is_some_and(|ty| self.ir.is_typed_table_type(&ty)))
+    }
+
     /// `Ir::slot_union_exprs`, resolving the writes in the fixpoint.
     fn slot_union_exprs(&mut self, primary: ExprId, extras: &[ExprId], nil_primary: bool) -> (Vec<ExprId>, bool) {
         let class_slot = self.ir.class_slots.contains_key(&primary);
@@ -5228,6 +5245,21 @@ impl<'a> Analysis<'a> {
                         self.ir.carried_fields.insert((idx, field.clone()));
                         self.ir.deferred_dep_files.extend(ext.deferred_class_field_paths.get(&class).into_iter().flatten().cloned());
                     }
+                } else if !crate::analysis::deferred::harvesting()
+                    && self.ir.writes_spread_over_copies(class_idx, &field)
+                    && let Some(fi) = (if idx.is_external() { self.ir.get_overlay_field_mut(idx, &field) } else { self.ir.tables[idx.val()].fields.get_mut(&field) })
+                        .filter(|fi| fi.annotation_text.is_none())
+                {
+                    // A field only this file writes, on more than one of its copies of
+                    // the class (a constructor's entry and a method's `self` write),
+                    // reads the writes on all of them, as the harvest reads them
+                    // together: a constructor's `nil` entry among them.
+                    let key = fi.expr;
+                    fi.annotation = None;
+                    fi.annotation_type_raw = None;
+                    self.ir.class_peers.insert(key, (class_idx, field.clone()));
+                    self.ir.class_peers_with_nil.insert(key);
+                    self.ir.class_slots.insert(key, None);
                 } else if let Some(table) = crate::analysis::deferred::table_past_own_writes(&ext, &class, &field, &path) {
                     // The map of untyped elements the scan gave a field only this file
                     // writes, which the harvest takes the file's writes over: the file
@@ -5292,6 +5324,9 @@ impl<'a> Analysis<'a> {
         let Some(fi) = self.ir.get_overlay_field_mut(table, field).filter(|fi| fi.annotation_text.is_none() && fi.expr == primary) else { return };
         fi.annotation = Some(workspace);
         fi.annotation_type_raw = None;
+        // The type of the class's writes, no author's: clearing the field is no
+        // mismatch (`field-type-mismatch`).
+        fi.from_scan = true;
     }
 
     /// [`Self::ensure_slot_others`] for every slot field this file writes, before the
@@ -5593,9 +5628,9 @@ impl<'a> Analysis<'a> {
                     let primary = field_primary;
                     let extras: Vec<ExprId> = field_extras.clone();
                     let has_extras = !extras.is_empty();
-                    // If there are reassignments and the initial value is nil,
-                    // skip the nil — it's just a placeholder initializer.
-                    let nil_primary = has_extras && matches!(self.resolve_expr(primary), Some(ValueType::Nil));
+                    // If there are reassignments and the initial value only
+                    // initializes the field (`nil`, `{}`), skip it.
+                    let nil_primary = has_extras && self.initializer_primary(primary, &extras);
                     let (all_exprs, skip_primary) = self.slot_union_exprs(primary, &extras, nil_primary);
                     let mut has_unresolvable = false;
                     for expr_id in all_exprs {

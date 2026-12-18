@@ -421,9 +421,14 @@ fn resolve_expr_type_uncleared(
                             field_types.push(chosen);
                         }
                     } else {
-                        // Skip nil primary when there are reassignments
-                        let nil_primary = !extras.is_empty()
-                            && matches!(resolve_expr_type_impl(ir, resolved_expr_cache, primary, visited, depth + 1), Some(ValueType::Nil));
+                        // Skip a primary only initializing the field (`nil`, `{}`) when
+                        // there are reassignments (`Analysis::initializer_primary`).
+                        let nil_primary = !extras.is_empty() && {
+                            let primary_ty = resolve_expr_type_impl(ir, resolved_expr_cache, primary, visited, depth + 1);
+                            matches!(primary_ty, Some(ValueType::Nil))
+                                || (ir.empty_table_initializer(primary, primary_ty.as_ref())
+                                    && extras.iter().any(|&e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1).is_some_and(|ty| ir.is_typed_table_type(&ty))))
+                        };
                         // Its own `visited`: what choosing the writes resolves, the loop
                         // below resolves again.
                         let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
@@ -715,7 +720,12 @@ impl AnalysisResult {
     /// value for a slot (`Ir::slot_union_exprs`), and whether its primary is
     /// skipped.
     pub(super) fn field_union_exprs(&self, fi: &FieldInfo) -> (Vec<ExprId>, bool) {
-        let nil_primary = !fi.extra_exprs.is_empty() && matches!(self.resolve_expr_type(fi.expr), Some(ValueType::Nil));
+        let nil_primary = !fi.extra_exprs.is_empty() && {
+            let primary_ty = self.resolve_expr_type(fi.expr);
+            matches!(primary_ty, Some(ValueType::Nil))
+                || (self.ir.empty_table_initializer(fi.expr, primary_ty.as_ref())
+                    && fi.extra_exprs.iter().any(|&e| self.resolve_expr_type(e).is_some_and(|ty| self.ir.is_typed_table_type(&ty))))
+        };
         self.ir.slot_union_exprs(fi.expr, &fi.extra_exprs, nil_primary, |e| self.resolve_expr_type(e))
     }
 
@@ -792,7 +802,14 @@ impl AnalysisResult {
     pub(super) fn format_listed_field_type(&self, table: TableIndex, name: &str, field_info: &FieldInfo, depth: usize) -> String {
         match self.ir.listed_field_type(table, name) {
             Some(ty) => self.format_type_depth(&ty, depth + 1),
-            None => self.format_field_type(field_info, depth),
+            None => {
+                // A copy of a field of another file's table (a parent class's field a
+                // class imported) lists as a read of it sees it: this file's overlay of
+                // the field, which a harvest typed.
+                let overlaid = self.ir.overlay_fields.get(&table).and_then(|m| m.get(name))
+                    .filter(|_| table.is_external());
+                self.format_field_type(overlaid.unwrap_or(field_info), depth)
+            }
         }
     }
 
@@ -1692,8 +1709,8 @@ impl AnalysisResult {
             return if field_info.lateinit { format!("{}!", base) } else { base };
         }
         // Union original expr with any reassignment exprs.
-        // If there are reassignments and the initial value is nil,
-        // skip the nil — it's just a placeholder initializer.
+        // If there are reassignments and the initial value only initializes the
+        // field (`nil`, `{}`), skip it.
         let mut types: Vec<ValueType> = Vec::new();
         let (exprs, _) = self.field_union_exprs(field_info);
         for expr_id in exprs {

@@ -297,6 +297,10 @@ pub struct TypedSelfField {
     pub byte_range: (u32, u32),
     /// Bare assignment with no `---@type` — may be nil before the assignment runs.
     pub inferred: bool,
+    /// The type the scan reads off a bare write's value, where `annotation_type`
+    /// only registers the field: the stub blob's type for it
+    /// (`ClassDecl::inferred_field_types`).
+    pub inferred_type: Option<AnnotationType>,
 }
 
 /// Expand a `Simple(name)` annotation that refers to a tuple-form alias into
@@ -610,6 +614,14 @@ pub struct ClassDecl {
     /// Workspace-only (not in the stub blob).
     #[serde(skip)]
     pub inferred_ctor_entries: HashSet<String>,
+    /// The types the scan reads off the values of the fields it only registers
+    /// (`self.x = 5`, a constructor's `x = 5`: `any` in `fields`), which the class
+    /// harvest types in a workspace. The stub sources have no harvest: the stub blob
+    /// and its scan index take these (`type_inferred_class_fields`); the workspace
+    /// build never reads them, so the rebuild comparison (`classes_match`) doesn't
+    /// either. Not in the stub blob.
+    #[serde(skip)]
+    pub inferred_field_types: HashMap<String, AnnotationType>,
     /// For constructor self-fields whose coarse type is `any` because the RHS is a
     /// function call the scan couldn't resolve: maps field name → the RHS call's
     /// byte range. Lets the deferred harvest recover the field's precise type
@@ -737,7 +749,7 @@ impl ClassDecl {
             bare_inferred_field_names: HashSet::default(),
             typed_ctor_entries: HashSet::default(),
             ctor_function_entries: HashSet::default(),
-            untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(),
+            untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(),
             deferred_field_call_ranges: HashMap::default(),
             enum_call: None,
             secret_when: Vec::new(),
@@ -786,6 +798,25 @@ pub fn apply_enum_calls<'a>(classes: &'a [ClassDecl], returns_enum_paths: &HashS
     let mut owned = classes.to_vec();
     for class in &mut owned {
         class.apply_enum_call(returns_enum_paths);
+    }
+    std::borrow::Cow::Owned(owned)
+}
+
+/// `classes` with each field the scan only registered typed as the scan read it off
+/// its value (`ClassDecl::inferred_field_types`): the stub sources' fields, which
+/// no harvest types. Borrowed unchanged when there is none.
+pub fn type_inferred_class_fields(classes: &[ClassDecl]) -> std::borrow::Cow<'_, [ClassDecl]> {
+    if classes.iter().all(|c| c.inferred_field_types.is_empty()) {
+        return std::borrow::Cow::Borrowed(classes);
+    }
+    let mut owned = classes.to_vec();
+    for class in &mut owned {
+        let ClassDecl { fields, inferred_field_types, .. } = class;
+        for (name, ty, _) in fields.iter_mut() {
+            if let Some(inferred) = inferred_field_types.get(name) {
+                ty.clone_from(inferred);
+            }
+        }
     }
     std::borrow::Cow::Owned(owned)
 }
@@ -1582,6 +1613,7 @@ fn add_constructor_entries(class: &mut ClassDecl, tc: &crate::ast::TableConstruc
     let mut new_functions: Vec<String> = Vec::new();
     let mut new_untyped: Vec<String> = Vec::new();
     let mut new_inferred: Vec<String> = Vec::new();
+    let mut new_inferred_types: Vec<(String, AnnotationType)> = Vec::new();
     for field in tc.fields() {
         let Some(FieldKind::Named { name, value }) = field.kind() else { continue };
         if existing_fields.contains(name.as_str()) { continue; }
@@ -1610,6 +1642,20 @@ fn add_constructor_entries(class: &mut ClassDecl, tc: &crate::ast::TableConstruc
             if matches!(t, AnnotationType::Simple(ref s) if s == "nil") {
                 continue;
             }
+            // The entry exists; its value is the class harvest's, as the
+            // constructor's file types it (`deferred::class_field_scan_typed`). But
+            // an `@enum`'s values, which its members are and its kind is read from;
+            // a function, which the definition laid over it carries the signature
+            // of (`merge_runtime_fields_into_class`); and a table, whose entries
+            // other writes may add to. The type it reads is the stub blob's
+            // (`ClassDecl::inferred_field_types`).
+            let t = match t {
+                AnnotationType::Simple(ref ty) if !class.is_enum && ty != "function" && ty != "table" => {
+                    new_inferred_types.push((name.clone(), t.clone()));
+                    AnnotationType::Simple("any".into())
+                }
+                t => t,
+            };
             // Capture literal text for enum value display in hover
             match &value {
                 Expression::Literal(lit) => {
@@ -1666,6 +1712,7 @@ fn add_constructor_entries(class: &mut ClassDecl, tc: &crate::ast::TableConstruc
         class.ctor_function_entries.extend(new_functions);
         class.untyped_ctor_entries.extend(new_untyped);
         class.inferred_ctor_entries.extend(new_inferred);
+        class.inferred_field_types.extend(new_inferred_types);
     }
 }
 
@@ -1814,7 +1861,7 @@ fn flush_group(
         let is_enum = block.is_enum || class_name.starts_with("Enum.");
         let is_key_enum = block.is_key_enum;
         let declared_field_names: HashSet<String> = block.fields.iter().map(|(name, _, _)| name.clone()).collect();
-        result.classes.push(ClassDecl { name: class_name, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default() });
+        result.classes.push(ClassDecl { name: class_name, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default() });
     }
     if let Some((name, typ)) = block.alias {
         let typ = if block.alias_continuations.is_empty() {

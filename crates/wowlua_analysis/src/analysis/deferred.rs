@@ -66,8 +66,11 @@
 //! diagnostic. A union of writes keeps nilability (a field cleared to nil in another
 //! file is `T?`); a `lateinit` (`T!`) field reads non-nil; a type touching a type
 //! variable decays to `any` through the lift and is kept coarse (generics stay coarse).
-//! A harvest analysis reads a non-placeholder field by the scan's type: discovery can't
-//! see the classes a file reads through resolved types.
+//! A harvest analysis reads such a field through the class harvest too (the scan types
+//! none of them: a literal, a parameter or a constructor written there only registers
+//! the field); where the harvest is the class's own, which it cuts, it reads the
+//! analyzed file's writes of the field on its copies of the class (`self.id` in a
+//! method, written by the file's `---@class` constructor of an instance).
 //!
 //! A field the workspace scan typed as no more than the empty table written there
 //! (`ns.list = {}`, `Global.list = {}`, filled by inserts) takes, cross-file, the type
@@ -952,6 +955,19 @@ impl Ir {
                 changed = self.harvest_field_overlay(owner_idx, field_name);
             }
         }
+        // A local copy of a field a harvest reads off this file's own writes
+        // (`harvest_field_overlay`) reads them too.
+        if table_idx != owner_idx
+            && !table_idx.is_external()
+            && let Some(key) = self.overlay_fields.get(&owner_idx).and_then(|m| m.get(field_name)).filter(|fi| fi.annotation.is_none() && self.class_peers.contains_key(&fi.expr)).map(|fi| fi.expr)
+            && let Some(fi) = self.tables[table_idx.val()].fields.get_mut(field_name)
+            && fi.expr == key
+            && fi.annotation.is_some()
+        {
+            fi.annotation = None;
+            fi.annotation_type_raw = None;
+            changed = true;
+        }
         // A local class table reads its own copy of an inherited field before the
         // ancestor's overlay (see `field_owner_table`): refresh the copy too.
         if table_idx != owner_idx
@@ -981,13 +997,7 @@ impl Ir {
             let Some(t) = self.ext.try_table(owner_idx) else { return false };
             let Some(fi) = t.fields.get(field_name) else { return false };
             let Some(name) = t.class_name.clone() else { return false };
-            // A harvest reads a field the scan typed by the scan's type, but for its
-            // placeholders: discovery, which cuts every read, can't see which classes
-            // a file reads through resolved types, and a read along an edge it misses
-            // harvests the class again in the harvest's context.
-            if !class_field_scan_typed(fi, &self.ext, &name, field_name)
-                || (harvesting() && !field_is_coarse_placeholder(fi, &self.ext))
-            {
+            if !class_field_scan_typed(fi, &self.ext, &name, field_name) {
                 return false;
             }
             (fi.clone(), name)
@@ -996,6 +1006,19 @@ impl Ir {
             return false;
         };
         let Some(ty) = resolve_deferred_class_field_type_in(&self.ext, &class_name, field_name, self.file_path.as_deref()) else {
+            // A harvest analysis reading a field this file writes on its copies of
+            // the class, which the harvest cuts (the class's own analysis), reads
+            // those writes, as the harvest takes them: the scan types none.
+            if harvesting() && !self.class_copy_writes(owner_idx, field_name).is_empty() {
+                let mut precise = coarse;
+                precise.annotation = None;
+                precise.annotation_type_raw = None;
+                let key = precise.expr;
+                self.overlay_fields.entry(owner_idx).or_default().insert(field_name.to_string(), precise);
+                self.class_slots.insert(key, None);
+                self.class_peers.insert(key, (owner_idx, field_name.to_string()));
+                return true;
+            }
             return false;
         };
         // The harvest reads *every* declaring or assigning file, so a change to any of
@@ -2650,25 +2673,22 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                 // A reading saying no more than `any` or `nil` is the field's own read
                 // in the harvest, cut (`self` the workspace's class): its writes type it.
                 // So does a reading of the table the scan gave it (its constructor's
-                // entries only exist there).
+                // entries only exist there). A constructor's `nil` entry declares its
+                // field, as the scan's table has it (any value).
                 let scanned = scanned_table(ext, &cls, &fname).map(|t| ValueType::Table(Some(t)));
                 let untyped = only.reading.as_ref().is_none_or(|reading| says_nothing(reading) || Some(reading) == scanned.as_ref());
                 let (ty, carried) = match &only.reading {
                     Some(reading) if !untyped => {
                         // A literal written there is the field's base type, as the
-                        // writes of several files are (`= false` reads `boolean`).
-                        let reading = reading.widen_literals();
+                        // writes of several files are (`= false` reads `boolean`); a
+                        // constructor's `nil` entry declares its field (any value).
+                        let reading = nil_entries_declared(&reading.widen_literals());
                         let ty = all.sub_fields.clone().onto(reading.clone(), ext, None);
                         let carried = ty != reading;
                         (Some(ty), carried)
                     }
                     _ => {
-                        // A constructor's `nil` entry declares its field, as the
-                        // scan's table it replaces has it (any value).
-                        all.tys = only.tys.iter().map(|ty| match &scanned {
-                            Some(_) => nil_entries_declared(ty),
-                            None => ty.clone(),
-                        }).collect();
+                        all.tys = only.tys.iter().map(nil_entries_declared).collect();
                         let bare = gate_harvested_field(all.tys.clone(), all.lateinit);
                         let ty = gate_writes(ext, &all, true);
                         let carried = ty.is_some() && ty != bare;

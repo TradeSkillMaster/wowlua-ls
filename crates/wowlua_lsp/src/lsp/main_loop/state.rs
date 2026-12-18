@@ -57,6 +57,13 @@ fn flatten_cloned<T: Clone>(per_file: &HashMap<PathBuf, Vec<T>>) -> Vec<T> {
 /// defined at. Returns whether it landed.
 pub(super) fn add_self_field(decl: &mut ClassDecl, tsf: TypedSelfField, path: &std::path::Path) -> bool {
     let field = (tsf.field_name.clone(), tsf.annotation_type, tsf.visibility);
+    // The type the scan read off the write, which only the stub blob takes.
+    match tsf.inferred_type {
+        Some(ty) if decl.fields.iter().all(|(name, _, _)| *name != tsf.field_name) || decl.ctor_function_entries.contains(&tsf.field_name) => {
+            decl.inferred_field_types.insert(tsf.field_name.clone(), ty);
+        }
+        _ => {}
+    }
     match decl.fields.iter().position(|(name, _, _)| *name == tsf.field_name) {
         Some(i) if decl.ctor_function_entries.remove(&tsf.field_name) => decl.fields[i] = field,
         Some(_) => return false,

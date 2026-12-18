@@ -1175,7 +1175,7 @@ impl<'a> BuildOnStubsContext<'a> {
                     }
                     self.tables[local_idx].fields.insert(method_name.clone(), new_field);
                     true
-                } else if method_replaces_placeholder(&self.tables, &self.exprs, &pass.ctor_functions, target_idx, method_name) {
+                } else if method_replaces_placeholder(&self.tables, &self.exprs, &pass.ctor_functions, target_idx, method_name, g.ctor_method) {
                     self.tables[local_idx].fields.insert(method_name.clone(), new_field);
                     true
                 } else {

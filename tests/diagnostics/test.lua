@@ -4740,9 +4740,10 @@ _diagHolder.timer = nil
 ---@diagnostic disable-next-line: duplicate-set-field
 _diagHolder.timer = _makeTimer()
 
--- Non-nil constructor fields still enforce their inferred type
+-- A constructor entry declares its field, not its type: the field holds what its
+-- writes hold.
 _diagHolder.name = 42
---                 ^ diag: field-type-mismatch
+--          ^ hover: (field) name: string | number
 
 -- Should warn: annotations at end of file (no following code)
 ---@param a string
