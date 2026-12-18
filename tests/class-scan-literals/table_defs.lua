@@ -15,11 +15,13 @@ end
 
 local LitTable = DefineLitTable("LitTable")
 LitTable.MAX_ROWS = 20
+LitTable.DEFAULT_ROW = CreateLitRow()
 
 function LitTable:__init()
     self._rows = 0
     self._title = "Table"
     self._customCol = false
+    self._header = CreateLitRow()
 end
 
 function LitTable:HasCustomCol()

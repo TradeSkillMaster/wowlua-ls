@@ -286,6 +286,9 @@ pub struct SelfFieldEntry {
     /// recover the field's precise type arguments. `None` for non-funcall or
     /// coarsely-resolvable fields. Matches `Expr::FunctionCall.call_range`.
     pub deferred_call_range: Option<(u32, u32)>,
+    /// The type is a call's the scan read off its callee's `@return`, no
+    /// `@built-name` class among them: the class harvest's to type.
+    pub unbuilt_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

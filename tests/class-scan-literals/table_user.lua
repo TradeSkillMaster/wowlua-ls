@@ -9,4 +9,8 @@ local function readTable(t)
     --    ^ hover: (local) max: number
     local custom = t._customCol
     --    ^ hover: (local) custom: boolean
+    local header = t._header
+    --    ^ hover: (local) header: LitRow {\n  id: number\n}
+    local defaultId = t.DEFAULT_ROW.id
+    --    ^ hover: (local) defaultId: number
 end

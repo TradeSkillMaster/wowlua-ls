@@ -59,6 +59,8 @@ Since such writes are on the instance's own table from the start, two rules keep
 
 `getmetatable(obj)` is detected via `getmetatable_func_idx` and returns `obj.metatable` (the raw metatable table).
 
+A run-time key a table lacks, read through a metatable whose `__index` is a function (`setmetatable({ name = n }, { __index = function(t, k) return _G[t.name..k] end })`), reads `any`: what the function returns depends on the key, so the table's own entries say nothing of it (`Analysis::indexes_through_function`, in `resolve_bracket_index`).
+
 A `---@class` local (or global) initialized with `setmetatable({ ... }, mt)` takes that table's entries as the class's, as a plain `{ ... }` initializer's (`Ir::setmetatable_instance_table`, in build_ir's `@class` binding). The fields constructors set on `setmetatable` instances are class fields across files through the self-field scanners' instance receivers ([Self-field scanners](#self-field-scanners-annotationsannotation_scanningrs)).
 
 Operator metamethods (`__add`, `__sub`, `__mul`, `__div`, `__mod`, `__pow`, `__concat`, `__unm`, `__len`) are resolved via `resolve_metamethod_return()` in `resolve.rs`. The function checks the table's `metatable` first, then the table itself (for `@class` tables with metamethods as direct fields). The metamethod function's `@return` annotation determines the operator's result type.
@@ -893,8 +895,12 @@ What the scan's types used to stand in for, the harvest does:
   is `any` too, but an `@enum`'s values (its members, whose kind is read from them), a
   function (the definition laid over it) and a table (`add_constructor_entries`); the
   `@defclass` scan registers its classes' constructor `self` fields and static fields
-  (`Class.MAX = 20`) a literal gives a type the same way (`registered_literal`). The
-  class harvest types them. The type the scan reads off the value stays in
+  (`Class.MAX = 20`) a literal gives a type the same way (`registered_literal`), and
+  those a call types through its callee's `@return` (`unbuilt_call`). A builder chain
+  naming a `@built-name` class (`Class._STATE_SCHEMA = Class._STATE_SCHEMA:Extend("XState")
+  :Add…():Commit()`) keeps its type: the build instantiates it per subclass
+  (`field_built_names`, Pass 3c), which no harvest does. The class harvest types the
+  rest. The type the scan reads off the value stays in
   `ClassDecl::inferred_field_types` (`TypedSelfField::inferred_type`), which only the
   stub blob's build and its scan index fold back in (`type_inferred_class_fields`):
   the stub sources have no harvest; the workspace build and its rebuild comparison

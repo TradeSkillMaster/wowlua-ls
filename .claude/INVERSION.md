@@ -1046,6 +1046,31 @@ Left for slice 5:
   doesn't reproduce.
 - The literal typing the tenth round kept where no harvest keys the write.
 
+## Slice 5 status (2026-12-18, fourteenth round)
+
+The `@defclass` scanner registers the constructor and static fields a call types
+through its callee's `@return` existence-only too (`unbuilt_call`); the class harvest
+types them. A builder chain naming a `@built-name` class keeps its type, and so does a
+static field extending its inherited value (`X._STATE_SCHEMA =
+X._STATE_SCHEMA:Extend("XState"):…`): the build instantiates those per subclass
+(`field_built_names`), a kind no harvest covers, as the plan's slice 5 item says of the
+classes a callee's declaration names. Retiring those too lost TSM 1,146 hovers (its
+state schemas read through the subclass's own field). What the scan's `table` for
+`self._left = setmetatable({ name = … }, LINE_METATABLE)` hid: a run-time key read
+through a metatable's `__index` function read the table's own entries (`string?`, six
+`need-check-nil` false positives in TSM's `ExtraTooltip.lua`); it reads `any`.
+
+Gate against the thirteenth round: `check` unchanged; `dump-types` no hover typed there
+is untyped, 30 listed TSM fields gain a type, 54 unresolved `?` read `any` (the `__index`
+rule: AceAddon's `embeds`, LibRangeCheck's `minRangeChecker`); `crossfile-types`
+unchanged; analyses TSM 561 → 556, Auctionator 364 → 362. The stub blob regenerates
+identical to the thirteenth round's binary.
+
+Left for slice 5:
+- The literal typing the tenth round kept where no harvest keys the write (fields a
+  typed local adds to a built-in class, members moved from a local, index entries), and
+  the defclass `@built-name` instantiation above, both kinds no harvest covers.
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

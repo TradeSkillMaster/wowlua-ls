@@ -689,7 +689,17 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                         && is_self_referential_call(expr, root_var, field_name);
                     if !is_self_ref_any {
                         // Always record for cross-file visibility
-                        let registered = if is_declared { None } else { registered_literal(&field_type) };
+                        // A literal, or a call typed through its callee's `@return`
+                        // (not a builder chain naming a `@built-name` class, which the
+                        // build instantiates per subclass, nor the field's inherited
+                        // value extended), is the class harvest's to type.
+                        let registered = if is_declared { None } else {
+                            registered_literal(&field_type).or_else(|| (unbuilt_call(expr, global_returns, &HashMap::default(), &HashMap::default(), &ctx.class_field_types)
+                                && !matches!(expr, Expression::FunctionCall(call) if extract_built_name_from_chain(call, built_name_funcs).is_some())
+                                && !is_self_referential_call(expr, root_var, field_name)
+                                && !matches!(&field_type, AnnotationType::Simple(s) if s == "any"))
+                                .then(|| AnnotationType::Simple("any".to_string())))
+                        };
                         if let Some(registered) = registered {
                             class_field_inferred.entry(result_idx).or_default().insert(field_name.clone(), field_type.clone());
                             class_field_all.entry(result_idx).or_default().insert(field_name.clone(), registered);
@@ -807,7 +817,9 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                             results[result_idx].deferred_field_call_ranges
                                 .insert(entry.name.clone(), call_range);
                         }
-                        let annotation_type = match entry.inferred.then(|| registered_literal(&entry.annotation_type)).flatten() {
+                        let unbuilt = entry.unbuilt_call && !matches!(&entry.annotation_type, AnnotationType::Simple(s) if s == "any");
+                        let annotation_type = match entry.inferred.then(|| registered_literal(&entry.annotation_type)).flatten()
+                            .or_else(|| unbuilt.then(|| AnnotationType::Simple("any".to_string()))) {
                             Some(registered) => {
                                 results[result_idx].inferred_field_types.insert(entry.name.clone(), entry.annotation_type);
                                 registered
@@ -983,9 +995,18 @@ fn collect_generated_event_classes(
     out
 }
 
+/// Whether `expr` is a call the scan types through its callee's `@return` without a
+/// `@built-name` class (`@return built`).
+fn unbuilt_call(expr: &Expression<'_>, global_returns: &HashMap<String, Vec<AnnotationType>>, field_types: &HashMap<String, AnnotationType>, field_built_names: &HashMap<String, String>, class_field_types: &HashMap<String, HashMap<String, AnnotationType>>) -> bool {
+    let Expression::FunctionCall(call) = expr else { return false };
+    resolve_funcall_return_type(call, global_returns, field_types, field_built_names, class_field_types)
+        .is_some_and(|resolved| resolved.built_name.is_none())
+}
+
 /// What the defclass scan registers a field it typed `ty` from a literal value with:
 /// `any`, the class harvest typing it (`deferred::class_field_scan_typed`); `None` for
-/// a type no literal gave it.
+/// a type no literal gave it. A call's type is retired at its site
+/// (`unbuilt_call`).
 fn registered_literal(ty: &AnnotationType) -> Option<AnnotationType> {
     match ty {
         AnnotationType::Simple(name) if name == "string" || name == "number" || name == "boolean" => Some(AnnotationType::Simple("any".to_string())),
@@ -1289,9 +1310,10 @@ fn extract_self_fields_inner(block: Block<'_>, fields: &mut Vec<SelfFieldEntry>,
                                 } else {
                                     None
                                 };
+                                let unbuilt_call = inferred && exprs.get(i).is_some_and(|e| unbuilt_call(e, global_returns, field_types, field_built_names, class_field_types));
                                 fields.push(SelfFieldEntry {
                                     name: field_name.clone(), annotation_type: ann_type,
-                                    byte_range: field_range, inferred, deferred_call_range,
+                                    byte_range: field_range, inferred, deferred_call_range, unbuilt_call,
                                 });
                             }
                         }

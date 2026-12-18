@@ -5831,6 +5831,14 @@ impl<'a> Analysis<'a> {
     }
 
     /// Resolve `Expr::BracketIndex`: `t[key]` lookup over table/union/intersection types (literal-key fields, key-type filtering, value_type).
+    /// Whether the table `idx`'s metatable gives it an `__index` function.
+    fn indexes_through_function(&mut self, idx: TableIndex) -> bool {
+        let Some(mt) = self.table(idx).metatable else { return false };
+        let Some(index) = self.get_field(mt, "__index").map(|fi| (fi.expr, fi.annotation.clone())) else { return false };
+        let ty = index.1.or_else(|| self.resolve_expr(index.0));
+        matches!(ty, Some(ValueType::Function(_) | ValueType::FunctionSig(_)))
+    }
+
     fn resolve_bracket_index(&mut self, table_expr: ExprId, key: ExprId, literal_key: Option<String>) -> Option<ValueType> {
         let table_type = self.resolve_expr(table_expr)?;
         // Bracket index on any yields any
@@ -5888,6 +5896,13 @@ impl<'a> Analysis<'a> {
                         if !field_types.is_empty() {
                             return Some(ValueType::make_union(field_types));
                         }
+                    }
+                    // A key the table lacks goes to its metatable's `__index`
+                    // function, whose result depends on the key: unknown here, not
+                    // the table's own entries (`setmetatable({ name = n }, { __index =
+                    // function(t, k) return _G[t.name..k] end })`).
+                    if self.indexes_through_function(*idx) {
+                        return Some(ValueType::Any);
                     }
                     // Skip all-field inference for named classes — their fields are
                     // methods/properties, not dictionary values, so a union of all

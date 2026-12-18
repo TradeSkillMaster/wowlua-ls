@@ -2855,6 +2855,7 @@ fn class_scan_literals_crossfile() {
         ("tests/class-scan-literals/addon_utils.lua", true),
         ("tests/class-scan-literals/table_defs.lua", false),
         ("tests/class-scan-literals/table_user.lua", false),
+        ("tests/class-scan-literals/lines.lua", true),
     ] {
         run_annotation_tests(&TestConfig {
             lua_file,
