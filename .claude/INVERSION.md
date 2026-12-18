@@ -1071,6 +1071,40 @@ Left for slice 5:
   typed local adds to a built-in class, members moved from a local, index entries), and
   the defclass `@built-name` instantiation above, both kinds no harvest covers.
 
+## Slice 5 status (2026-12-18, done)
+
+Every kind a harvest covers is typed by it alone: the workspace build types no call
+(first round), no value a local holds (sixth), no literal a slot or a class field's
+harvest keys (tenth), and the class scanners — the self-field, constructor and
+`@defclass` scans — register what they type no more (twelfth to fourteenth); the cold
+build is the stub blob's alone (eleventh). What the scan still types, each a kind no
+harvest keys, measured against retiring it on the fourteenth round's tree:
+- The stub blob's sources (Blizzard's annotated FrameXML, declaration files): no
+  harvest runs over them, as the plan's slice 5 item says (`ExternalGlobal::
+  inferred_type`, `ClassDecl::inferred_field_types`, `build_stub_blob`).
+- A field workspace code adds to a built-in class (`EventTrace.onCloseCallback`, a
+  settings object's `GetValueDerived`): a stub class is every instance's, which the
+  ninth round's slot experiment showed no harvest should key. Retiring its typing
+  loses 13 hovers and 3,877 listed fields in wow-ui-source.
+- A member written through a local the build moves onto the call object a field holds
+  (`vigorCharge.noCooldownCount = true; Glider.VigorCharge = vigorCharge`): the call
+  harvest carries it on the field's type, not per member, and the object's listing
+  reads the build's members table (48 listed fields in Glider).
+- The members an `@returns-enum` call builds, and a builder chain naming a `@built-name`
+  class (state schemas), which the build instantiates per subclass: classes a callee's
+  declaration names, which the plan keeps.
+
+Acceptance: `crossfile-types` rose nowhere over the slice (wow-ui-source 4 → 3 in the
+twelfth round; the families left are the earlier slices' documented ones); every
+round's `check` additions were triaged to none, `dump-types` typed-to-untyped held at
+zero against each previous round; analyses stay within twice each workspace's files
+(TSM 556 of 698 files, DeadlyBossMods 231 of 191, Auctionator 362 of 343, Baganator 219
+of 110), `check` times unchanged. The stub blob is the committed one: since the
+twelfth round, paired regenerations differ from main's only in inferred FrameXML
+returns the engine now types better (`GetTickets`, twenty flag getters `boolean`), not
+committed because upstream drift (wiki category listings, the wago.tools build) can't
+be pinned out; the next stub regeneration takes them.
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`
