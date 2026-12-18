@@ -1186,9 +1186,10 @@ impl AnalysisResult {
 
     /// The type `vt` of one of the writes of `fi` as a read of the field shows it:
     /// a literal this file writes a cross-file field (`fi` the workspace's, its
-    /// value external) is the field's base type, as other files read it.
+    /// value external, or this file's overlay of a field the scan registered) is
+    /// the field's base type, as other files read it.
     pub(super) fn own_write_type(&self, fi: &FieldInfo, vt: ValueType) -> ValueType {
-        if fi.expr.is_external() { vt.widen_literals() } else { vt }
+        if fi.expr.is_external() || fi.scan_inferred() { vt.widen_literals() } else { vt }
     }
 
     pub fn format_type(&self, vt: &ValueType) -> String {

@@ -660,6 +660,9 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
         let mut class_field_types: HashMap<usize, HashMap<String, AnnotationType>> = HashMap::default();
         let mut class_field_all: HashMap<usize, HashMap<String, AnnotationType>> = HashMap::default();
         let mut class_field_built_names: HashMap<usize, HashMap<String, String>> = HashMap::default();
+        // The types static fields' values give them, which only the stub blob takes
+        // (`ClassDecl::inferred_field_types`).
+        let mut class_field_inferred: HashMap<usize, HashMap<String, AnnotationType>> = HashMap::default();
         for stmt in &stmts {
             let Statement::Assign(assign) = stmt else { continue };
             let Some(vl) = assign.variable_list() else { continue };
@@ -675,7 +678,9 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             if let Some(el) = assign.expression_list() {
                 let exprs = el.expressions();
                 if let Some(expr) = exprs.first() {
-                    let field_type = extract_type_annotations_for_assign(assign.syntax()).into_iter().next()
+                    let declared = extract_type_annotations_for_assign(assign.syntax()).into_iter().next();
+                    let is_declared = declared.is_some();
+                    let field_type = declared
                         .unwrap_or_else(|| infer_type_from_expression(expr, global_returns, &HashMap::default(), &HashMap::default(), &ctx.class_field_types));
                     // Skip storing `any`-typed fields when the RHS is a self-referential
                     // method call (X.field = X.field:Method(...)). In this case the parent
@@ -684,9 +689,15 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                         && is_self_referential_call(expr, root_var, field_name);
                     if !is_self_ref_any {
                         // Always record for cross-file visibility
-                        class_field_all.entry(result_idx)
-                            .or_default()
-                            .insert(field_name.clone(), field_type.clone());
+                        let registered = if is_declared { None } else { registered_literal(&field_type) };
+                        if let Some(registered) = registered {
+                            class_field_inferred.entry(result_idx).or_default().insert(field_name.clone(), field_type.clone());
+                            class_field_all.entry(result_idx).or_default().insert(field_name.clone(), registered);
+                        } else {
+                            class_field_all.entry(result_idx)
+                                .or_default()
+                                .insert(field_name.clone(), field_type.clone());
+                        }
                     }
                     // Only record non-any types for constructor method resolution
                     if !matches!(&field_type, AnnotationType::Simple(s) if s == "any") {
@@ -753,6 +764,9 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
             sorted.sort_by(|a, b| a.0.cmp(b.0));
             for (field_name, field_type) in sorted {
                 if !existing.contains(field_name) {
+                    if let Some(inferred) = class_field_inferred.get(&result_idx).and_then(|m| m.get(field_name)) {
+                        results[result_idx].inferred_field_types.insert(field_name.clone(), inferred.clone());
+                    }
                     results[result_idx].fields.push((
                         field_name.clone(),
                         field_type.clone(),
@@ -793,9 +807,16 @@ pub fn scan_defclass_calls_with_context(root: SyntaxNode<'_>, ctx: &DefclassCont
                             results[result_idx].deferred_field_call_ranges
                                 .insert(entry.name.clone(), call_range);
                         }
+                        let annotation_type = match entry.inferred.then(|| registered_literal(&entry.annotation_type)).flatten() {
+                            Some(registered) => {
+                                results[result_idx].inferred_field_types.insert(entry.name.clone(), entry.annotation_type);
+                                registered
+                            }
+                            None => entry.annotation_type,
+                        };
                         results[result_idx].fields.push((
                             entry.name,
-                            entry.annotation_type,
+                            annotation_type,
                             vis,
                         ));
                     }
@@ -960,6 +981,16 @@ fn collect_generated_event_classes(
         });
     }
     out
+}
+
+/// What the defclass scan registers a field it typed `ty` from a literal value with:
+/// `any`, the class harvest typing it (`deferred::class_field_scan_typed`); `None` for
+/// a type no literal gave it.
+fn registered_literal(ty: &AnnotationType) -> Option<AnnotationType> {
+    match ty {
+        AnnotationType::Simple(name) if name == "string" || name == "number" || name == "boolean" => Some(AnnotationType::Simple("any".to_string())),
+        _ => None,
+    }
 }
 
 /// Extract field names and inferred types from `self.X = ...` assignments in a block (recursively).

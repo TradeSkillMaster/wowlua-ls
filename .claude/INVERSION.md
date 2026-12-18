@@ -1017,6 +1017,35 @@ Left for slice 5:
 - The literal typing the tenth round kept where no harvest keys the write (fields a typed
   local adds to a built-in class, members moved from a local, index entries).
 
+## Slice 5 status (2026-12-18, thirteenth round)
+
+The `@defclass` scanner registers the fields its classes' constructors and static
+assignments write a literal (`self._rows = 0`, `Class.MAX_ROWS = 20`) existence-only, as
+the class scanners do since the twelfth round; the type it reads is the stub blob's
+(`ClassDecl::inferred_field_types`). A file reads its own literal write of a field the
+scan registered widened, which the twelfth round had left: 159 hovers in writing files
+showed their literal (`initialized: true`, main `boolean`), and with the defclass
+literals TSM's `ScrollTable` read its constructor's `self._customSourceItemStringDataCol =
+false` as `false` where subclasses write strings (two `redundant-condition` false
+positives, the eleventh round's).
+
+Gate against the twelfth round: `check` unchanged; `dump-types` no hover typed there is
+untyped, and against main none shows a literal main typed by its base type;
+`crossfile-types` unchanged; analyses TSM 553 → 561, Auctionator 361 → 364, the rest
+unchanged. The stub blob: paired regeneration differs in about twenty inferred FrameXML
+returns of flag fields (`---@return false` → `boolean`: `RaidTargetingManagerMixin:
+IsActive`, `GamepadMainActionBarFrameMixin:SetShowEmptyBars`, …), on top of the twelfth
+round's `GetTickets`; not regenerated, for the same upstream drift.
+
+Left for slice 5:
+- The defclass scanner's call typing (a constructor or static field written a call,
+  typed through the callee's `@return` or `@built-name`). Retiring it (an experiment
+  this round) cost TSM 1,660 hovers and 389 `check` additions: its state schemas'
+  `@built-name` classes (`ElementState` subclasses) are read off those field types by
+  the build's per-subclass substitution (`field_built_names`), which the harvest
+  doesn't reproduce.
+- The literal typing the tenth round kept where no harvest keys the write.
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

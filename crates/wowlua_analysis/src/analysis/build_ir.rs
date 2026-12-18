@@ -2559,7 +2559,12 @@ impl<'a> Analysis<'a> {
                     let (ann, ann_text, ann_raw, li, scanned) = if inline_annotation.is_some() {
                         (inline_annotation.clone(), inline_annotation_text.clone(), inline_type.clone(), inline_is_lateinit, false)
                     } else {
-                        ext_ann.unwrap_or_default()
+                        // A field the scan only registered (its `any`, skipped above)
+                        // stays one the scan discovered: its writes here type it.
+                        let registered = self.ir.table(table_idx).fields.get(field_name)
+                            .is_some_and(|f| f.scan_inferred() && matches!(f.annotation, Some(ValueType::Any)));
+                        let (ann, ann_text, ann_raw, li, scanned) = ext_ann.unwrap_or_default();
+                        (ann, ann_text, ann_raw, li, scanned || registered)
                     };
                     self.ir.insert_overlay_field(table_idx, field_name.clone(), FieldInfo {
                         expr: expr_id,

@@ -891,12 +891,19 @@ What the scan's types used to stand in for, the harvest does:
   (and an instance's or a `---@class` local's writes) writes existence-only: `any`, an
   empty table `table` (`scan_method_bare_self_fields`); a `@class` constructor's entry
   is `any` too, but an `@enum`'s values (its members, whose kind is read from them), a
-  function (the definition laid over it) and a table (`add_constructor_entries`). The
+  function (the definition laid over it) and a table (`add_constructor_entries`); the
+  `@defclass` scan registers its classes' constructor `self` fields and static fields
+  (`Class.MAX = 20`) a literal gives a type the same way (`registered_literal`). The
   class harvest types them. The type the scan reads off the value stays in
   `ClassDecl::inferred_field_types` (`TypedSelfField::inferred_type`), which only the
   stub blob's build and its scan index fold back in (`type_inferred_class_fields`):
   the stub sources have no harvest; the workspace build and its rebuild comparison
   never read it. What the scan's types used to settle:
+  - A file reads its own literal write of a field the scan registered widened, as
+    other files read it (`AnyFieldWrites::add`, the unannotated read branch for an
+    external table's field, `own_write_type`; the build's overlay of such a write
+    stays `from_scan`): a base class's constructor `self.col = false` reads `boolean`,
+    not a `redundant-condition`'s `false`, where subclasses write their own copy.
   - A field one file writes on more than one of its copies of a class (a `---@class`
     constructor's `flag = nil` and a method's `self.flag = true`) reads the writes on
     all of them, the constructor's `nil` included, as the harvest reads them

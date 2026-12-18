@@ -321,6 +321,9 @@ impl AnyFieldWrites {
     }
 
     pub(crate) fn add(&mut self, ir: &Ir, expr: ExprId, resolved: Option<ValueType>) {
+        // A literal written to a field other files see (one the scan registered) is
+        // its base type, as other files read it (`= false` reads `boolean`).
+        let resolved = if self.scan_inferred { resolved.map(|vt| vt.widen_literals()) } else { resolved };
         match resolved {
             None => self.unresolvable = true,
             Some(ValueType::Nil) => {
