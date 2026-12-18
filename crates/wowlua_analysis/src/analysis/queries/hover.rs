@@ -146,7 +146,7 @@ impl AnalysisResult {
                         {
                             (self.format_type_accessible(&refined, &[enclosing_class]), Some(refined), false)
                         } else if matches!(ann, ValueType::Any)
-                            && let Some(listed) = self.ir.listed_placeholder_type(table_idx, &field_name)
+                            && let Some(listed) = self.ir.listed_field_type(table_idx, &field_name)
                         {
                             // What a read of the field gives, where nothing in this file read it.
                             (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
@@ -171,7 +171,7 @@ impl AnalysisResult {
                     {
                         let s = self.format_type_accessible(&written, &[enclosing_class]);
                         (s, Some(written), false)
-                    } else if let Some(listed) = self.ir.listed_placeholder_type(table_idx, &field_name) {
+                    } else if let Some(listed) = self.ir.listed_field_type(table_idx, &field_name) {
                         // What a read of the field gives, where nothing in this file read it.
                         (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
                     } else {

@@ -788,9 +788,9 @@ impl AnalysisResult {
 
     /// The type a listing of `table` shows for its field `name` (`field_info`): a
     /// field the build only says exists shows what a read of it would give
-    /// (`Ir::listed_placeholder_type`), else as [`Self::format_field_type`] does.
+    /// (`Ir::listed_field_type`), else as [`Self::format_field_type`] does.
     pub(super) fn format_listed_field_type(&self, table: TableIndex, name: &str, field_info: &FieldInfo, depth: usize) -> String {
-        match self.ir.listed_placeholder_type(table, name) {
+        match self.ir.listed_field_type(table, name) {
             Some(ty) => self.format_type_depth(&ty, depth + 1),
             None => self.format_field_type(field_info, depth),
         }

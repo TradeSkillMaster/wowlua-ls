@@ -793,7 +793,7 @@ held, which cost `check` analyses no hover asked for and missed every table a li
 shows nested (`Search: { Events: {...} }`) or reaches through a file's `---@class` local
 of a workspace class. A field the build only says exists is now read through its
 harvest when a hover lists it, at any depth, or hovers it unread
-(`Ir::listed_placeholder_type`), and the warm is gone. Iterating a record reads each
+(`Ir::listed_field_type`), and the warm is gone. Iterating a record reads each
 entry as a read does (`record_field_types`: `for _, option in pairs(ns.Options)`), which
 literal retirement needs.
 
@@ -843,6 +843,32 @@ wow-ui-source: globals only ever written `nil` 8, `@returns-enum` members of a m
 field, function values of a returned accessor table, a call-created frame's constructor
 entries), 32,581 listed fields show `any` (wow-ui-source 27,389, TestProject 4,220,
 Auctionator 529), Baganator 219 analyses, Auctionator 368.
+
+## Slice 5 status (2026-12-18, ninth round)
+
+A listing reads every field a read would harvest, not just the build's placeholders
+(ARCHITECTURE.md, "Listings"): a workspace class's field the scan typed lists as the class
+harvest gives it, as a read does (`table` → `number[]`, `function` → its signature), under
+`fetch_cross_file_field`'s conditions. And a stored function value written over a field a
+stub declares leaves the stub's declaration, as a literal does (`keeps_stub_field`). Tried
+and dropped: making a slot its files only write `nil` read `nil` (a write discovery misses,
+`self.state.X = time()` through an alias, then read `nil`), and making the fields the
+workspace adds to a built-in *class's* table slots (wow-ui-source's mixins are the stubs'
+classes: 281 hovers lost their type, 13 `type-mismatch` added).
+
+Gate against main: `check` and `crossfile-types` unchanged; `dump-types` no hover typed on
+main is untyped; listings change where the class harvest says more than the build
+(Baganator `BagTransfers`, `Constants.AllBagIndexes: number[]`, TSM `DURATIONS:
+string[]`, `_genericSortWrapper: fun(a, b)`; the `: any` count rises by the parameters
+those signatures show, 21,645 across the corpus). Analyses: TSM 539 → 540, Auctionator 342
+→ 340, the rest unchanged.
+
+Literal typing off, against this round: 27 hovers lose their type (wow-ui-source), 27,990
+listed fields show `any` (wow-ui-source 23,546; TestProject 4,220, members written onto an
+AceConfig call's object whose type is unknown, `MT.OptionsFrame.default`; TravelAgent 138;
+NumyTest 25; Glider 48; UtilityHub 13), `crossfile-types` wow-ui-source 14 → 18 lines and
+DeadlyBossMods' report changed, analyses Auctionator 372 and Baganator 219 (budget 220).
+DeadlyBossMods' locale tables no longer lose anything.
 
 ## Acceptance for every slice
 

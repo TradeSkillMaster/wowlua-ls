@@ -301,14 +301,15 @@ impl<'a> BuildOnStubsContext<'a> {
         }
     }
 
-    /// Whether the unannotated literal write `g` (`Enum.X = nil`, `T.Flag = true`)
-    /// leaves the field `field_name` of the table at `local_idx` as a built-in stub
-    /// declares it, as a `nil` written to a stub global does: the stub's declaration
-    /// is what every file reads, the literal only what this file wrote there.
+    /// Whether the unannotated literal write `g` (`Enum.X = nil`, `T.Flag = true`, a
+    /// stored function value) leaves the field `field_name` of the table at
+    /// `local_idx` as a built-in stub declares it, as a `nil` written to a stub global
+    /// does: the stub's declaration is what every file reads, the literal only what
+    /// this file wrote there.
     fn keeps_stub_field(&self, local_idx: usize, field_name: &str, value_kind: &crate::annotations::FieldValueKind, g: &crate::annotations::ExternalGlobal) -> bool {
         use crate::annotations::FieldValueKind;
         g.returns.is_empty()
-            && matches!(value_kind, FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean | FieldValueKind::Nil)
+            && matches!(value_kind, FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean | FieldValueKind::Nil | FieldValueKind::Function)
             && self.tables[local_idx].fields.get(field_name).is_some_and(|fi| {
                 fi.expr.is_external()
                     && fi.expr.ext_offset() < self.stubs_base.exprs.len()

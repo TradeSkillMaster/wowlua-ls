@@ -883,12 +883,14 @@ What the scan's types used to stand in for, the harvest does:
   a run-time key of it as any entry or `nil`, as its file does. A table filled after it
   is built (`t = {}` then `t.k = v`, `t[k] = v`) isn't closed.
 - **Listings.** A hover listing a table in another file shows each field a read of it
-  would show, at any depth: a field the build only says exists
-  (`field_is_coarse_placeholder`: a call's, a local's, a reference's) that nothing in
-  the file read is read through its harvest when the listing shows it
-  (`Ir::listed_placeholder_type`, from `format_listed_field_type` and a field's own
-  hover), in the order `fetch_cross_file_field` tries them — the class harvest, a
-  slot's, a call field's, a table field's — without overlaying it; a file's copy of the
+  would show, at any depth: a field whose type other files give that nothing in the
+  file read — one the build only says exists (`field_is_coarse_placeholder`: a call's,
+  a local's, a reference's), a workspace class's field the scan typed (a `{}` its
+  methods fill lists as `string[]`, a stored function value as its signature), a slot
+  — is read through its harvest when the listing shows it (`Ir::listed_field_type`,
+  from `format_listed_field_type` and a field's own hover), in the order and under the
+  conditions `fetch_cross_file_field` tries them — the class harvest, a slot's, a call
+  field's, a table field's — without overlaying it; a file's copy of the
   field (its `---@class` local of a workspace class, a view of the addon namespace)
   lists the field it copies. The harvests run when a hover asks, memoized as reads'
   are: `check` and diagnostics never pay for a listing (warming every table's

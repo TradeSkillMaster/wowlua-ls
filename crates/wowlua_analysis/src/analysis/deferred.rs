@@ -1213,15 +1213,17 @@ impl Ir {
         true
     }
 
-    /// The type a read of `field_name` through `table_idx` would give a field the
-    /// build only says exists ([`field_is_coarse_placeholder`]) that nothing in this
-    /// file read, so no `ensure_*_overlay` installed: what a table's listing shows
-    /// for it (a hover of the table, at any depth). The same harvests, in the order
-    /// [`fetch_cross_file_field`](crate::analysis::Analysis) tries them, read without
-    /// overlaying: the class harvest of a workspace `@class`'s field, else a slot's
-    /// (before a call field's, the call being one write of it), a call field's, a
-    /// table field's. `None` in a harvest, which takes no more than its reads.
-    pub fn listed_placeholder_type(&self, table_idx: TableIndex, field_name: &str) -> Option<ValueType> {
+    /// The type a read of `field_name` through `table_idx` would give a field whose
+    /// type other files give that nothing in this file read, so no
+    /// `ensure_*_overlay` installed it: what a table's listing shows for it (a hover
+    /// of the table, at any depth). The harvests a read consults
+    /// ([`fetch_cross_file_field`](crate::analysis::Analysis)), in its order and
+    /// under its conditions, read without overlaying: the class harvest of a
+    /// workspace `@class`'s field the scan typed, else a slot's (before a call
+    /// field's, the call being one write of it), a call field's for the placeholder
+    /// its call leaves, a table field's for the `{}` the scan saw. `None` in a
+    /// harvest, which takes no more than its reads.
+    pub fn listed_field_type(&self, table_idx: TableIndex, field_name: &str) -> Option<ValueType> {
         if harvesting() {
             return None;
         }
@@ -1255,11 +1257,13 @@ impl Ir {
                 None => (slot, fi),
             }
         };
-        if !field_is_coarse_placeholder(fi, ext) {
+        if fi.annotation_text.is_some() {
             return None;
         }
+        let placeholder = field_is_coarse_placeholder(fi, ext);
         let reader = self.file_path.as_deref();
-        if let Some(class) = self.table(slot).class_name.as_ref().filter(|c| ext.deferred_class_field_paths.contains_key(*c))
+        if (placeholder || fi.scan_inferred() || (fi.annotation.is_some() && self.is_inferred_ctor_entry(slot, field_name)))
+            && let Some(class) = self.table(slot).class_name.as_ref().filter(|c| ext.deferred_class_field_paths.contains_key(*c))
             && class_field_scan_typed(fi, ext, class, field_name)
             && let Some(ty) = resolve_deferred_class_field_type_in(ext, class, field_name, reader)
         {
@@ -1282,14 +1286,18 @@ impl Ir {
                 return Some(ty);
             }
             let methods = call_object_methods(self, fi);
-            return resolve_deferred_call_field_type(ext, expr)
-                .filter(|ty| !says_no_more_than_any(ty))
-                .map(|ty| match methods {
-                    Some(t) => with_call_object(ty, t),
-                    None => ty,
-                });
+            if placeholder || methods.is_some() {
+                return resolve_deferred_call_field_type(ext, expr)
+                    .filter(|ty| !says_no_more_than_any(ty))
+                    .map(|ty| match methods {
+                        Some(t) => with_call_object(ty, t),
+                        None => ty,
+                    });
+            }
         }
         if ext.deferred_table_fields.contains_key(&expr)
+            && fi.from_scan
+            && fi.annotation.as_ref().is_some_and(|a| self.is_shapeless_scan_table(a))
             && let Some(ty) = deferred_table_field_type(ext, expr, &mut deps).filter(|ty| !contains_bare_table(ty))
         {
             return Some(ty);
