@@ -3148,6 +3148,7 @@ impl BuildContext {
             addon_table_idx: self.addon_table_idx,
             scope0_symbols: &self.scope0_symbols,
             stub_symbols_end: 0,
+            stub_exprs_end: 0,
             deferred_call_globals: &self.deferred_call_globals,
             call_instances: &self.call_instances,
         }

@@ -818,6 +818,32 @@ lose their type (wow-ui-source 539, TravelAgent 2; Auctionator's and Baganator's
 which ~137,000 are `Enum` members `EnvironmentCleanup.lua` writes `nil`), Baganator 219
 analyses (budget 220).
 
+## Slice 5 status (2026-12-18, eighth round)
+
+The fields a workspace adds to a built-in global's table are slots (ARCHITECTURE.md,
+"Namespace and global table field slots"): `slot_table` refused every stub root, so a
+field written on one (`GlueMenuFrameUtil.GlueMenuContextKey = "…"`, a `StaticPopupDialogs`
+entry's `button1 = ACCEPT`) was typed by the scan or not at all, and retiring literal
+typing would have left it `any`. The stub's own fields are not slots, and a literal
+written over one leaves the stub's declaration (`keeps_stub_field`), as a `nil` written to
+a stub global does: a library's own test writing `LibStub.IterateLibraries = 123` made
+the method a `number` in every file.
+
+Gate against main: `check` −2 `cannot-call` false positives (TravelAgent, the `LibStub`
+test above), nothing added; `crossfile-types` no disagreeing path changes (stub roots'
+paths move from "built-in" to keyed in the summary line); `dump-types` no hover typed on
+main is untyped, 11 gain a type (`LibStub` iterations, wow-ui-source), 15,786 listed fields
+typed `any` on main show their type (wow-ui-source `StaticPopupDialogs` 15,751, TestProject
+`MACROTOOLKIT_*` popups 35). Analyses: wow-ui-source 208 → 248 (2298 files: Blizzard's
+code writes many fields on its own FrameXML globals), Auctionator 340 → 337, the rest
+unchanged.
+
+Literal typing off, measured against this main: 27 hovers lose their type (all
+wow-ui-source: globals only ever written `nil` 8, `@returns-enum` members of a mixin
+field, function values of a returned accessor table, a call-created frame's constructor
+entries), 32,581 listed fields show `any` (wow-ui-source 27,389, TestProject 4,220,
+Auctionator 529), Baganator 219 analyses, Auctionator 368.
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

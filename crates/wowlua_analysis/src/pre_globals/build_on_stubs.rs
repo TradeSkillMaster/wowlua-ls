@@ -295,9 +295,25 @@ impl<'a> BuildOnStubsContext<'a> {
             addon_table_idx: self.addon_table_idx,
             scope0_symbols: &self.scope0_symbols,
             stub_symbols_end: self.stubs_base.stub_symbols_end,
+            stub_exprs_end: self.stubs_base.exprs.len(),
             deferred_call_globals: &self.deferred_call_globals,
             call_instances: &self.call_instances,
         }
+    }
+
+    /// Whether the unannotated literal write `g` (`Enum.X = nil`, `T.Flag = true`)
+    /// leaves the field `field_name` of the table at `local_idx` as a built-in stub
+    /// declares it, as a `nil` written to a stub global does: the stub's declaration
+    /// is what every file reads, the literal only what this file wrote there.
+    fn keeps_stub_field(&self, local_idx: usize, field_name: &str, value_kind: &crate::annotations::FieldValueKind, g: &crate::annotations::ExternalGlobal) -> bool {
+        use crate::annotations::FieldValueKind;
+        g.returns.is_empty()
+            && matches!(value_kind, FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean | FieldValueKind::Nil)
+            && self.tables[local_idx].fields.get(field_name).is_some_and(|fi| {
+                fi.expr.is_external()
+                    && fi.expr.ext_offset() < self.stubs_base.exprs.len()
+                    && !crate::analysis::deferred::field_is_coarse_placeholder(fi, self.stubs_base)
+            })
     }
 
     /// Account for a write `g` of the field `field_name` of `table_idx` that another
@@ -696,6 +712,10 @@ impl<'a> BuildOnStubsContext<'a> {
                     &mut self.deep_path_ctx(), g,
                 ) else { continue };
                 let local_idx = leaf_idx.ext_offset();
+                if self.keeps_stub_field(local_idx, field_name, value_kind, g) {
+                    record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
+                    continue;
+                }
                 // Allow overriding Any-typed fields (from defclass scan with unresolvable RHS)
                 // and None-annotated fields (auto-created by walk_deep_path during method processing).
                 // Even when skipping, record the source location for go-to-definition.
@@ -1545,6 +1565,10 @@ impl<'a> BuildOnStubsContext<'a> {
                 // Not onto a member the instance's classes type.
                 if self.shadows_instance_member(table_idx, field_name) { continue; }
                 let local_idx = table_idx.ext_offset();
+                if self.keeps_stub_field(local_idx, field_name, value_kind, g) {
+                    record_field_location(&mut self.field_locations, table_idx, field_name, g);
+                    continue;
+                }
                 // Allow overriding Any-typed fields (from defclass scan with unresolvable RHS),
                 // but not an author's `---@type table`.
                 // Even when skipping, record the source location for go-to-definition.

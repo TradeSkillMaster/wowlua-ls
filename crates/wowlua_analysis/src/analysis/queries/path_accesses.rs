@@ -191,6 +191,15 @@ fn ext_child(pg: &PreResolvedGlobals, idx: TableIndex, field: &str) -> Option<Ta
     single_table(&ext_field_type(pg, fi)?).filter(|t| t.is_external())
 }
 
+/// Whether the table `idx` holds a slot field (`PreResolvedGlobals::deferred_slot_fields`),
+/// or a table it holds does, a few levels down.
+fn holds_slot_fields(pg: &PreResolvedGlobals, idx: TableIndex, depth: usize) -> bool {
+    depth < 4 && pg.table(idx).fields.iter().any(|(name, fi)| {
+        pg.deferred_slot_fields.contains_key(&fi.expr)
+            || ext_child(pg, idx, name).is_some_and(|child| child != idx && holds_slot_fields(pg, child, depth + 1))
+    })
+}
+
 /// The cross-file table a cross-file global holds.
 fn ext_global_table(pg: &PreResolvedGlobals, idx: SymbolIndex) -> Option<TableIndex> {
     pg.sym(idx).versions.iter().rev()
@@ -216,8 +225,11 @@ pub fn ext_table_paths(pg: &PreResolvedGlobals) -> TablePaths {
             seeds.push((idx, FieldPath::root(root)));
         }
     }
+    // A built-in global's table holding fields the workspace writes (slots, at
+    // any depth: `Settings.CategorySet = { … }`) is a cross-file table too.
+    let holds_slots = |idx: SymbolIndex| ext_global_table(pg, idx).is_some_and(|t| holds_slot_fields(pg, t, 0));
     let mut globals: Vec<(&String, SymbolIndex)> = pg.scope0_symbols.iter()
-        .filter(|(_, idx)| idx.ext_offset() >= pg.stub_symbols_end)
+        .filter(|(_, idx)| idx.ext_offset() >= pg.stub_symbols_end || (!pg.deferred_slot_fields.is_empty() && holds_slots(**idx)))
         .filter_map(|(id, &idx)| match id {
             SymbolIdentifier::Name(name) => Some((name, idx)),
             _ => None,

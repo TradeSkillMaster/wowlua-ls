@@ -1015,6 +1015,9 @@ pub struct SlotTables<'x> {
     pub addon_table_idx: Option<TableIndex>,
     pub scope0_symbols: &'x HashMap<SymbolIdentifier, SymbolIndex>,
     pub stub_symbols_end: usize,
+    /// The expressions the stubs' declarations hold (`exprs` below it): a built-in
+    /// global's own fields, which are no slots.
+    pub stub_exprs_end: usize,
     pub deferred_call_globals: &'x HashMap<SymbolIndex, crate::analysis::deferred::DeferredCallGlobal>,
     /// The tables of the fields files write on globals a call creates, by name
     /// (`PreResolvedGlobals::call_global_instances`).
@@ -1029,7 +1032,9 @@ impl SlotTables<'_> {
         let mut current = if name == crate::annotations::ADDON_NS_NAME {
             self.addon_table_idx?
         } else if self.stub_globals.is_some_and(|stubs| stubs.contains_key(&SymbolIdentifier::Name(name.to_string()))) {
-            return None;
+            // A built-in global's table: the fields the workspace adds to it are
+            // slots, not the ones its stub declares (`is_stub_field`).
+            *self.non_class_tables.get(name)?
         } else {
             *self.non_class_tables.get(name).or_else(|| self.call_instances.get(name))?
         };
@@ -1048,6 +1053,12 @@ impl SlotTables<'_> {
             current_name = format!("{current_name}.{seg}");
         }
         Some(current)
+    }
+
+    /// Whether `fi` is a field a built-in stub declares, which is what every file
+    /// reads it as: no slot.
+    fn is_stub_field(&self, fi: &FieldInfo) -> bool {
+        fi.expr.is_external() && fi.expr.ext_offset() < self.stub_exprs_end
     }
 
     /// The type a field or global holds as the build left it: its annotation, else
@@ -1114,7 +1125,7 @@ impl SlotTables<'_> {
                 continue;
             }
             let Some(fi) = self.tables[table.ext_offset()].fields.get(name) else { continue };
-            if fi.annotation_text.is_some() || self.call_field_methods.contains(&(table, name.clone())) {
+            if fi.annotation_text.is_some() || self.call_field_methods.contains(&(table, name.clone())) || self.is_stub_field(fi) {
                 continue;
             }
             if matches!(kind, FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean) {
@@ -1191,7 +1202,7 @@ impl SlotTables<'_> {
                         annotated_fields.insert(fi.expr);
                     }
                     let key = (table, field.clone());
-                    if fi.annotation_text.is_some() || self.call_field_methods.contains(&key) {
+                    if fi.annotation_text.is_some() || self.call_field_methods.contains(&key) || self.is_stub_field(fi) {
                         continue;
                     }
                     let holds_value = self.slot_holds_value(field, self.built_type(fi.annotation.as_ref(), fi.expr).as_ref());
