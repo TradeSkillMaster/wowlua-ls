@@ -498,6 +498,19 @@ pub struct ExternalGlobal {
     /// class (`settle_call_classes`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub through_callee: Option<String>,
+    /// An entry the build moved from the local it was written through to a field
+    /// the local is assigned to (`settle_call_classes`: `w.x = 1` with `t.f = w`
+    /// as `t.f.x = 1`). No harvest keys a write through the local at the field's
+    /// path, so the build types a literal there by its value. Runtime only —
+    /// `#[serde(skip)]`.
+    #[serde(skip)]
+    pub moved_from_local: bool,
+    /// The members an `@returns-enum` call builds (`X = EnumUtil.MakeEnum("A")`
+    /// rewritten as `X = { A = 1 }`, `apply_enum_call_globals`): the callee's
+    /// declaration, which the build types, not a literal its file writes. Runtime
+    /// only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub enum_members: bool,
     /// For a field written a local (`t.f = x`, a constructor's `f = x`) no author
     /// annotation of the local declares: the type the scan reads off what it holds
     /// (`LocalValues::inferred_type`) — the class its call names by a string
@@ -637,6 +650,8 @@ impl ExternalGlobal {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            moved_from_local: false,
+            enum_members: false,
             inferred_type: None,
             in_function: false,
             ctor_fields: Vec::new(),
@@ -1749,6 +1764,8 @@ pub fn scan_method_funcall_self_fields(
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            moved_from_local: false,
+            enum_members: false,
             inferred_type: None,
             in_function: false,
             ctor_fields: Vec::new(),

@@ -1018,6 +1018,15 @@ pub struct SlotTables<'x> {
     /// The expressions the stubs' declarations hold (`exprs` below it): a built-in
     /// global's own fields, which are no slots.
     pub stub_exprs_end: usize,
+    /// The classes the workspace declares and the globals it assigns (none for the
+    /// stubs' own build).
+    pub workspace_classes: Option<&'x HashSet<String>>,
+    /// The class tables, by name (none for the stubs' own build): the tables a
+    /// workspace class's fields hold are slot containers (`class_held_table`).
+    pub classes: Option<&'x HashMap<String, TableIndex>>,
+    /// The classes a workspace `ClassDecl` declares, whose paths the harvest keys
+    /// writes by (none for the stubs' own build).
+    pub declared_classes: Option<&'x HashSet<String>>,
     pub deferred_call_globals: &'x HashMap<SymbolIndex, crate::analysis::deferred::DeferredCallGlobal>,
     /// The tables of the fields files write on globals a call creates, by name
     /// (`PreResolvedGlobals::call_global_instances`).
@@ -1031,10 +1040,21 @@ impl SlotTables<'_> {
     pub fn slot_table(&self, name: &str, path: &[String]) -> Option<TableIndex> {
         let mut current = if name == crate::annotations::ADDON_NS_NAME {
             self.addon_table_idx?
-        } else if self.stub_globals.is_some_and(|stubs| stubs.contains_key(&SymbolIdentifier::Name(name.to_string()))) {
-            // A built-in global's table: the fields the workspace adds to it are
-            // slots, not the ones its stub declares (`is_stub_field`).
-            *self.non_class_tables.get(name)?
+        } else if let Some(&stub) = self.stub_globals.and_then(|stubs| stubs.get(&SymbolIdentifier::Name(name.to_string()))) {
+            // A built-in global's table (a class's too: `LibStub`): the fields the
+            // workspace adds to it are slots, not the ones its stub declares
+            // (`is_stub_field`). A class the workspace declares as well (a FrameXML
+            // mixin whose source is in the workspace) has the class harvest.
+            match self.non_class_tables.get(name) {
+                Some(&table) => table,
+                None => match self.symbols[stub.ext_offset()].versions.last()?.resolved_type.as_ref()? {
+                    ValueType::Table(Some(table))
+                        if !self.workspace_classes.is_some_and(|ws| ws.contains(name))
+                            && self.tables[table.ext_offset()].class_name.as_ref()
+                                .is_none_or(|class| !self.workspace_classes.is_some_and(|ws| ws.contains(class))) => *table,
+                    _ => return None,
+                },
+            }
         } else {
             *self.non_class_tables.get(name).or_else(|| self.call_instances.get(name))?
         };
@@ -1053,6 +1073,41 @@ impl SlotTables<'_> {
             current_name = format!("{current_name}.{seg}");
         }
         Some(current)
+    }
+
+    /// The anonymous table the field path `path` (at least one field) reaches from
+    /// the workspace class `name`'s table, walked as `slot_table` walks: a table a
+    /// class field holds (`C.Config = { mode = "full" }`, `C.Util = {}`), whose
+    /// fields files write as a namespace's (`C.Config.scale = 2`, other files'
+    /// deep writes), so they are slots. The class's own fields are the class
+    /// harvest's.
+    fn class_held_table(&self, name: &str, path: &[String]) -> Option<TableIndex> {
+        if path.is_empty() || !self.declared_classes.is_some_and(|ws| ws.contains(name)) {
+            return None;
+        }
+        let mut current = *self.classes?.get(name)?;
+        let mut current_name = name.to_string();
+        for seg in path {
+            current = match self.sub_tables.get(&(current_name.clone(), seg.clone())) {
+                Some(&idx) => idx,
+                None => {
+                    let fi = self.tables[current.ext_offset()].fields.get(seg)?;
+                    match &self.exprs[fi.expr.ext_offset()] {
+                        Expr::Literal(ValueType::Table(Some(idx))) => *idx,
+                        _ => return None,
+                    }
+                }
+            };
+            current_name = format!("{current_name}.{seg}");
+        }
+        let table = &self.tables[current.ext_offset()];
+        (table.class_name.is_none()).then_some(current)
+    }
+
+    /// The table slots under `name` and `path` live on: `slot_table`'s, else a table
+    /// a workspace class's field holds (`class_held_table`).
+    pub fn slot_container(&self, name: &str, path: &[String]) -> Option<TableIndex> {
+        self.slot_table(name, path).or_else(|| self.class_held_table(name, path))
     }
 
     /// Whether `fi` is a field a built-in stub declares, which is what every file
@@ -1077,7 +1132,7 @@ impl SlotTables<'_> {
     /// the scan saw nothing of (`ns.list = { ... }` of positional entries), or only
     /// the keys of (a map of bracket keys whose values it couldn't type), holds what
     /// its files build.
-    fn slot_holds_value(&self, name: &str, vt: Option<&ValueType>) -> bool {
+    fn slot_holds_value(&self, name: &str, vt: Option<&ValueType>, literal_entries: bool) -> bool {
         match vt {
             // A function the build made crosses files with its signature; a bare
             // `function` (a function value the scan only saw stored) is what its
@@ -1085,7 +1140,9 @@ impl SlotTables<'_> {
             Some(ValueType::Function(Some(_)) | ValueType::FunctionSig(_)) => false,
             Some(ValueType::Table(Some(idx))) => {
                 let table = &self.tables[idx.ext_offset()];
-                let untyped_map = table.class_name.is_none()
+                // Not literals the build leaves untyped (each a slot of its own).
+                let untyped_map = !literal_entries
+                    && table.class_name.is_none()
                     && matches!(table.value_type, Some(ValueType::Any))
                     && table.parent_classes.is_empty()
                     && table.metatable_index.is_none()
@@ -1100,19 +1157,17 @@ impl SlotTables<'_> {
 
     /// Register the entries of the constructor the build made `table` from
     /// (`entries`, the scan's shape of it) as slots `writer` writes (its path, and
-    /// whether the table is the addon namespace's): those whose value is a call, a
-    /// reference or a table, which only the file's analysis types, not a function,
-    /// whose signature crosses files on its own, nor one an author annotation types.
-    /// A literal, which the scan types, goes to `literals`: it writes only a slot
-    /// another file's entry makes (two files building one table). A nested
-    /// constructor's entries are slots under its key.
+    /// whether the table is the addon namespace's): those whose value is a literal,
+    /// a call, a reference or a table, which only the file's analysis types, not a
+    /// function, whose signature crosses files on its own, a `nil` declaring the
+    /// entry, nor one an author annotation types. A nested constructor's entries are
+    /// slots under its key.
     fn ctor_entry_slots(
         &self,
         table: TableIndex,
         entries: &[(&String, &crate::annotations::FieldValueKind)],
         writer: (&PathBuf, bool),
         fields: &mut HashMap<ExprId, crate::analysis::deferred::DeferredSlot>,
-        literals: &mut Vec<(ExprId, PathBuf)>,
         depth: usize,
     ) {
         use crate::annotations::FieldValueKind;
@@ -1128,20 +1183,17 @@ impl SlotTables<'_> {
             if fi.annotation_text.is_some() || self.call_field_methods.contains(&(table, name.clone())) || self.is_stub_field(fi) {
                 continue;
             }
-            if matches!(kind, FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean) {
-                literals.push((fi.expr, path.clone()));
-                continue;
-            }
             let built = self.built_type(fi.annotation.as_ref(), fi.expr);
             if let (FieldValueKind::Table(nested), Some(ValueType::Table(Some(sub)))) = (kind, &built)
                 && self.tables[sub.ext_offset()].class_name.is_none()
                 && !self.tables[sub.ext_offset()].is_shapeless()
             {
                 let nested: Vec<(&String, &FieldValueKind)> = nested.iter().map(|(n, k)| (n, k)).collect();
-                self.ctor_entry_slots(*sub, &nested, writer, fields, literals, depth + 1);
+                self.ctor_entry_slots(*sub, &nested, writer, fields, depth + 1);
                 continue;
             }
-            if !self.slot_holds_value(name, built.as_ref()) {
+            let literal_entries = matches!(kind, FieldValueKind::Table(nested) if nested.iter().any(|(_, k)| is_literal_kind(k)));
+            if !self.slot_holds_value(name, built.as_ref(), literal_entries) {
                 continue;
             }
             let slot = fields.entry(fi.expr).or_insert_with(|| crate::analysis::deferred::DeferredSlot {
@@ -1196,7 +1248,7 @@ impl SlotTables<'_> {
             let Some(path) = &g.source_path else { continue };
             match &g.kind {
                 ExternalGlobalKind::TableField(chain, field, _) | ExternalGlobalKind::ForeignField(chain, field) => {
-                    let Some(table) = self.slot_table(&g.name, chain) else { continue };
+                    let Some(table) = self.slot_container(&g.name, chain) else { continue };
                     let Some(fi) = self.tables[table.ext_offset()].fields.get(field) else { continue };
                     if g.declared_type || g.declares_class {
                         annotated_fields.insert(fi.expr);
@@ -1205,7 +1257,8 @@ impl SlotTables<'_> {
                     if fi.annotation_text.is_some() || self.call_field_methods.contains(&key) || self.is_stub_field(fi) {
                         continue;
                     }
-                    let holds_value = self.slot_holds_value(field, self.built_type(fi.annotation.as_ref(), fi.expr).as_ref());
+                    let literal_entries = matches!(&g.kind, ExternalGlobalKind::TableField(_, _, FieldValueKind::Table(entries)) if entries.iter().any(|(_, k)| is_literal_kind(k)));
+                    let holds_value = self.slot_holds_value(field, self.built_type(fi.annotation.as_ref(), fi.expr).as_ref(), literal_entries);
                     if !holds_value && !g.annotated {
                         continue;
                     }
@@ -1231,7 +1284,8 @@ impl SlotTables<'_> {
                         continue;
                     }
                     let built = self.symbols[sym_idx.ext_offset()].versions.last().and_then(|v| v.resolved_type.clone());
-                    let holds_value = self.slot_holds_value(&g.name, built.as_ref())
+                    let literal_entries = g.ctor_fields.iter().any(|f| is_literal_kind(&f.kind));
+                    let holds_value = self.slot_holds_value(&g.name, built.as_ref(), literal_entries)
                         || (matches!(built, Some(ValueType::Table(Some(_)))) && reassigned(&g.name));
                     if !holds_value {
                         continue;
@@ -1245,28 +1299,36 @@ impl SlotTables<'_> {
         // A table constructor's entries are writes of its fields by its file
         // (`X = { a = Call() }`, `X.f = { a = ref }`), a nested constructor's under
         // its key.
-        let mut literals: Vec<(ExprId, PathBuf)> = Vec::new();
         for g in ws_globals {
             let Some(path) = &g.source_path else { continue };
             let (table, entries): (Option<TableIndex>, Vec<(&String, &FieldValueKind)>) = match &g.kind {
                 ExternalGlobalKind::Table if !g.ctor_fields.is_empty() => {
-                    (self.slot_table(&g.name, &[]), g.ctor_fields.iter().map(|f| (&f.name, &f.kind)).collect())
+                    let entries: Vec<(&String, &FieldValueKind)> = g.ctor_fields.iter().map(|f| (&f.name, &f.kind)).collect();
+                    // A workspace class's constructor: its entries are the class's
+                    // fields, the tables they hold slot containers.
+                    if self.slot_table(&g.name, &[]).is_none() {
+                        for (name, kind) in entries {
+                            if let FieldValueKind::Table(nested) = kind
+                                && let Some(sub) = self.class_held_table(&g.name, std::slice::from_ref(name))
+                            {
+                                let nested: Vec<(&String, &FieldValueKind)> = nested.iter().map(|(n, k)| (n, k)).collect();
+                                self.ctor_entry_slots(sub, &nested, (path, false), &mut fields, 1);
+                            }
+                        }
+                        continue;
+                    }
+                    (self.slot_table(&g.name, &[]), entries)
                 }
                 ExternalGlobalKind::TableField(chain, field, FieldValueKind::Table(entries)) => {
                     let mut at = chain.clone();
                     at.push(field.clone());
-                    (self.slot_table(&g.name, &at), entries.iter().map(|(n, k)| (n, k)).collect())
+                    (self.slot_container(&g.name, &at), entries.iter().map(|(n, k)| (n, k)).collect())
                 }
                 _ => continue,
             };
             // A constructor typed by a class writes the class's fields (`---@type C`).
             let Some(table) = table.filter(|t| self.tables[t.ext_offset()].class_name.as_ref().is_none_or(|c| *c == g.name)) else { continue };
-            self.ctor_entry_slots(table, &entries, (path, g.name == ADDON_NS_NAME), &mut fields, &mut literals, 0);
-        }
-        for (expr, path) in literals {
-            if let Some(slot) = fields.get_mut(&expr) {
-                add(slot, &path);
-            }
+            self.ctor_entry_slots(table, &entries, (path, g.name == ADDON_NS_NAME), &mut fields, 0);
         }
         fields.retain(|expr, _| !annotated_fields.contains(expr));
         globals.retain(|sym, _| !annotated_globals.contains(sym));
@@ -1275,6 +1337,13 @@ impl SlotTables<'_> {
         }
         (fields, globals)
     }
+}
+
+/// Whether a scanned value is a literal the workspace build leaves to its file's
+/// harvest (`String`/`Number`/`Boolean`).
+fn is_literal_kind(kind: &crate::annotations::FieldValueKind) -> bool {
+    use crate::annotations::FieldValueKind;
+    matches!(kind, FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean)
 }
 
 /// The table `path` reaches from `root` (the table [`SlotTables::slot_table`] gives

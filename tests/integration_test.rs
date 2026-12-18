@@ -7263,7 +7263,8 @@ fn value_fields_crossfile() {
         "deferred_child.lua", "untyped_writes.lua", "class_local_resets.lua", "class_local_frame_child.lua",
         "round_toolkit.lua", "round_toolkit_user.lua", "round_iconlib.lua", "round_classnaming_user.lua",
         "round_locals_user.lua", "round_locals_list.lua", "round_locals_shared.lua", "round_listing_user.lua",
-        "round_stub_roots_user.lua", "round_class_listing_user.lua",
+        "round_stub_roots_user.lua", "round_class_listing_user.lua", "round_literals.lua",
+        "round_literals_user.lua",
     ] {
         run_annotation_tests(&TestConfig {
             lua_file: &format!("tests/value-fields-crossfile/{lua_file}"),

@@ -179,7 +179,7 @@ impl AnalysisResult {
                         let mut types: Vec<ValueType> = Vec::new();
                         let mut has_unresolvable = false;
                         for eid in exprs {
-                            if let Some(vt) = self.resolve_expr_type(eid) {
+                            if let Some(vt) = self.resolve_expr_type(eid).map(|vt| self.own_write_type(field_info, vt)) {
                                 if !types.contains(&vt) {
                                     types.push(vt);
                                 }

@@ -1160,11 +1160,18 @@ impl AnalysisResult {
         let mut types: Vec<ValueType> = Vec::new();
         let (exprs, _) = self.field_union_exprs(fi);
         for eid in exprs {
-            if let Some(vt) = self.resolve_expr_type(eid)
+            if let Some(vt) = self.resolve_expr_type(eid).map(|vt| self.own_write_type(fi, vt))
                 && !types.contains(&vt) { types.push(vt); }
         }
         let types = self.ir.with_own_call_object(fi.expr, types);
         if types.is_empty() { None } else { Some(ValueType::make_union(self.ir.collapse_subset_tables(types))) }
+    }
+
+    /// The type `vt` of one of the writes of `fi` as a read of the field shows it:
+    /// a literal this file writes a cross-file field (`fi` the workspace's, its
+    /// value external) is the field's base type, as other files read it.
+    pub(super) fn own_write_type(&self, fi: &FieldInfo, vt: ValueType) -> ValueType {
+        if fi.expr.is_external() { vt.widen_literals() } else { vt }
     }
 
     pub fn format_type(&self, vt: &ValueType) -> String {
@@ -1690,7 +1697,7 @@ impl AnalysisResult {
         let mut types: Vec<ValueType> = Vec::new();
         let (exprs, _) = self.field_union_exprs(field_info);
         for expr_id in exprs {
-            if let Some(vt) = self.resolve_expr_type(expr_id)
+            if let Some(vt) = self.resolve_expr_type(expr_id).map(|vt| self.own_write_type(field_info, vt))
                 && !types.contains(&vt) {
                     types.push(vt);
                 }

@@ -785,8 +785,17 @@ impl<'a> Analysis<'a> {
                                 // String-literal keys also produce named fields (like `a = v`)
                                 if let Some(key_name) = self.ir.string_literals.get(&lowered[0]).cloned() {
                                     let vis = crate::annotations::default_visibility_for_name(&key_name, self.implicit_protected_prefix);
+                                    // A boolean literal widened, as a named entry's is.
+                                    let mut value_id = lowered[1];
+                                    if let Expr::Literal(ValueType::Boolean(Some(bool_lit))) = *self.ir.expr(value_id)
+                                        && Self::extract_inline_as(field.syntax()).is_none()
+                                        && !fields.contains_key(&key_name)
+                                    {
+                                        value_id = self.ir.push_expr(Expr::Literal(ValueType::Boolean(None)));
+                                        self.ir.boolean_literals.insert(value_id, bool_lit);
+                                    }
                                     fields.entry(key_name).or_insert(FieldInfo {
-                                        expr: lowered[1],
+                                        expr: value_id,
                                         extra_exprs: Vec::new(),
                                         visibility: vis,
                                         annotation: None,

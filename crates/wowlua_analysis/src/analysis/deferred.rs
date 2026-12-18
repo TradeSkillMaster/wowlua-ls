@@ -1621,8 +1621,10 @@ fn slot_values_by_file(
         (true, Some(reader), Some(configs)) => configs.addon_root_for(reader).map(Path::to_path_buf),
         _ => None,
     };
+    // The roots sharing the reader's namespace class are its addon's too.
+    let peers = addon_root.as_ref().and_then(|root| ext.addon_ns_class_peers.get(root)).map(Vec::as_slice).unwrap_or_default();
     let writers = slot.writers.iter()
-        .filter(|w| addon_root.as_ref().is_none_or(|root| w.starts_with(root)))
+        .filter(|w| addon_root.as_ref().is_none_or(|root| w.starts_with(root) || peers.iter().any(|peer| w.starts_with(peer))))
         .filter(|w| skip.is_none_or(|skip| w.as_path() != skip));
     // A discovery analysis records every writer, past the first read it cuts.
     if discovering() {
@@ -2653,8 +2655,11 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                 let untyped = only.reading.as_ref().is_none_or(|reading| says_nothing(reading) || Some(reading) == scanned.as_ref());
                 let (ty, carried) = match &only.reading {
                     Some(reading) if !untyped => {
+                        // A literal written there is the field's base type, as the
+                        // writes of several files are (`= false` reads `boolean`).
+                        let reading = reading.widen_literals();
                         let ty = all.sub_fields.clone().onto(reading.clone(), ext, None);
-                        let carried = ty != *reading;
+                        let carried = ty != reading;
                         (Some(ty), carried)
                     }
                     _ => {

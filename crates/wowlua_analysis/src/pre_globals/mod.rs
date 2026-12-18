@@ -331,6 +331,12 @@ pub struct PreResolvedGlobals {
     /// populated per build, never serialized.
     #[serde(skip)]
     pub addon_ns_class_own_fields: HashMap<String, HashSet<String>>,
+    /// For each addon root, the other roots whose namespace declares a `@class` of a
+    /// name its own does (one shared, partial class): a namespace slot's writers in
+    /// those roots are the reader's too. Runtime only — set by
+    /// `build_per_addon_tables`.
+    #[serde(skip)]
+    pub addon_ns_class_peers: HashMap<PathBuf, Vec<PathBuf>>,
     /// Global set of constructor method names from all @constructor annotations
     pub constructor_method_names: HashSet<String>,
     /// Source locations for external class definitions (class name → location)
@@ -864,7 +870,11 @@ fn keep_call_field_methods(
 /// Converts each `(name, FieldValueKind)` entry into a `FieldInfo` with a literal expression,
 /// recursively creating nested sub-tables for `FieldValueKind::Table` entries. Call-valued
 /// entries are logged in `nested_calls` for later resolution. An index entry types
-/// the table's dynamic reads instead (`annotations::apply_index_entry`).
+/// the table's dynamic reads instead (`annotations::apply_index_entry`). A string,
+/// number or boolean entry is typed by its literal only with `type_literals` (the
+/// stub blob's build); the workspace's are the entry's file's (slots), so it leaves
+/// them the existence `any`.
+#[allow(clippy::too_many_arguments)] // threads the builder's arenas and logs; bundling adds indirection
 fn populate_table_fields(
     table_local_idx: usize,
     fields: &[(String, crate::annotations::FieldValueKind)],
@@ -873,12 +883,17 @@ fn populate_table_fields(
     number_literals: &mut HashMap<ExprId, String>,
     string_literals: &mut HashMap<ExprId, String>,
     nested_calls: &mut Vec<NestedCtorCall>,
+    type_literals: bool,
 ) {
     use crate::annotations::FieldValueKind;
     for (name, kind) in fields {
-        let num_val = if let FieldValueKind::Number(Some(v)) = kind { Some(v.clone()) } else { None };
-        let str_val = if let FieldValueKind::String(Some(v)) = kind { Some(v.clone()) } else { None };
+        // An index entry's value types the table's elements, which no harvest
+        // types: it keeps the literals in it.
+        let type_literals = type_literals || crate::annotations::is_index_entry(name);
+        let num_val = if let FieldValueKind::Number(Some(v)) = kind && type_literals { Some(v.clone()) } else { None };
+        let str_val = if let FieldValueKind::String(Some(v)) = kind && type_literals { Some(v.clone()) } else { None };
         let vt = match kind {
+            FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean if !type_literals => ValueType::Any,
             FieldValueKind::String(_) => ValueType::String(None),
             FieldValueKind::Number(_) => ValueType::Number,
             FieldValueKind::Boolean => ValueType::Boolean(None),
@@ -888,7 +903,7 @@ fn populate_table_fields(
                 let sub_idx = TableIndex(EXT_BASE + tables.len());
                 tables.push(TableInfo::default());
                 let sub_local = sub_idx.ext_offset();
-                populate_table_fields(sub_local, sub_fields, tables, exprs, number_literals, string_literals, nested_calls);
+                populate_table_fields(sub_local, sub_fields, tables, exprs, number_literals, string_literals, nested_calls, type_literals);
                 ValueType::Table(Some(sub_idx))
             }
             // Create field with Any type so it exists for field-chain resolution
@@ -946,6 +961,7 @@ fn merge_table_fields(
     string_literals: &mut HashMap<ExprId, String>,
     added: &mut HashSet<(TableIndex, String)>,
     nested_calls: &mut Vec<NestedCtorCall>,
+    type_literals: bool,
 ) {
     use crate::annotations::FieldValueKind;
     let mut missing = Vec::new();
@@ -959,10 +975,10 @@ fn merge_table_fields(
             && let Expr::Literal(ValueType::Table(Some(sub_idx))) = exprs[fi.expr.ext_offset()]
             && tables[sub_idx.ext_offset()].class_name.is_none()
         {
-            merge_table_fields(sub_idx, sub_fields, tables, exprs, number_literals, string_literals, added, nested_calls);
+            merge_table_fields(sub_idx, sub_fields, tables, exprs, number_literals, string_literals, added, nested_calls, type_literals);
         }
     }
-    populate_table_fields(table_idx.ext_offset(), &missing, tables, exprs, number_literals, string_literals, nested_calls);
+    populate_table_fields(table_idx.ext_offset(), &missing, tables, exprs, number_literals, string_literals, nested_calls, type_literals);
     record_added_fields(table_idx, &missing, tables, exprs, added);
 }
 
@@ -1107,6 +1123,8 @@ struct CtorFieldsCtx<'a> {
     field_locations: &'a mut SharedMap<TableIndex, HashMap<String, ExternalLocation>>,
     ctor_entries: &'a mut HashSet<(TableIndex, String)>,
     nested_calls: &'a mut Vec<NestedCtorCall>,
+    /// Whether literal entries are typed by their value (`populate_table_fields`).
+    type_literals: bool,
 }
 
 /// Materialize the table global `g`'s constructor entries (`X = { a = 1 }`,
@@ -1132,7 +1150,7 @@ fn merge_ctor_fields(g: &crate::annotations::ExternalGlobal, table_idx: TableInd
     let fields: Vec<(String, FieldValueKind)> = g.ctor_fields.iter()
         .map(|f| (f.name.clone(), f.kind.clone()))
         .collect();
-    merge_table_fields(table_idx, &fields, ctx.tables, ctx.exprs, ctx.number_literals, ctx.string_literals, ctx.ctor_entries, ctx.nested_calls);
+    merge_table_fields(table_idx, &fields, ctx.tables, ctx.exprs, ctx.number_literals, ctx.string_literals, ctx.ctor_entries, ctx.nested_calls, ctx.type_literals);
 }
 
 /// Flag the class of an XML frame whose `<OnLoad>` runs a global function
@@ -2485,6 +2503,7 @@ impl BuildContext {
             field_locations: &mut self.field_locations,
             ctor_entries: &mut self.ctor_entries,
             nested_calls: &mut self.nested_ctor_calls,
+            type_literals: true,
         }
     }
 
@@ -2747,7 +2766,7 @@ impl BuildContext {
         // into (see `ClassFieldPaths`).
         for (sub_idx, ctors) in class_field_paths.open_walked_ctor_tables(&self.classes, &mut self.tables, &mut self.exprs) {
             for entries in ctors {
-                merge_table_fields(sub_idx, entries, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls);
+                merge_table_fields(sub_idx, entries, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls, true);
             }
         }
 
@@ -2997,7 +3016,7 @@ impl BuildContext {
                     && self.tables[sub_idx.ext_offset()].class_name.is_none()
                     && !written_tables.contains(&sub_idx)
                 {
-                    merge_table_fields(sub_idx, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut HashSet::default(), &mut self.nested_ctor_calls);
+                    merge_table_fields(sub_idx, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut HashSet::default(), &mut self.nested_ctor_calls, true);
                     written_tables.insert(sub_idx);
                     record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
                     continue;
@@ -3038,7 +3057,7 @@ impl BuildContext {
                             let sub_idx = TableIndex(EXT_BASE + self.tables.len());
                             self.tables.push(TableInfo::default());
                             let sub_local = sub_idx.ext_offset();
-                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls);
+                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls, true);
                             self.sub_tables.insert((leaf_parent_name.clone(), field_name.clone()), sub_idx);
                             written_tables.insert(sub_idx);
                             Some(ValueType::Table(Some(sub_idx)))
@@ -3149,6 +3168,9 @@ impl BuildContext {
             scope0_symbols: &self.scope0_symbols,
             stub_symbols_end: 0,
             stub_exprs_end: 0,
+            workspace_classes: None,
+            classes: None,
+            declared_classes: None,
             deferred_call_globals: &self.deferred_call_globals,
             call_instances: &self.call_instances,
         }
@@ -3634,7 +3656,7 @@ impl BuildContext {
                             let sub_idx = TableIndex(EXT_BASE + self.tables.len());
                             self.tables.push(TableInfo::default());
                             let sub_local = sub_idx.ext_offset();
-                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls);
+                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls, true);
                             self.sub_tables.insert((leaf_parent_name.clone(), field_name.clone()), sub_idx);
                             Some(ValueType::Table(Some(sub_idx)))
                         }
@@ -3709,6 +3731,7 @@ impl BuildContext {
             number_literals: self.number_literals, string_literals: self.string_literals,
             addon_table_idx: self.addon_table_idx, addon_tables: HashMap::default(),
             addon_ns_class_own_fields: HashMap::default(),
+            addon_ns_class_peers: HashMap::default(),
             constructor_method_names: self.constructor_method_names,
             class_locations: self.class_locations,
             alias_locations: self.alias_locations,
@@ -4211,6 +4234,7 @@ impl PreResolvedGlobals {
             string_literals: HashMap::default(),
             addon_table_idx: None, addon_tables: HashMap::default(),
             addon_ns_class_own_fields: HashMap::default(),
+            addon_ns_class_peers: HashMap::default(),
             constructor_method_names: HashSet::default(),
             class_locations: HashMap::default(),
             alias_locations: HashMap::default(),
@@ -4574,6 +4598,17 @@ impl PreResolvedGlobals {
     ) {
         let Some(combined_idx) = self.addon_table_idx else { return; };
         if file_addon_roots.is_empty() && per_addon_class_names.is_empty() { return; }
+        self.addon_ns_class_peers = HashMap::default();
+        for (root, names) in per_addon_class_names {
+            let mut peers: Vec<PathBuf> = per_addon_class_names.iter()
+                .filter(|(other, other_names)| *other != root && !other_names.is_disjoint(names))
+                .map(|(other, _)| other.clone())
+                .collect();
+            if !peers.is_empty() {
+                peers.sort();
+                self.addon_ns_class_peers.insert(root.clone(), peers);
+            }
+        }
 
         // Collect unique addon roots — from files that emitted globals *and* from
         // roots that declared a `@class` on their ns. An addon whose namespace is
@@ -4845,8 +4880,17 @@ impl PreResolvedGlobals {
             let mut table = TableInfo::default();
             let paths_this = owned_paths.get(*addon_root);
 
+            // The fields this addon's namespace class declares (`@field`) that it
+            // doesn't write: the class's declaration is this addon's field, not
+            // what a sibling writes there (the reverse merge below adds it).
+            let declared_only: HashSet<String> = per_addon_class_names.get(*addon_root).into_iter().flatten()
+                .filter_map(|cn| self.addon_ns_class_own_fields.get(cn.as_str()))
+                .flatten()
+                .filter(|f| !runtime_owned.get(*addon_root).is_some_and(|own| own.contains(*f)))
+                .cloned()
+                .collect();
             for (field_name, field_info) in &combined_fields {
-                if !owned_set.contains(field_name) { continue; }
+                if !owned_set.contains(field_name) || declared_only.contains(field_name) { continue; }
                 // Prefer this addon's own explicit write type over the combined
                 // table's cross-addon-merged type (see `addon_field_types`).
                 let fi = if let Some(own) = addon_field_types.get(*addon_root).and_then(|m| m.get(field_name)) {
@@ -5077,7 +5121,7 @@ impl PreResolvedGlobals {
         for entries in ctors {
             populate_table_fields(
                 raw.ext_offset(), entries, &mut self.tables, &mut self.exprs,
-                &mut self.number_literals, &mut self.string_literals, &mut Vec::new(),
+                &mut self.number_literals, &mut self.string_literals, &mut Vec::new(), false,
             );
             owned_this.extend(entries.iter().map(|(name, _)| vec![field.to_string(), name.clone()]));
         }

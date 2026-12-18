@@ -5604,7 +5604,10 @@ impl<'a> Analysis<'a> {
                         if self.expr_in_progress(expr_id) {
                             continue;
                         }
-                        if let Some(vt) = self.resolve_expr(expr_id) {
+                        // A literal this file writes a cross-file field is the
+                        // field's base type, as other files read it (the harvest
+                        // widens it): `["Keyed"] = true` reads `boolean`.
+                        if let Some(vt) = self.resolve_expr(expr_id).map(|vt| if primary.is_external() { vt.widen_literals() } else { vt }) {
                             if !field_types.contains(&vt) {
                                 field_types.push(vt);
                             }

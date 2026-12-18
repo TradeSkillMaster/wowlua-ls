@@ -266,7 +266,7 @@ impl AnalysisResult {
     /// (`recv.f`, `recv:f()`, `function recv.f()`, `{ f = v }`), with the path
     /// it uses.
     pub fn path_accesses(&self, tree: &SyntaxTree, ext_paths: &TablePaths) -> Vec<PathAccess> {
-        let paths = Paths { local: self.local_table_paths(ext_paths), ext: ext_paths };
+        let paths = Paths { local: self.local_table_paths(tree, ext_paths), ext: ext_paths };
         let declared_maps = self.declared_map_constructors();
         let mut seen: HashSet<u32> = HashSet::default();
         let mut accesses = Vec::new();
@@ -310,7 +310,7 @@ impl AnalysisResult {
         if self.ir.target_values.is_empty() && self.ir.annotated_targets.is_empty() {
             return Vec::new();
         }
-        let paths = Paths { local: self.local_table_paths(ext_paths), ext: ext_paths };
+        let paths = Paths { local: self.local_table_paths(tree, ext_paths), ext: ext_paths };
         let root = SyntaxNode::new_root(tree);
         let mut writes: Vec<(u32, SlotWrite)> = self.ir.target_values.iter().map(|(&offset, &value)| (offset, SlotWrite::Value(value)))
             .chain(self.ir.annotated_targets.iter().map(|(&offset, declared)| (offset, SlotWrite::Declared(declared.clone()))))
@@ -374,6 +374,10 @@ impl AnalysisResult {
                 self.syntax_receiver_path(tree, parent, token, &paths)
                     .or_else(|| self.field_owner(tree, offset, &paths).0)
                     .and_then(|receiver| self.written_field_slot(receiver, token.text(), &paths))
+                    // A receiver whose path names no cross-file table holding the
+                    // field (the addon namespace also assigned a global) writes the
+                    // one it is found on.
+                    .or_else(|| self.found_field_slot(tree, offset, token.text()))
             } else {
                 self.find_symbol_at(tree, offset)
                     .filter(|(sym_idx, ..)| self.is_global_symbol(*sym_idx))
@@ -395,8 +399,50 @@ impl AnalysisResult {
             },
             _ => receiver,
         };
+        let global = match &receiver.root {
+            PathRoot::Global(g) if receiver.fields.is_empty() => Some(g.clone()),
+            _ => None,
+        };
         let (_, table) = self.canonical_path(receiver, paths);
+        let table = table.filter(|t| self.ir.ext.table(*t).fields.contains_key(field))
+            .or_else(|| self.global_member_table(global.as_deref()?, field))
+            .or(table);
         Some(WrittenSlot::Field(table?, field.to_string()))
+    }
+
+    /// The slot the field write at `offset` writes on the addon namespace, by the
+    /// table its receiver finds the field on — the namespace's, or this file's
+    /// view of it — where the receiver's path names another (the namespace also
+    /// assigned a global: `self.x = v` in a method of it).
+    fn found_field_slot(&self, tree: &SyntaxTree, offset: u32, field: &str) -> Option<WrittenSlot> {
+        let (found, ..) = self.resolve_field_chain_at(tree, offset)?;
+        let ext = &self.ir.ext;
+        let namespace = self.ir.addon_table_idx().filter(|t| t.is_external());
+        let table = if self.ir.addon_ns_views.contains(&found) {
+            namespace?
+        } else if Some(found) == namespace || ext.addon_tables.values().any(|&t| t == found) {
+            found
+        } else {
+            return None;
+        };
+        ext.table(table).fields.contains_key(field).then(|| WrittenSlot::Field(table, field.to_string()))
+    }
+
+    /// The workspace table holding `field` among the tables the global `name`'s
+    /// type is made of (`---@type C` on `X = { … }`: `C & { own fields }`), where
+    /// its path names none or a table lacking the field.
+    fn global_member_table(&self, name: &str, field: &str) -> Option<TableIndex> {
+        let ext = &self.ir.ext;
+        let sym = *ext.scope0_symbols.get(&SymbolIdentifier::Name(name.to_string()))?;
+        let ty = ext.sym(sym).versions.last()?.resolved_type.as_ref()?;
+        let members: &[ValueType] = match ty {
+            ValueType::Intersection(members) | ValueType::Union(members) => members,
+            other => std::slice::from_ref(other),
+        };
+        members.iter().find_map(|m| match m {
+            ValueType::Table(Some(t)) if t.is_external() && ext.table(*t).fields.contains_key(field) => Some(*t),
+            _ => None,
+        })
     }
 
     /// A field access the IR records no read site for: the field an assignment
@@ -696,8 +742,23 @@ impl AnalysisResult {
     /// The paths of this file's own tables: its addon namespace views and
     /// classes, the tables its globals hold, the tables it stores in
     /// cross-file tables' fields, and the tables their fields hold.
-    fn local_table_paths(&self, ext_paths: &TablePaths) -> TablePaths {
+    fn local_table_paths(&self, tree: &SyntaxTree, ext_paths: &TablePaths) -> TablePaths {
         let mut seeds: Vec<(TableIndex, FieldPath)> = Vec::new();
+        // A table the file writes a global through `_G` (`_G.Name = t`, `t` a local
+        // the file builds), which names no global symbol of the file.
+        let mut g_writes: Vec<(u32, ExprId)> = self.ir.target_values.iter().map(|(&o, &v)| (o, v)).collect();
+        g_writes.sort_unstable();
+        for (offset, value) in g_writes {
+            if !self.is_g_dot_field(tree, offset) {
+                continue;
+            }
+            let Some(token) = SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased() else { continue };
+            if let Some(t) = self.resolve_expr_type(value).as_ref().and_then(single_table)
+                && !t.is_external() && self.table(t).class_name.is_none()
+            {
+                seeds.push((t, FieldPath::root(PathRoot::Global(token.text().to_string()))));
+            }
+        }
         let mut views: Vec<TableIndex> = self.ir.addon_ns_views.iter().copied().collect();
         views.sort();
         seeds.extend(views.into_iter().map(|t| (t, FieldPath::root(PathRoot::AddonNs))));
@@ -714,6 +775,19 @@ impl AnalysisResult {
                     && !t.is_external() && self.table(t).class_name.is_none()
                 {
                     seeds.push((t, FieldPath::root(PathRoot::Global(name.clone()))));
+                }
+                // The table an `or` default builds there (`X = X or { … }`, the
+                // global's own value the other operand).
+                let mut written = Vec::new();
+                if let Some(source) = v.type_source {
+                    self.ir.written_values(source, &mut written);
+                }
+                for e in written {
+                    if let Expr::TableConstructor(t) = *self.ir.expr(e)
+                        && self.table(t).class_name.is_none()
+                    {
+                        seeds.push((t, FieldPath::root(PathRoot::Global(name.clone()))));
+                    }
                 }
             }
         }
@@ -756,8 +830,18 @@ impl AnalysisResult {
     fn field_tables(&self, fi: &FieldInfo) -> Vec<TableIndex> {
         let mut tables: Vec<TableIndex> = self.resolve_field_type(fi).as_ref().and_then(single_table).into_iter().collect();
         for &e in std::iter::once(&fi.expr).chain(&fi.extra_exprs) {
-            if let Some(t) = self.resolve_expr_type(e).as_ref().and_then(single_table) && !tables.contains(&t) {
+            let Some(ty) = self.resolve_expr_type(e) else { continue };
+            if let Some(t) = single_table(&ty) && !tables.contains(&t) {
                 tables.push(t);
+            }
+            // The file's own table in an intersection it writes there (a call's
+            // object holding what the file writes through it: `Frame & { … }`).
+            if let ValueType::Intersection(members) = &ty {
+                for t in members.iter().filter_map(single_table).filter(|t| !t.is_external()) {
+                    if !tables.contains(&t) {
+                        tables.push(t);
+                    }
+                }
             }
         }
         tables

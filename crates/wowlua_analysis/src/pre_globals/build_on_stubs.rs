@@ -84,6 +84,13 @@ struct BuildOnStubsContext<'a> {
     non_class_tables: HashMap<String, TableIndex>,
     table_source_locations: HashMap<String, ExternalLocation>,
     class_globals: HashSet<String>,
+    /// The classes a workspace `ClassDecl` declares and the globals the workspace
+    /// assigns: a built-in class among them is the workspace's own, no slot root
+    /// (`SlotTables::slot_table`).
+    workspace_classes: HashSet<String>,
+    /// The classes a workspace `ClassDecl` declares, whose fields the class harvest
+    /// types (`harvest_covers`).
+    declared_classes: HashSet<String>,
     sub_tables: HashMap<(String, String), TableIndex>,
     /// `(table, field)` entries created from a global table constructor. A typed
     /// write to one (a literal, a resolved call, a reference) replaces it; an
@@ -175,6 +182,8 @@ impl<'a> BuildOnStubsContext<'a> {
             non_class_tables: HashMap::default(),
             table_source_locations: HashMap::default(),
             class_globals: HashSet::default(),
+            workspace_classes: HashSet::default(),
+            declared_classes: HashSet::default(),
             sub_tables: HashMap::default(),
             ctor_entries: HashSet::default(),
             nested_ctor_calls: Vec::new(),
@@ -296,9 +305,25 @@ impl<'a> BuildOnStubsContext<'a> {
             scope0_symbols: &self.scope0_symbols,
             stub_symbols_end: self.stubs_base.stub_symbols_end,
             stub_exprs_end: self.stubs_base.exprs.len(),
+            workspace_classes: Some(&self.workspace_classes),
+            classes: Some(&self.classes),
+            declared_classes: Some(&self.declared_classes),
             deferred_call_globals: &self.deferred_call_globals,
             call_instances: &self.call_instances,
         }
+    }
+
+    /// Whether a harvest types the field the write `g` writes at `path` under its
+    /// root: a slot's (a field of the addon namespace, of a workspace or built-in
+    /// global's table, of a table a workspace class's field holds) or the class
+    /// harvest's (a workspace class's own field). A literal written anywhere else (a
+    /// field a typed local adds to a built-in class, a member written through a local
+    /// and moved to a field the local is assigned to) keeps the type its value gives
+    /// it, as do the members an `@returns-enum` call builds (the callee's declaration).
+    fn harvest_covers(&self, g: &crate::annotations::ExternalGlobal, path: &[String]) -> bool {
+        !g.moved_from_local && !g.enum_members && (g.name == crate::annotations::ADDON_NS_NAME
+            || self.slot_tables().slot_container(&g.name, path).is_some()
+            || (path.is_empty() && self.declared_classes.contains(&g.name) && self.classes.contains_key(&g.name)))
     }
 
     /// Whether the unannotated literal write `g` (`Enum.X = nil`, `T.Flag = true`, a
@@ -394,6 +419,7 @@ impl<'a> BuildOnStubsContext<'a> {
             field_locations: &mut self.field_locations,
             ctor_entries: &mut self.ctor_entries,
             nested_calls: &mut self.nested_ctor_calls,
+            type_literals: false,
         }
     }
 
@@ -412,6 +438,8 @@ impl<'a> BuildOnStubsContext<'a> {
     /// Returns the stub aliases the workspace only extended; see
     /// [`Self::retype_stub_params_for_extended_aliases`].
     fn register_classes_and_aliases(&mut self, ws_classes: &[ClassDecl], ws_aliases: &[AliasDecl]) -> HashSet<String> {
+        self.declared_classes = ws_classes.iter().map(|c| c.name.clone()).collect();
+        self.workspace_classes = self.declared_classes.clone();
         // Register new class names with `skip_existing = true`, leaving any
         // collision with a *stub* class name ADDITIVE: its fields merge onto the
         // existing slot via `populate_class_fields`, exactly as a
@@ -518,6 +546,12 @@ impl<'a> BuildOnStubsContext<'a> {
 
     fn build_methods_and_table_fields(&mut self, ws_globals: &[crate::annotations::ExternalGlobal], ws_classes: &[ClassDecl], class_field_paths: &mut ClassFieldPaths) {
         use crate::annotations::{ExternalGlobalKind, FieldValueKind};
+        // A built-in class the workspace defines as well (a FrameXML mixin whose
+        // source is in the workspace: `M = {}`, `M = CreateFromMixins(...)`) is its
+        // class, typed by the class harvest: no slot root.
+        self.workspace_classes.extend(ws_globals.iter()
+            .filter(|g| matches!(g.kind, ExternalGlobalKind::Table | ExternalGlobalKind::Variable(_) | ExternalGlobalKind::FieldRef(..)))
+            .map(|g| g.name.clone()));
 
         // A `---@type` on any write of a global types the table its other writes
         // build (`X = nil ---@type T`, `X = X or {}` in a handler).
@@ -639,7 +673,7 @@ impl<'a> BuildOnStubsContext<'a> {
         // into (see `ClassFieldPaths`).
         for (sub_idx, ctors) in class_field_paths.open_walked_ctor_tables(&self.classes, &mut self.tables, &mut self.exprs) {
             for entries in ctors {
-                merge_table_fields(sub_idx, entries, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls);
+                merge_table_fields(sub_idx, entries, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls, false);
             }
         }
 
@@ -739,29 +773,36 @@ impl<'a> BuildOnStubsContext<'a> {
                         && self.tables[sub_idx.ext_offset()].class_name.is_none()
                         && self.tables[sub_idx.ext_offset()].value_type.is_none()
                     {
-                        merge_table_fields(sub_idx, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls);
+                        let type_literals = !self.harvest_covers(g, path);
+                        merge_table_fields(sub_idx, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.ctor_entries, &mut self.nested_ctor_calls, type_literals);
                     }
                     record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
                     self.note_field_write(leaf_idx, field_name, g);
                     continue;
                 }
+                let covered = self.harvest_covers(g, path);
                 let value_type = if !g.returns.is_empty() {
                     self.resolve_write_annotation(&g.returns[0])
                 } else {
                     match value_kind {
+                        // A literal is its file's where a harvest types the field (the
+                        // slot's, the class harvest's): the build says only that the
+                        // field exists. A `nil` declares it, which no harvest says (a
+                        // write discovery misses may give it a value).
+                        FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean | FieldValueKind::Function if covered => Some(ValueType::Any),
                         FieldValueKind::String(_) => Some(ValueType::String(None)),
                         FieldValueKind::Number(_) => Some(ValueType::Number),
                         FieldValueKind::Boolean => Some(ValueType::Boolean(None)),
+                        FieldValueKind::Function => Some(ValueType::Function(None)),
                         FieldValueKind::Nil => Some(ValueType::Nil),
                         FieldValueKind::Table(sub_fields) => {
                             let sub_idx = TableIndex(EXT_BASE + self.tables.len());
                             self.tables.push(TableInfo::default());
                             let sub_local = sub_idx.ext_offset();
-                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls);
+                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls, !covered);
                             self.sub_tables.insert((leaf_parent_name.clone(), field_name.clone()), sub_idx);
                             Some(ValueType::Table(Some(sub_idx)))
                         }
-                        FieldValueKind::Function => Some(ValueType::Function(None)),
                         FieldValueKind::FunctionCall { .. } => None,
                         FieldValueKind::FieldRef(_) => None,
                         // Both handled in the second pass (gated out above when returns is empty).
@@ -813,7 +854,7 @@ impl<'a> BuildOnStubsContext<'a> {
                     }
                     let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                     self.exprs.push(Expr::Literal(vt.clone()));
-                    if let FieldValueKind::Number(Some(val)) = value_kind {
+                    if let FieldValueKind::Number(Some(val)) = value_kind && !covered {
                         self.number_literals.insert(expr_idx, val.clone());
                     }
                     self.defer_call_field(expr_idx, &vt, g, field_name);
@@ -1216,17 +1257,12 @@ impl<'a> BuildOnStubsContext<'a> {
                     continue;
                 }
                 if self.class_globals.contains(&g.name) { continue; }
-                // Use @type annotation if present, otherwise fall back to literal value kind.
+                // An author's `---@type` types it; a literal is its file's (the
+                // global's slot), a `nil` declares it.
                 let resolved_type = if let Some(at) = g.returns.first() {
                     self.resolve_write_annotation(at)
                 } else {
-                    match vk {
-                        FieldValueKind::Number(_) => Some(ValueType::Number),
-                        FieldValueKind::String(_) => Some(ValueType::String(None)),
-                        FieldValueKind::Boolean => Some(ValueType::Boolean(None)),
-                        FieldValueKind::Nil => Some(ValueType::Nil),
-                        _ => None,
-                    }
+                    matches!(vk, FieldValueKind::Nil).then_some(ValueType::Nil)
                 };
                 let sym_idx = self.register_global(&g.name, resolved_type);
                 variable_syms.insert(sym_idx);
@@ -1578,30 +1614,36 @@ impl<'a> BuildOnStubsContext<'a> {
                     record_field_location(&mut self.field_locations, table_idx, field_name, g);
                     continue;
                 }
+                let covered = self.harvest_covers(g, path);
                 let value_type = if !g.returns.is_empty() {
                     self.resolve_write_annotation(&g.returns[0])
                 } else {
                     match value_kind {
+                        // A literal is its file's where a harvest types the field (the
+                        // slot's, the class harvest's): the build says only that the
+                        // field exists. A `nil` declares it, which no harvest says (a
+                        // write discovery misses may give it a value).
+                        FieldValueKind::String(_) | FieldValueKind::Number(_) | FieldValueKind::Boolean | FieldValueKind::Function if covered => Some(ValueType::Any),
                         FieldValueKind::String(_) => Some(ValueType::String(None)),
                         FieldValueKind::Number(_) => Some(ValueType::Number),
                         FieldValueKind::Boolean => Some(ValueType::Boolean(None)),
+                        FieldValueKind::Function => Some(ValueType::Function(None)),
                         FieldValueKind::Nil => Some(ValueType::Nil),
                         FieldValueKind::Table(sub_fields) => {
                             let sub_idx = TableIndex(EXT_BASE + self.tables.len());
                             self.tables.push(TableInfo::default());
                             let sub_local = sub_idx.ext_offset();
-                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls);
+                            populate_table_fields(sub_local, sub_fields, &mut self.tables, &mut self.exprs, &mut self.number_literals, &mut self.string_literals, &mut self.nested_ctor_calls, !covered);
                             self.sub_tables.insert((leaf_parent_name.clone(), field_name.clone()), sub_idx);
                             Some(ValueType::Table(Some(sub_idx)))
                         }
-                        FieldValueKind::Function => Some(ValueType::Function(None)),
                         _ => None,
                     }
                 };
                 if let Some(vt) = value_type {
                     let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                     self.exprs.push(Expr::Literal(vt.clone()));
-                    if let FieldValueKind::Number(Some(val)) = value_kind {
+                    if let FieldValueKind::Number(Some(val)) = value_kind && !covered {
                         self.number_literals.insert(expr_idx, val.clone());
                     }
                     let annotation = if !g.returns.is_empty() { Some(vt) } else { None };
@@ -1907,6 +1949,7 @@ impl<'a> BuildOnStubsContext<'a> {
             number_literals: self.number_literals, string_literals: self.string_literals,
             addon_table_idx: self.addon_table_idx, addon_tables: HashMap::default(),
             addon_ns_class_own_fields: HashMap::default(),
+            addon_ns_class_peers: HashMap::default(),
             constructor_method_names, class_locations,
             alias_locations: self.alias_locations, field_locations: self.field_locations,
             // Populated by `build_on_stubs` after `finish` (it has ws_globals/aliases).

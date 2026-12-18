@@ -870,6 +870,64 @@ NumyTest 25; Glider 48; UtilityHub 13), `crossfile-types` wow-ui-source 14 → 1
 DeadlyBossMods' report changed, analyses Auctionator 372 and Baganator 219 (budget 220).
 DeadlyBossMods' locale tables no longer lose anything.
 
+## Slice 5 status (2026-12-18, tenth round)
+
+The workspace build stops typing literals (ARCHITECTURE.md, "Retired scan typing",
+"Literals"): a string, number, boolean or stored function written where a harvest types
+the field is the existence placeholder, and a literal global or constructor entry a slot.
+The rule is coverage, as the plan says ("for every kind the harvest covers"): where no
+harvest keys the write, the build still types it by its value — a field a typed local adds
+to a built-in class (`Frame` through `---@type Frame`), a member written through a local
+and moved to the field the local is assigned to, an index entry's value, the members an
+`@returns-enum` call builds, and the stub blob. A `nil` still types its field: no harvest
+can say a field holds only `nil` (a slot of nil writes read `nil` where a write discovery
+misses, `self.state.X = time()` through an alias, typed it). What the build's literals
+quietly covered, the harvest now does:
+- A table a workspace class's field holds is a slot container (`C.Config = { mode =
+  "full" }` with `C.Config.scale = 2` elsewhere), and so is a built-in class's table the
+  workspace neither declares nor assigns (`LibStub.minor`, which TravelAgent's copies of
+  LibStub write).
+- The writer's harvest keys a local exported through `_G` (`_G.Name = t`), a constructor
+  that is an `or` default (`X = X or { … }`), the file's own table in an intersection a
+  field holds, a field on a global's own table under a class (`---@type C` on `X = { …
+  }`), and a direct write on the addon namespace whose path names a global (the namespace
+  assigned one: `self.x = v` in its methods).
+- A namespace class two addons declare alike shares its fields' writers
+  (`addon_ns_class_peers`), and an addon's declared `@field` is its copy's field, not a
+  sibling's write there.
+- A file reads its own literal write of a cross-file field widened, a single writer's
+  class field too (`= false` reads `boolean`, as several writers' do), and a
+  string-keyed constructor entry widens its boolean as a named one does (`{ ["a"] = true
+  }` reads `boolean` in its file too).
+
+Gate against main: `check` unchanged in every workspace; `crossfile-types` one more path
+in wow-ui-source's excluded `<ns>.TutorialData.*` family and UtilityHub's documented AceDB
+family keyed one level deeper (`Database.global.characters`), nothing else;
+`dump-types` no hover typed on main is untyped; 139 hovers gain a type (NumyTest 127, a
+record of records iterated, DeadlyBossMods 12), about 6,000 listed fields typed `any` on
+main show their type (NumyTest's dungeon portal records 5,772, TSM 174, TestProject 64),
+and listed fields show what reads give where main showed the build's or the writing
+file's literal (`true` → `boolean` in the writing file: PranGearView `inspectHookSetup`,
+TestProject `initialized`, DeadlyBossMods `showTestUI`; `BattleRezPosition: table` →
+`(string | number)[]`, `default: function` → `fun()`); two listed fields
+lose their type, in TestProject's `NAP` listing (`ProfilerFrame: {elapsed: number}`,
+`minimapButton: {icon: string}`: written through `self.ProfilerFrame.elapsed` in a method
+of the namespace, which is also a global, a deep write the harvest doesn't key; keying it
+let a `---@type`-declared field's per-addon copy take an undeclared record in some
+harvest contexts, see below). Analyses (main → now): Auctionator 341 → 370 (343 files),
+Baganator 212 → 219 (110: the budget is 220), UtilityHub 34 → 43, wow-ui-source 248 →
+261, Coolinator 72 → 76, Platynator 61 → 66, NPCScan 153 → 154, TSM and DeadlyBossMods
+unchanged; `check` times unchanged (TSM 1.9–2.4 s on both, DeadlyBossMods 2.0–2.3 →
+1.9 s, Auctionator 0.5 s, Baganator 1.0 s).
+
+Open, by cause:
+- Deep writes through the addon namespace where its path names a global it is also
+  assigned to (above). The per-addon copy a multi-addon build makes of a namespace
+  field's table can register a slot for a field a `---@type` declares on another write
+  (`snapshots.lastBucket`), which a harvest context then unions with an undeclared write.
+- The literal typing kept above, until a harvest keys those writes: fields a typed
+  local adds to a built-in class, members moved from a local, index entries.
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

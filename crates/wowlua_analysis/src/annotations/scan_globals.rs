@@ -1341,6 +1341,8 @@ impl CtorEntryScan<'_> {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            moved_from_local: false,
+            enum_members: false,
             inferred_type: None,
             in_function: false,
             ctor_fields: Vec::new(),
@@ -1542,6 +1544,8 @@ fn build_func_external(
         assigned_call_local: None,
         through_local: None,
         through_callee: None,
+        moved_from_local: false,
+        enum_members: false,
         inferred_type: None,
         in_function: false,
         ctor_fields: Vec::new(),
@@ -2597,6 +2601,8 @@ pub fn scan_file_globals_with_synth(
                                 assigned_call_local,
                                 through_local: None,
                                 through_callee: None,
+                                moved_from_local: false,
+                                enum_members: false,
                                 inferred_type: None,
                                 in_function: false,
                                 ctor_fields,
@@ -2872,6 +2878,8 @@ pub fn scan_file_globals_with_synth(
                                 assigned_call_local,
                                 through_local: None,
                                 through_callee: None,
+                                moved_from_local: false,
+                                enum_members: false,
                                 inferred_type,
                                 in_function: false,
                                 ctor_fields: Vec::new(),
@@ -3194,6 +3202,8 @@ pub fn scan_file_globals_with_synth(
                     assigned_call_local: None,
                     through_local: None,
                     through_callee: None,
+                    moved_from_local: false,
+                    enum_members: false,
                     inferred_type: None,
                     in_function: false,
                     ctor_fields,
@@ -3451,6 +3461,8 @@ pub fn scan_file_globals_with_synth(
                 assigned_call_local,
                 through_local,
                 through_callee: None,
+                moved_from_local: false,
+                enum_members: false,
                 inferred_type,
                 in_function,
                 ctor_fields: Vec::new(),
@@ -3659,12 +3671,12 @@ pub fn apply_enum_call_globals<'a>(
         };
         if let ExternalGlobalKind::TableField(path, field, _) = &g.kind {
             let kind = ExternalGlobalKind::TableField(path.clone(), field.clone(), FieldValueKind::Table(members));
-            out.push(ExternalGlobal { kind, returns: Vec::new(), inferred_type: None, ..g.clone() });
+            out.push(ExternalGlobal { kind, returns: Vec::new(), inferred_type: None, enum_members: true, ..g.clone() });
         } else {
             out.push(ExternalGlobal { kind: ExternalGlobalKind::Table, returns: Vec::new(), inferred_type: None, ..g.clone() });
             for (name, value) in members {
                 let kind = ExternalGlobalKind::TableField(Vec::new(), name, value);
-                out.push(ExternalGlobal { kind, returns: Vec::new(), inferred_type: None, ..g.clone() });
+                out.push(ExternalGlobal { kind, returns: Vec::new(), inferred_type: None, enum_members: true, ..g.clone() });
             }
         }
     }
@@ -3836,6 +3848,7 @@ impl<'g> MovedMembers<'g> {
                 name: export.name.clone(),
                 kind,
                 through_local: export.through_local.clone(),
+                moved_from_local: true,
                 ..member.clone()
             };
             let Some(next) = member.assigned_call_local.as_deref().map(|next| (member.source_path.as_deref(), next)) else {
@@ -3938,6 +3951,8 @@ pub fn scan_created_globals(
                 assigned_call_local: None,
                 through_local: None,
                 through_callee: None,
+                moved_from_local: false,
+                enum_members: false,
                 inferred_type: None,
                 in_function: false,
                 ctor_fields: Vec::new(),
