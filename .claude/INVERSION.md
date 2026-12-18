@@ -928,6 +928,40 @@ Open, by cause:
 - The literal typing kept above, until a harvest keys those writes: fields a typed
   local adds to a built-in class, members moved from a local, index entries.
 
+## Slice 5 status (2026-12-18, eleventh round)
+
+The cold build is the stub blob's alone (ARCHITECTURE.md, "Retired scan typing"):
+`build_cold` had one caller, `build_stub_blob`, which passed the workspace-only
+parameters empty (`implicit_protected_prefix`, `addon_ns_class_files`,
+`callable_classes`) and set `stub_blob`; they and the branches only a workspace took
+(typed method receivers, slots, extending aliases) are gone, the body now
+`build_stub_blob` itself. The scan's `MaybeCallable` (a forwarded value guessed
+callable-or-unknown, `function & table`), which the workspace build read as `Unknown`
+since the second round and the stub sources never produce, is gone with its
+constructor-key exception (`collect_ctor_key_paths`): a forwarded value is existence-only.
+Gate against main: no change in any workspace (`check`, `dump-types`, `crossfile-types`,
+analyses); the stub blob regenerates byte-identical (paired with main's binary).
+
+Tried and kept as it is: the class scanners' literal types (a bare self write's, a
+constructor entry's). A top-level read of such a field already takes the class harvest
+(`scan_inferred`), and a listing does too since the ninth round; what the build's
+literal still types is the field inside a harvest analysis, which reads a field the scan
+typed by the scan's type to stay within the component handling (round 2's cut). Retiring
+it made those fields placeholders there: DeadlyBossMods' `Timer.spellId` (`string |
+number | nil`) and `EnrageTimer.option` (`string`), NPCScan's `raidIconID` (`V?`) read
+`any` in 26 hovers, 1,469 listed DeadlyBossMods fields and 474 PranGearView ones too, and
+TSM gained two `redundant-condition` hints. Showing such a field's write site by the class
+harvest alone lost 23 hovers the same way. Retiring them needs the harvest to type a
+scan-typed class field inside harvest analyses without re-entering the class's
+component, which is component work, not a scan or build change.
+
+Left for slice 5:
+- The literal typing the tenth round kept where no harvest keys the write (fields a typed
+  local adds to a built-in class, members moved from a local, index entries), and the
+  class scanners' literal types above.
+- The stub blob's own typing (calls, references, locals in Blizzard's annotated
+  FrameXML), which needs a harvest over those sources in stub_gen.
+
 ## Acceptance for every slice
 
 - `crossfile-types` over TradeSkillMaster and `/home/brian/wowlua-ls/.context/addons`

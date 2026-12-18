@@ -241,21 +241,6 @@ pub enum FieldValueKind {
     /// non-table value (a number/string) passed to a typed parameter as
     /// `type-mismatch`, or a call as `cannot-call`.
     Unknown,
-    /// Like `Unknown`, but the right-hand side was a *forwarded* value — another
-    /// field or a parameter (`ns.Foo = current.func`, `ns.Cb = callback`) — which
-    /// may hold a callable. Materialized as [`ValueType::callable_or_unknown`] so a
-    /// later call through the field isn't flagged `cannot-call`, while reads stay
-    /// as permissive as a bare table. A more *specific* guess than `Unknown`'s
-    /// `any` for a value the scan has reason to believe is callable.
-    ///
-    /// Emitted only by the per-file/workspace descendants scan for an in-function
-    /// `ns.field = identifier` write; the declaration-only stub sources contain no
-    /// such writes, so this variant does **not** reach the serialized blob (the
-    /// same practical status as the runtime-only `ValueType::FunctionSig`/
-    /// `TableShape`) — hence `BLOB_VERSION` was *not* bumped. It is *appended*
-    /// (last discriminant) so existing blobs still deserialize unchanged; if a
-    /// stub source ever emits it, bump `BLOB_VERSION` and regenerate.
-    MaybeCallable,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

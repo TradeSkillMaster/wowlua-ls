@@ -907,7 +907,7 @@ fn populate_table_fields(
                 ValueType::Table(Some(sub_idx))
             }
             // Create field with Any type so it exists for field-chain resolution
-            FieldValueKind::Unknown | FieldValueKind::MaybeCallable | FieldValueKind::FunctionCall { .. } | FieldValueKind::FieldRef(_) => ValueType::Any,
+            FieldValueKind::Unknown | FieldValueKind::FunctionCall { .. } | FieldValueKind::FieldRef(_) => ValueType::Any,
         };
         if crate::annotations::is_index_entry(name) {
             crate::annotations::apply_index_entry(&mut tables[table_local_idx], name, vt);
@@ -1562,7 +1562,7 @@ fn settle_instance_tables(
 /// except a call's object written through (`C.f = Call()` + `C.f.x = v`,
 /// [`WrittenThrough`]), which the call's write keeps; a segment that is none of
 /// these would be invented on the class. An
-/// existence-only write (`Unknown` / `MaybeCallable`, e.g. one inside a function)
+/// existence-only write (`Unknown`, e.g. one inside a function)
 /// is skipped too: it would put a guessed type on the class's sub-table.
 ///
 /// A deep *method definition* (`function C.sub.f()`) walks into a field the class
@@ -1754,11 +1754,11 @@ impl<'a> ClassFieldPaths<'a> {
 }
 
 /// Whether the field write `g` carries a type, rather than only registering that
-/// the field exists (`Unknown` / `MaybeCallable`).
+/// the field exists (`Unknown`).
 fn is_typed_field_write(g: &crate::annotations::ExternalGlobal) -> bool {
     use crate::annotations::{ExternalGlobalKind, FieldValueKind};
     !g.returns.is_empty()
-        || !matches!(g.kind, ExternalGlobalKind::TableField(_, _, FieldValueKind::Unknown | FieldValueKind::MaybeCallable))
+        || !matches!(g.kind, ExternalGlobalKind::TableField(_, _, FieldValueKind::Unknown))
 }
 
 fn is_framexml_path(path: &Option<std::path::PathBuf>) -> bool {
@@ -2384,13 +2384,6 @@ struct BuildContext {
     // Their type is harvested lazily from the call's resolved return type.
     deferred_call_globals: HashMap<SymbolIndex, crate::analysis::deferred::DeferredCallGlobal>,
 
-    // Config
-    implicit_protected_prefix: bool,
-    /// See `shared::register_classes_and_aliases`.
-    extend_aliases: bool,
-    /// Building the stub blob, whose methods' `self` stays untyped
-    /// (`shared::type_method_receiver`).
-    stub_blob: bool,
 }
 
 impl BuildContext {
@@ -2442,9 +2435,6 @@ impl BuildContext {
             addon_ns_methods: Vec::new(),
             conflicting_arity_funcs: HashSet::default(),
             deferred_call_globals: HashMap::default(),
-            implicit_protected_prefix: false,
-            extend_aliases: true,
-            stub_blob: false,
         }
     }
 
@@ -2489,7 +2479,7 @@ impl BuildContext {
             exprs: &mut self.exprs,
             sub_tables: &mut self.sub_tables,
             field_locations: &mut self.field_locations,
-            implicit_protected_prefix: self.implicit_protected_prefix,
+            implicit_protected_prefix: false,
         }
     }
 
@@ -2594,7 +2584,7 @@ impl BuildContext {
                 alias_locations: &mut self.alias_locations,
             },
             false,
-            self.extend_aliases,
+            false,
         );
         // The cold path additionally records per-class source locations and
         // constructor method names. The warm path derives both from stubs_base
@@ -2633,10 +2623,6 @@ impl BuildContext {
             &mut self.string_literals,
             &mut self.number_literals,
         );
-    }
-
-    fn mark_callable_classes(&mut self, callable_classes: &HashSet<String>) {
-        shared::mark_callable_classes(callable_classes, &mut self.fn_build_ctx());
     }
 
     fn build_methods_and_table_fields(&mut self, globals: &[crate::annotations::ExternalGlobal], external_classes: &[ClassDecl], class_field_paths: &mut ClassFieldPaths) {
@@ -2890,17 +2876,8 @@ impl BuildContext {
                                 name_start: g.name_start, name_end: g.name_end, ..Default::default()
                             });
                             shared::register_deferred_sig(g, func_idx, &mut self.deferred_returns, &mut self.deferred_params);
-                            // A method of a call's object (`R.f = CreateFrame(…)`, `function
-                            // R.f:M()`) has the receiver the call gives in its file, which
-                            // the build can't type: its file's harvest does.
-                            if *is_colon && !self.stub_blob && through_call {
-                                self.deferred_params.insert(func_idx);
-                            } else if *is_colon && !self.stub_blob
-                                && shared::type_method_receiver(&mut self.fn_build_ctx(), func_idx, target_idx)
-                                && is_addon_ns
-                            {
-                                self.addon_ns_methods.push(func_idx);
-                            }
+                            // The stub blob's methods keep an untyped `self`
+                            // (`shared::type_method_receiver` is the workspace build's).
                             // Record display name for unused-function diagnostics.
                             if let Some(display_name) = g.method_display_name() {
                                 self.function_names.insert(func_idx, display_name);
@@ -2992,7 +2969,7 @@ impl BuildContext {
         let mut written_tables: HashSet<TableIndex> = HashSet::default();
         for g in globals {
             if let ExternalGlobalKind::TableField(path, field_name, value_kind) = &g.kind {
-                if matches!(value_kind, FieldValueKind::Unknown | FieldValueKind::MaybeCallable) && g.returns.is_empty() { continue; }
+                if matches!(value_kind, FieldValueKind::Unknown) && g.returns.is_empty() { continue; }
                 if class_field_paths.skips(&self.class_globals, g, path) { continue; }
                 let Some(&root_idx) = self.non_class_tables.get(&g.name).or_else(|| self.classes.get(&g.name)) else { continue };
                 let Some((leaf_idx, leaf_parent_name)) = walk_deep_path(
@@ -3066,7 +3043,7 @@ impl BuildContext {
                         FieldValueKind::FunctionCall { .. } => None, // deferred below
                         FieldValueKind::FieldRef(_) => None, // deferred below
                         // Both handled in the second pass (gated out above when returns is empty).
-                        FieldValueKind::Unknown | FieldValueKind::MaybeCallable => unreachable!(),
+                        FieldValueKind::Unknown => unreachable!(),
                     }
                 };
                 if let Some(vt) = value_type {
@@ -3076,7 +3053,7 @@ impl BuildContext {
                         self.number_literals.insert(expr_idx, val.clone());
                     }
                     let annotation = if !g.returns.is_empty() { Some(vt) } else { None };
-                    let mut field = shared::scan_literal_field(expr_idx, field_name, annotation, g.flavor_guard, self.implicit_protected_prefix, g.visibility);
+                    let mut field = shared::scan_literal_field(expr_idx, field_name, annotation, g.flavor_guard, false, g.visibility);
                     field.annotation_text = shared::declared_type_text(g);
                     self.tables[local_idx].fields.insert(field_name.clone(), field);
                     self.ctor_entries.remove(&ctor_entry);
@@ -3084,10 +3061,10 @@ impl BuildContext {
                 }
             }
         }
-        // Second pass: resolve Unknown / MaybeCallable fields now that all sub-tables exist
+        // Second pass: resolve Unknown fields now that all sub-tables exist
         for g in globals {
             if let ExternalGlobalKind::TableField(path, field_name, value_kind) = &g.kind {
-                if !matches!(value_kind, FieldValueKind::Unknown | FieldValueKind::MaybeCallable) || !g.returns.is_empty() { continue; }
+                if !matches!(value_kind, FieldValueKind::Unknown) || !g.returns.is_empty() { continue; }
                 if class_field_paths.skips(&self.class_globals, g, path) { continue; }
                 let Some(&root_idx) = self.non_class_tables.get(&g.name).or_else(|| self.classes.get(&g.name)) else { continue };
                 let Some((leaf_idx, _leaf_parent_name)) = walk_deep_path(
@@ -3103,12 +3080,6 @@ impl BuildContext {
                 } else if let Some(&sub_idx) = self.sub_tables.get(&(crate::annotations::ADDON_NS_NAME.to_string(), field_name.clone())) {
                     // Reuse addon sub-table (e.g. LibTSMApp.Locale shares ns.Locale's sub-table)
                     ValueType::Table(Some(sub_idx))
-                } else if matches!(value_kind, FieldValueKind::MaybeCallable) {
-                    // RHS was a forwarded field/param that may hold a callable —
-                    // register callable-or-unknown so a later call through the field
-                    // isn't flagged `cannot-call`, while reads stay as permissive as
-                    // a bare table.
-                    ValueType::callable_or_unknown()
                 } else {
                     // Register existence-only as `any` (the honest "unknown") so the
                     // field is at least visible without asserting a shape. NOT a bare
@@ -3126,7 +3097,7 @@ impl BuildContext {
                 let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                 self.exprs.push(Expr::Literal(value_type.clone()));
                 self.tables[local_idx].fields.insert(field_name.clone(),
-                    shared::scan_literal_field(expr_idx, field_name, None, g.flavor_guard, self.implicit_protected_prefix, g.visibility));
+                    shared::scan_literal_field(expr_idx, field_name, None, g.flavor_guard, false, g.visibility));
                 record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
             }
         }
@@ -3146,7 +3117,7 @@ impl BuildContext {
                 let root = self.slot_tables().slot_table(&g.name, &[])?;
                 shared::materialize_slot_path(&mut self.tables, &mut self.exprs, &mut self.existence_fields, &mut self.sub_tables, root, &g.name, path)
             }) else { continue };
-            if shared::add_existence_field(&mut self.tables, &mut self.exprs, leaf_idx, field_name, g, self.implicit_protected_prefix) {
+            if shared::add_existence_field(&mut self.tables, &mut self.exprs, leaf_idx, field_name, g, false) {
                 self.existence_fields.insert((leaf_idx, field_name.clone()));
             }
             record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
@@ -3497,7 +3468,7 @@ impl BuildContext {
                         let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                         self.exprs.push(Expr::Literal(vt.clone()));
                         self.tables[local_idx].fields.insert(field_name.clone(),
-                            shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, self.implicit_protected_prefix, g.visibility));
+                            shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, false, g.visibility));
                         self.ctor_entries.remove(&ctor_entry);
                         self.existence_fields.remove(&ctor_entry);
                         record_field_location(&mut self.field_locations, table_idx, field_name, g);
@@ -3542,7 +3513,7 @@ impl BuildContext {
                     let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                     self.exprs.push(Expr::Literal(vt.clone()));
                     self.tables[local_idx].fields.insert(field_name.clone(),
-                        shared::scan_literal_field(expr_idx, field_name, None, 0, self.implicit_protected_prefix, g.visibility));
+                        shared::scan_literal_field(expr_idx, field_name, None, 0, false, g.visibility));
                     self.ctor_entries.remove(&ctor_entry);
                     if g.in_function && untyped {
                         self.existence_fields.insert(ctor_entry);
@@ -3613,7 +3584,7 @@ impl BuildContext {
                         let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                         self.exprs.push(Expr::Literal(vt.clone()));
                         self.tables[local_idx].fields.insert(field_name.clone(),
-                            shared::scan_literal_field(expr_idx, field_name, None, 0, self.implicit_protected_prefix, g.visibility));
+                            shared::scan_literal_field(expr_idx, field_name, None, 0, false, g.visibility));
                         self.ctor_entries.remove(&ctor_entry);
                         record_field_location(&mut self.field_locations, table_idx, field_name, g);
                     }
@@ -3671,7 +3642,7 @@ impl BuildContext {
                         self.number_literals.insert(expr_idx, val.clone());
                     }
                     let annotation = if !g.returns.is_empty() { Some(vt) } else { None };
-                    let mut field = shared::scan_literal_field(expr_idx, field_name, annotation, 0, self.implicit_protected_prefix, g.visibility);
+                    let mut field = shared::scan_literal_field(expr_idx, field_name, annotation, 0, false, g.visibility);
                     field.annotation_text = shared::declared_type_text(g);
                     self.tables[local_idx].fields.insert(field_name.clone(), field);
                     record_field_location(&mut self.field_locations, table_idx, field_name, g);
@@ -4318,24 +4289,17 @@ impl PreResolvedGlobals {
         Self::build_on_stubs(&Self::empty(), globals, external_classes, external_aliases, implicit_protected_prefix, addon_ns_class_files, callable_classes)
     }
 
-    /// [`Self::build`] for the stub blob, whose own duplicate aliases stay
-    /// last-wins, as the shipped blob was built, instead of extending each other.
+    /// Build the stub blob from the stub sources' declarations: the cold build,
+    /// which no workspace build runs (a workspace's is [`Self::build_on_stubs`]).
+    /// Its own duplicate aliases stay last-wins, as the shipped blob was built,
+    /// instead of extending each other; its methods keep an untyped `self`; it has
+    /// no slots and no addon namespace classes, and the declarations type what the
+    /// workspace build leaves to the harvests (calls, references, the locals a
+    /// write assigns: `ExternalGlobal::inferred_type`), none of which runs there.
     pub fn build_stub_blob(
-        globals: &[crate::annotations::ExternalGlobal],
-        classes: &[ClassDecl],
-        aliases: &[AliasDecl],
-    ) -> PreResolvedGlobals {
-        Self::build_cold(globals, classes, aliases, false, &HashMap::default(), &HashSet::default(), true)
-    }
-
-    fn build_cold(
         globals: &[crate::annotations::ExternalGlobal],
         external_classes: &[ClassDecl],
         external_aliases: &[AliasDecl],
-        implicit_protected_prefix: bool,
-        addon_ns_class_files: &HashMap<PathBuf, String>,
-        callable_classes: &HashSet<String>,
-        stub_blob: bool,
     ) -> PreResolvedGlobals {
         let returns_enum_paths = crate::annotations::build_returns_enum_paths(globals);
         let external_classes = &*crate::annotations::apply_enum_calls(external_classes, &returns_enum_paths);
@@ -4355,9 +4319,6 @@ impl PreResolvedGlobals {
             globals
         };
         let mut ctx = BuildContext::new();
-        ctx.implicit_protected_prefix = implicit_protected_prefix;
-        ctx.extend_aliases = !stub_blob;
-        ctx.stub_blob = stub_blob;
         let mut class_field_paths = ClassFieldPaths::new(globals, external_classes);
         ctx.register_classes_and_aliases(external_classes, external_aliases);
         ctx.populate_class_fields(external_classes);
@@ -4370,20 +4331,13 @@ impl PreResolvedGlobals {
         mark_scripted_frames_open(&mut ctx.tables, &ctx.classes, external_classes);
         ctx.settle_instance_tables();
         ctx.propagate_override_overloads();
-        ctx.mark_callable_classes(callable_classes);
         ctx.build_global_entries(globals, &class_field_paths);
         // Every callee is registered by now (global functions land in
         // `build_global_entries`).
         ctx.resolve_nested_ctor_calls();
         ctx.settle_instance_tables();
-        // The stub blob's declarations are typed by their annotations; its slots
-        // aren't harvested.
-        let (deferred_slot_fields, deferred_slot_globals) =
-            if stub_blob { Default::default() } else { ctx.slot_tables().deferred_slots(globals) };
         let call_global_instances = shared::call_global_instances(&ctx.call_instances, &ctx.scope0_symbols);
         let mut pg = ctx.finish();
-        pg.deferred_slot_fields = deferred_slot_fields;
-        pg.deferred_slot_globals = deferred_slot_globals;
         pg.call_global_instances = call_global_instances;
         pg.call_instance_tables = Default::default();
         pg.creates_global_specs = crate::annotations::build_creates_global_map(globals);
@@ -4392,7 +4346,7 @@ impl PreResolvedGlobals {
         // into @class Foo tables, then (2) copy top-level addon ns fields into classes
         // declared on the ns variable itself (---@class MyAddon on `local _, ns = ...`).
         pg.merge_addon_ns_subtable_methods();
-        pg.merge_addon_ns_into_classes(addon_ns_class_files);
+        pg.merge_addon_ns_into_classes(&HashMap::default());
         pg.share_layers();
         pg
     }

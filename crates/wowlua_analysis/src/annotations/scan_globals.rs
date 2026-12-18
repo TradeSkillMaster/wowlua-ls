@@ -683,41 +683,6 @@ fn target_annotated(assign: &Assign<'_>, index: usize, value: Option<&Expression
         || (index == 0 && extract_annotations(assign.syntax()).class.is_some())
 }
 
-/// Collect the full dotted paths of every *named table-constructor key* assigned
-/// to a namespace/field path in the file — e.g. `NS.sel = { encounterIndex = 1 }`
-/// yields `"NS.sel.encounterIndex"`. A field listed here has a *structural data
-/// definition* (it's a key in its receiver's constructor), so a later
-/// forwarded-identifier write to it (`NS.sel.encounterIndex = param`) must NOT be
-/// promoted to callable-or-unknown (`function & table`): that would clobber the
-/// real (data) type and cause spurious `return-mismatch`/`type-mismatch`. Only
-/// the constructor's top-level keys are recorded (a deeper nested key falls back
-/// to the callable-or-unknown default, unchanged). Mirrors the in-function scan's
-/// `_G.` redirect so the two path spaces line up.
-fn collect_ctor_key_paths(root: &SyntaxNode<'_>, local_vars: &HashSet<String>) -> HashSet<String> {
-    let mut paths: HashSet<String> = HashSet::default();
-    for node in root.descendants() {
-        let Some(Statement::Assign(assign)) = Statement::cast(node) else { continue };
-        let Some(var_list) = assign.variable_list() else { continue };
-        let rhs = assign.expression_list().map(|el| el.expressions()).unwrap_or_default();
-        for (i, ident) in var_list.identifiers().iter().enumerate() {
-            let Some(Expression::TableConstructor(tc)) = rhs.get(i) else { continue };
-            if ident.has_non_string_bracket_tail() || ident.has_prefix_expr_base() { continue; }
-            let mut names = ident.names();
-            if names.len() >= 2 && names[0] == "_G" && !local_vars.contains(&names[0]) {
-                names.remove(0);
-            }
-            if names.is_empty() { continue; }
-            let base = names.join(".");
-            for field in tc.fields() {
-                if let Some(crate::ast::FieldKind::Named { name, .. }) = field.kind() {
-                    paths.insert(format!("{base}.{name}"));
-                }
-            }
-        }
-    }
-    paths
-}
-
 /// Extract the kinds of a table constructor's entries for `FieldValueKind::Table`
 /// (see [`ctor_entry_kinds`]).
 fn extract_table_field_kinds(tc: &crate::ast::TableConstructor<'_>, scope: &CalleeScope<'_>) -> Vec<(String, FieldValueKind)> {
@@ -2187,9 +2152,8 @@ pub fn scan_file_globals_with_synth(
             // Skip element writes (`C.items[i] = x`) and parenthesized-base writes:
             // `names()` drops a non-string bracket key, so `C.items[1] = "foo"` would
             // otherwise be mis-recorded as a scalar write to the field `items` itself,
-            // clobbering its real `table` type cross-file. Mirrors the guard in
-            // `collect_ctor_key_paths`. String-bracket writes (`C["items"] = x`) are
-            // not dropped and stay captured.
+            // clobbering its real `table` type cross-file. String-bracket writes
+            // (`C["items"] = x`) are not dropped and stay captured.
             if idents[0].has_non_string_bracket_tail() || idents[0].has_prefix_expr_base() { continue; }
             let names = idents[0].names();
             if names.len() != 2 { continue; }
@@ -2979,7 +2943,6 @@ pub fn scan_file_globals_with_synth(
     // used to keep a forwarded-identifier write to such a structurally-defined
     // data field from being promoted to callable-or-unknown. Built lazily on the
     // first non-`self` identifier-RHS field write.
-    let mut ctor_key_paths: Option<HashSet<String>> = None;
     // The globals the file assigns a table, whose fields a function body writing
     // them registers. Built lazily on the first field write on another root.
     let mut table_globals: Option<HashSet<String>> = None;
@@ -3363,22 +3326,10 @@ pub fn scan_file_globals_with_synth(
             let intermediates: Vec<String> = names[1..names.len()-1].to_vec();
             let field_name = names[names.len()-1].clone();
             // A function-literal RHS registers callable so calls on the field
-            // (`self.cb()`) don't false-positive as `cannot-call`. A *forwarded*
-            // value — another field or a parameter (`ns.Foo = current.func`,
-            // `ns.Cb = callback`), i.e. an `Identifier` RHS — may also hold a
-            // callable, so on a *namespace/`@class` field* it registers
-            // callable-or-unknown (`MaybeCallable`). A call, or a local a call
-            // initializes, is typed as at file level (`written_value`). Everything
-            // else (a table constructor, a literal) stays existence-only as `any`.
-            //
-            // Scoped to non-`self` roots: that is exactly the reported case
-            // (namespace/`@class` fields, which commonly hold callbacks). A `self.`
-            // field is excluded — those usually hold data, not callbacks, and they
-            // also collect a per-file overlay / self-field-scanner type; forcing
-            // them callable would union `function & table` with that real type and
-            // turn clean reads into `type-mismatch`. Self-field function *literals*
-            // are still made callable by the `Function` arm above.
-            let root_is_self = root_name.as_str() == "self";
+            // (`self.cb()`) don't false-positive as `cannot-call`. A call, or a local
+            // a call initializes, is typed as at file level (`written_value`).
+            // Everything else (a forwarded value, a table constructor, a literal)
+            // stays existence-only as `any`: its file's harvest types it.
             let written = match (idents.len(), rhs_exprs.as_slice()) {
                 (1, [value]) => written_value(&assign, unwrap_logical_chain(*value)),
                 _ => None,
@@ -3397,26 +3348,6 @@ pub fn scan_file_globals_with_synth(
             }
             let existence_kind = match rhs_exprs.get(target_idx) {
                 Some(Expression::Function(_)) => FieldValueKind::Function,
-                Some(Expression::Identifier(_)) if !root_is_self => {
-                    // A leaf that is *also* a named key in its receiver's table
-                    // constructor (`NS.sel = { encounterIndex = … }`) is a data
-                    // field with a structural definition; a forwarded-identifier
-                    // write to it (`NS.sel.encounterIndex = data.index`) must stay
-                    // existence-only, NOT be promoted to callable-or-unknown
-                    // (`function & table`) — that clobbers the real (data) type and
-                    // false-positives `return-mismatch`/`type-mismatch`. Fields
-                    // with no such structural definition (a genuine forwarded
-                    // callback like `ns.OnClick = handler`) keep the callable-or-
-                    // unknown default.
-                    let is_ctor_data_field = ctor_key_paths
-                        .get_or_insert_with(|| collect_ctor_key_paths(&root, &local_vars))
-                        .contains(&names.join("."));
-                    if is_ctor_data_field {
-                        FieldValueKind::Unknown
-                    } else {
-                        FieldValueKind::MaybeCallable
-                    }
-                }
                 _ => FieldValueKind::Unknown,
             };
             let (field_value_kind, returns, inferred_type, assigned_call_local, assigned_call_offset) = match written {
@@ -4123,17 +4054,11 @@ pub fn extract_table_literal_annotation(tc: &crate::ast::TableConstructor<'_>) -
 mod tests {
     use super::*;
 
-    /// A forwarded-identifier write to a namespace field that is *also* a named
-    /// key in its receiver's table constructor (a structural data field) must
-    /// register existence-only (`Unknown`), NOT callable-or-unknown
-    /// (`MaybeCallable` → `function & table`): the speculative callable type would
-    /// clobber the real data type and false-positive `return-mismatch`/
-    /// `type-mismatch` on later reads. A forwarded write to a field with *no*
-    /// constructor key (a genuine callback holder like `ns.OnClick = handler`)
-    /// keeps `MaybeCallable`. Regression for the AddonProfiler `function & table`
-    /// report on `ns.currentHistorySelection.encounterIndex`.
+    /// A forwarded-identifier write in a function registers its field existence-
+    /// only (`Unknown`, the build's `any`), a constructor's data key and a
+    /// callback holder alike: their files' harvests type them.
     #[test]
-    fn ctor_key_field_forwarded_write_is_not_callable() {
+    fn forwarded_writes_are_existence_only() {
         let src = "\
 local _, ns = ...
 ns.sel = { encounterIndex = SENTINEL, combatIndex = SENTINEL }
@@ -4154,18 +4079,13 @@ end
             })
         };
 
-        assert!(
-            matches!(field_kind("encounterIndex"), Some(FieldValueKind::Unknown)),
-            "a constructor-key data field re-assigned via a forwarded identifier \
-             must stay existence-only (Unknown), got {:?}",
-            field_kind("encounterIndex"),
-        );
-        assert!(
-            matches!(field_kind("OnClick"), Some(FieldValueKind::MaybeCallable)),
-            "a forwarded-identifier field with no constructor key must stay \
-             callable-or-unknown (MaybeCallable), got {:?}",
-            field_kind("OnClick"),
-        );
+        for field in ["encounterIndex", "OnClick"] {
+            assert!(
+                matches!(field_kind(field), Some(FieldValueKind::Unknown)),
+                "{field}: a forwarded value is existence-only, got {:?}",
+                field_kind(field),
+            );
+        }
     }
 
     fn scan(src: &str) -> Vec<super::ExternalGlobal> {

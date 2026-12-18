@@ -739,7 +739,7 @@ impl<'a> BuildOnStubsContext<'a> {
         // Build workspace table field entries (unified — see `build` for semantics).
         for g in ws_globals {
             if let ExternalGlobalKind::TableField(path, field_name, value_kind) = &g.kind {
-                if matches!(value_kind, FieldValueKind::Unknown | FieldValueKind::MaybeCallable) && g.returns.is_empty() { continue; }
+                if matches!(value_kind, FieldValueKind::Unknown) && g.returns.is_empty() { continue; }
                 if class_field_paths.skips(&self.class_globals, g, path) { continue; }
                 let Some(&root_idx) = self.non_class_tables.get(&g.name).or_else(|| self.classes.get(&g.name)) else { continue };
                 let Some((leaf_idx, leaf_parent_name)) = walk_deep_path(
@@ -806,7 +806,7 @@ impl<'a> BuildOnStubsContext<'a> {
                         FieldValueKind::FunctionCall { .. } => None,
                         FieldValueKind::FieldRef(_) => None,
                         // Both handled in the second pass (gated out above when returns is empty).
-                        FieldValueKind::Unknown | FieldValueKind::MaybeCallable => unreachable!(),
+                        FieldValueKind::Unknown => unreachable!(),
                     }
                 };
                 if let Some(vt) = value_type {
@@ -894,10 +894,10 @@ impl<'a> BuildOnStubsContext<'a> {
         // The methods of exported local tables, onto the tables the writes above
         // export them as (see `ExternalGlobal::export_method`).
         self.build_methods(ws_globals, ws_classes, class_field_paths, &mut pass, true);
-        // Second pass: the fields only known to exist (`Unknown` / `MaybeCallable`)
+        // Second pass: the fields only known to exist (`Unknown`)
         for g in ws_globals {
             if let ExternalGlobalKind::TableField(path, field_name, value_kind) = &g.kind {
-                if !matches!(value_kind, FieldValueKind::Unknown | FieldValueKind::MaybeCallable) || !g.returns.is_empty() { continue; }
+                if !matches!(value_kind, FieldValueKind::Unknown) || !g.returns.is_empty() { continue; }
                 if class_field_paths.skips(&self.class_globals, g, path) { continue; }
                 let Some(&root_idx) = self.non_class_tables.get(&g.name).or_else(|| self.classes.get(&g.name)) else { continue };
                 let Some((leaf_idx, _)) = walk_deep_path(
