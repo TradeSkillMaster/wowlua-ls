@@ -128,6 +128,94 @@ pub(in crate::stub_gen) fn extract_xml_parentkey_fields(
 }
 
 
+/// An XML element's class parents, listed `[element type, inherited templates…,
+/// own mixins…]` by the vendored annotations and `xml_scan` alike, ranked for the
+/// engine, which takes a member from the first parent that has it: the element's
+/// own mixins (`is_own_mixin`) first, the last one applied first, then the rest as
+/// listed. The game applies an element's intrinsic and the templates it inherits
+/// before its own mixins, and `mixin="Base, Derived"` copies `Derived` over `Base`,
+/// so a template's mixin overrides a method its intrinsic's mixin also defines
+/// (`ContainerFrameItemButtonMixin:IsExtended` over `ItemButtonMixin`'s).
+///
+/// The element type stays ahead of the inherited templates. The engine walks each
+/// parent's ancestors depth first, so a `<Frame>` template ranked ahead of a
+/// `<Button>`'s own type would give the button `Frame`'s `SetScript`, which the
+/// vendored stubs declare per widget type with that type's handlers.
+fn rank_own_mixins_first<T>(parents: Vec<T>, is_own_mixin: impl Fn(&T) -> bool) -> Vec<T> {
+    let (mut ranked, rest): (Vec<T>, Vec<T>) = parents.into_iter().partition(|p| is_own_mixin(p));
+    ranked.reverse();
+    ranked.extend(rest);
+    ranked
+}
+
+/// The names an XML file's frames take as their own mixins (`mixin=`,
+/// `secureMixin=`, `Mixin(self, …)` in a script), less any the file also gives an
+/// element, which a frame inheriting that element lists as a template.
+fn own_mixin_names(scan: &crate::xml_scan::XmlScanResult) -> HashSet<String> {
+    let elements: HashSet<&str> = scan.classes.iter().map(|class| class.name.as_str()).collect();
+    scan.mixin_augments.iter()
+        .filter(|augment| !elements.contains(augment.name.as_str()))
+        .map(|augment| augment.name.clone())
+        .collect()
+}
+
+/// A child's declared type with its own mixins ranked first, as a class's parents
+/// are ([`rank_own_mixins_first`]): the template stubs make a child's intersection
+/// type a class with its members as parents.
+fn rank_child_mixins(typ: AnnotationType, own_mixins: &HashSet<String>) -> AnnotationType {
+    match typ {
+        AnnotationType::Array(element) => AnnotationType::Array(Box::new(rank_child_mixins(*element, own_mixins))),
+        AnnotationType::Intersection(members) => AnnotationType::Intersection(rank_own_mixins_first(
+            members,
+            |member| matches!(member, AnnotationType::Simple(name) if own_mixins.contains(name)),
+        )),
+        other => other,
+    }
+}
+
+/// Rank each frame's own mixins first ([`rank_own_mixins_first`]) in the `@class`
+/// declarations of every `.xml.annotated.lua` under `dir` (the vendored FrameXML
+/// annotations), learning them from the `.xml` beside it. Returns how many
+/// declarations it reordered.
+pub(in crate::stub_gen) fn apply_template_mixin_order_to_dir(dir: &Path) -> Result<usize, String> {
+    let class_line = regex_lite::Regex::new(r"^(---\s*@class\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*)(.+)$").unwrap();
+    let mut paths = Vec::new();
+    collect_lua_paths(dir, &mut paths);
+    paths.sort();
+    let mut reordered = 0;
+    for path in paths {
+        let Some(xml_name) = path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".annotated.lua"))
+            .filter(|name| name.ends_with(".xml"))
+        else { continue };
+        let xml_path = path.with_file_name(xml_name);
+        let (Ok(text), Ok(xml)) = (std::fs::read_to_string(&path), std::fs::read_to_string(&xml_path)) else { continue };
+        let own_mixins = own_mixin_names(&crate::xml_scan::scan_xml_content(&xml, &xml_path));
+        if own_mixins.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        let lines: Vec<String> = text.split('\n').map(|line| {
+            let Some(cap) = class_line.captures(line) else { return line.to_string() };
+            let parents: Vec<&str> = cap[2].split(',').map(str::trim).collect();
+            let ranked = rank_own_mixins_first(parents.clone(), |parent| own_mixins.contains(*parent));
+            if ranked == parents {
+                return line.to_string();
+            }
+            changed = true;
+            reordered += 1;
+            format!("{}{}", &cap[1], ranked.join(", "))
+        }).collect();
+        if changed {
+            std::fs::write(&path, lines.join("\n"))
+                .map_err(|e| format!("Template mixin order: writing {}: {e}", path.display()))?;
+        }
+    }
+    Ok(reordered)
+}
+
+
 /// A `@class` of the template stubs: a template, merged over every wow-ui-source
 /// definition of it, or one of its children.
 struct TemplateClass {
@@ -154,49 +242,60 @@ pub(in crate::stub_gen) fn generate_template_stubs(
     let mut templates: HashMap<String, (TemplateClass, String)> = HashMap::default();
     // name → (its OnLoad handlers, its parents, whose methods `method=` handlers run)
     let mut onload: HashMap<String, (crate::annotations::OnLoadScripts, Vec<String>)> = HashMap::default();
+    // Every file's own mixins, which lead a template's merged parents.
+    let mut all_own_mixins: HashSet<String> = HashSet::default();
     for &(branch, clone_dir) in branches {
         let mut xml_files = Vec::new();
         collect_xml_paths(&clone_dir.join("Interface"), &mut xml_files);
         xml_files.sort();
-        let per_file: Vec<Vec<(ClassDecl, String)>> = xml_files
+        let per_file: Vec<FileTemplates> = xml_files
             .par_iter()
             .map(|path| scan_template_classes(path, clone_dir, branch))
             .collect();
-        for (class, source) in per_file.into_iter().flatten() {
-            found.insert(class.name.clone());
-            if class.onload != crate::annotations::OnLoadScripts::default() {
-                let (scripts, parents) = onload.entry(class.name.clone()).or_default();
-                let merge = |into: &mut Vec<String>, from: &[String]| {
-                    for name in from {
-                        if !into.contains(name) { into.push(name.clone()); }
-                    }
-                };
-                merge(&mut scripts.fields, &class.onload.fields);
-                merge(&mut scripts.functions, &class.onload.functions);
-                merge(&mut scripts.methods, &class.onload.methods);
-                merge(parents, &class.parents);
-            }
-            // A virtual font is a global font object, typed `Font` as one.
-            if declared_classes.contains(&class.name) || class.parents.first().is_some_and(|p| p == "Font") {
-                continue;
-            }
-            let (entry, _) = templates.entry(class.name.clone()).or_insert_with(|| {
-                (TemplateClass { parents: Vec::new(), fields: Vec::new() }, source)
-            });
-            for parent in class.parents {
-                if parent != class.name && is_valid_global_name(&parent) && !entry.parents.contains(&parent) {
-                    entry.parents.push(parent);
+        for FileTemplates { classes, own_mixins } in per_file {
+            all_own_mixins.extend(own_mixins.iter().cloned());
+            for (class, source) in classes {
+                found.insert(class.name.clone());
+                if class.onload != crate::annotations::OnLoadScripts::default() {
+                    let (scripts, parents) = onload.entry(class.name.clone()).or_default();
+                    let merge = |into: &mut Vec<String>, from: &[String]| {
+                        for name in from {
+                            if !into.contains(name) { into.push(name.clone()); }
+                        }
+                    };
+                    merge(&mut scripts.fields, &class.onload.fields);
+                    merge(&mut scripts.functions, &class.onload.functions);
+                    merge(&mut scripts.methods, &class.onload.methods);
+                    merge(parents, &class.parents);
                 }
-            }
-            for (name, typ, _) in class.fields {
-                if !is_valid_global_name(&name) || entry.fields.iter().any(|(n, _)| *n == name) {
+                // A virtual font is a global font object, typed `Font` as one.
+                if declared_classes.contains(&class.name) || class.parents.first().is_some_and(|p| p == "Font") {
                     continue;
                 }
-                if let Some(typ) = identifier_names_only(&typ) {
-                    entry.fields.push((name, typ));
+                let (entry, _) = templates.entry(class.name.clone()).or_insert_with(|| {
+                    (TemplateClass { parents: Vec::new(), fields: Vec::new() }, source)
+                });
+                for parent in rank_own_mixins_first(class.parents, |parent| own_mixins.contains(parent)) {
+                    if parent != class.name && is_valid_global_name(&parent) && !entry.parents.contains(&parent) {
+                        entry.parents.push(parent);
+                    }
+                }
+                for (name, typ, _) in class.fields {
+                    if !is_valid_global_name(&name) || entry.fields.iter().any(|(n, _)| *n == name) {
+                        continue;
+                    }
+                    if let Some(typ) = identifier_names_only(&typ) {
+                        entry.fields.push((name, rank_child_mixins(typ, &own_mixins)));
+                    }
                 }
             }
         }
+    }
+    // A later definition's own mixins rank with the first's, ahead of every
+    // definition's element type and inherited templates (a stable sort keeps each
+    // group's order).
+    for (template, _) in templates.values_mut() {
+        template.parents.sort_by_key(|parent| !all_own_mixins.contains(parent));
     }
 
     let mut names: Vec<&String> = templates.keys().collect();
@@ -402,13 +501,21 @@ fn template_child_type(
 }
 
 
-/// The virtual template classes `xml_scan` finds in one XML file, each with a
-/// wow-ui-source link to its declaration.
-fn scan_template_classes(path: &Path, clone_dir: &Path, branch: &str) -> Vec<(ClassDecl, String)> {
+/// What [`scan_template_classes`] finds in one XML file.
+struct FileTemplates {
+    /// Its virtual template classes, each with a wow-ui-source link to its declaration.
+    classes: Vec<(ClassDecl, String)>,
+    /// Its frames' [own mixins](own_mixin_names).
+    own_mixins: HashSet<String>,
+}
+
+/// The virtual template classes `xml_scan` finds in one XML file, and its own mixins.
+fn scan_template_classes(path: &Path, clone_dir: &Path, branch: &str) -> FileTemplates {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+        return FileTemplates { classes: Vec::new(), own_mixins: HashSet::default() };
     };
     let result = crate::xml_scan::scan_xml_content(&text, path);
+    let own_mixins = own_mixin_names(&result);
     let rel_path: Vec<String> = path
         .strip_prefix(clone_dir)
         .unwrap_or(path)
@@ -417,7 +524,7 @@ fn scan_template_classes(path: &Path, clone_dir: &Path, branch: &str) -> Vec<(Cl
         .collect();
     let repo_url = WOW_UI_SOURCE_REPO.trim_end_matches(".git");
     let bytes = text.as_bytes();
-    result
+    let classes = result
         .classes
         .into_iter()
         .filter(|class| result.templates.contains(&class.name))
@@ -429,7 +536,8 @@ fn scan_template_classes(path: &Path, clone_dir: &Path, branch: &str) -> Vec<(Cl
             let source = format!("{repo_url}/blob/{branch}/{}#L{line}", rel_path.join("/"));
             (class, source)
         })
-        .collect()
+        .collect();
+    FileTemplates { classes, own_mixins }
 }
 
 

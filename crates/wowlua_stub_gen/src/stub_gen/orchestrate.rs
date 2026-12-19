@@ -150,10 +150,12 @@ pub fn regenerate_stubs() {
         .to_string();
     log::info!("Resolved vscode-wow-api commit: {vscode_wow_api_commit}");
 
-    // Init submodules within the cloned repo (FramexmlAnnotations → Annotations/FrameXML)
+    // Init submodules within the cloned repo (FramexmlAnnotations → Annotations/FrameXML).
+    // `--force` discards the previous run's in-place rewrites, which the superproject's
+    // `reset --hard` doesn't reach and which would otherwise be applied twice.
     let status = git_network_command(HTTP_STALL_TIMEOUT)
         .current_dir(&clone_dir)
-        .args(["submodule", "update", "--init", "--recursive", "--depth", "1"])
+        .args(["submodule", "update", "--init", "--recursive", "--force", "--depth", "1"])
         .status()
         .expect("Failed to run git submodule update");
     if !status.success() {
@@ -567,6 +569,15 @@ pub fn regenerate_stubs() {
     // String enums the client compares without regard to case.
     if let Err(e) = apply_case_insensitive_aliases_to_dir(&clone_dir.join("Annotations/Core")) {
         source_errors.push(e);
+    }
+    // A FrameXML frame's own mixins over its intrinsic and the templates it inherits,
+    // as the game applies them.
+    match apply_template_mixin_order_to_dir(&clone_dir.join("Annotations/FrameXML")) {
+        Ok(reordered) if reordered < MIN_TEMPLATE_MIXIN_REORDERS => source_errors.push(format!(
+            "Template mixin order: {reordered} FrameXML class(es) reordered (expected ≥{MIN_TEMPLATE_MIXIN_REORDERS}; is each .xml.annotated.lua still beside its .xml?)"
+        )),
+        Ok(reordered) => log::info!("  Template mixin order: {reordered} FrameXML class(es) reordered"),
+        Err(e) => source_errors.push(e),
     }
 
     // Step 4b2: Collect the final set of (class, method) pairs from Ketho's vendor stubs

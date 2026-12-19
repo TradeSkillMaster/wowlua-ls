@@ -615,7 +615,7 @@ fn template_stubs_merge_branches_and_class_children() {
 "#);
     write("classic_era", r#"<Ui>
     <Frame name="PreviewClassicTemplate" virtual="true"/>
-    <Button name="PreviewTabTemplate" inherits="PreviewClassicTabTemplate" virtual="true">
+    <Button name="PreviewTabTemplate" inherits="PreviewClassicTabTemplate" mixin="PreviewClassicTabMixin" virtual="true">
         <Layers><Layer><FontString parentKey="Count"/><Texture parentKey="Glow"/></Layer></Layers>
     </Button>
 </Ui>
@@ -644,9 +644,10 @@ fn template_stubs_merge_branches_and_class_children() {
         "---@class PreviewClassicTemplate : Frame",
         "",
         // The first definition (retail) sets the source and each field's type;
-        // the Classic one adds its parent and its other children.
+        // the Classic one adds its parents and its other children, its own mixin
+        // ranked with the first's, ahead of each one's widget and templates.
         &source("live", 3),
-        "---@class PreviewTabTemplate : Button, PreviewBaseTemplate, PreviewTabMixin, PreviewClassicTabTemplate",
+        "---@class PreviewTabTemplate : PreviewTabMixin, PreviewClassicTabMixin, Button, PreviewBaseTemplate, PreviewClassicTabTemplate",
         "---@field tabKind string",
         "---@field Icon Texture",
         "---@field Count PreviewTabTemplate_Count",
@@ -670,6 +671,112 @@ fn template_stubs_merge_branches_and_class_children() {
         "",
     ].join("\n");
     assert_eq!(lua, expected);
+}
+
+#[test]
+fn template_stubs_rank_own_mixins_first() {
+    let tmp = std::env::temp_dir().join("wowlua-ls-test-template-mixin-order");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let dir = tmp.join("live").join("Interface/AddOns/Blizzard_Preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("PreviewSlots.xml"), r#"<Ui>
+    <Button name="PreviewSlotTemplate" inherits="PreviewBaseTemplate, PreviewGlowTemplate"
+            mixin="PreviewSlotBaseMixin, PreviewSlotMixin" secureMixin="PreviewSlotSecureMixin" virtual="true">
+        <Frames>
+            <Frame parentKey="Badge" inherits="PreviewBadgeTemplate" mixin="PreviewBadgeBaseMixin, PreviewBadgeMixin"/>
+            <Button parentArray="Pips" mixin="PreviewPipMixin"/>
+        </Frames>
+    </Button>
+    <Frame name="PreviewScriptedTemplate" mixin="PreviewScriptedMixin" virtual="true">
+        <Scripts><OnLoad>Mixin(self, PreviewScriptedExtraMixin);</OnLoad></Scripts>
+    </Frame>
+    <Frame name="PreviewSharedTemplate" virtual="true"/>
+    <Frame name="PreviewOddTemplate" mixin="PreviewSharedTemplate" virtual="true"/>
+    <Frame name="PreviewInheritingTemplate" inherits="PreviewSharedTemplate" mixin="PreviewInheritingMixin" virtual="true"/>
+    <Frame name="PreviewPlainTemplate" inherits="PreviewBaseTemplate" virtual="true"/>
+</Ui>
+"#).unwrap();
+    let live = tmp.join("live");
+    let (lua, _, _, _) = generate_template_stubs(&[("live", live.as_path())], &HashSet::default());
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let classes: Vec<&str> = lua.lines().filter(|line| line.starts_with("---@class")).collect();
+    assert_eq!(classes, vec![
+        // The file also names an element `PreviewSharedTemplate`, which a frame
+        // inheriting it lists as a template: it keeps its place.
+        "---@class PreviewInheritingTemplate : PreviewInheritingMixin, Frame, PreviewSharedTemplate",
+        "---@class PreviewOddTemplate : Frame, PreviewSharedTemplate",
+        "---@class PreviewPlainTemplate : Frame, PreviewBaseTemplate",
+        // A mixin an `<OnLoad>` script applies comes last of all.
+        "---@class PreviewScriptedTemplate : PreviewScriptedExtraMixin, PreviewScriptedMixin, Frame",
+        "---@class PreviewSharedTemplate : Frame",
+        // The last mixin applied ranks first: `secureMixin` after `mixin`, each
+        // list's later entries after its earlier ones.
+        "---@class PreviewSlotTemplate : PreviewSlotSecureMixin, PreviewSlotMixin, PreviewSlotBaseMixin, Button, PreviewBaseTemplate, PreviewGlowTemplate",
+        "---@class PreviewSlotTemplate_Badge : PreviewBadgeMixin, PreviewBadgeBaseMixin, Frame, PreviewBadgeTemplate",
+        "---@class PreviewSlotTemplate_Pips : PreviewPipMixin, Button",
+    ]);
+}
+
+#[test]
+fn vendored_framexml_classes_rank_own_mixins_first() {
+    let tmp = std::env::temp_dir().join("wowlua-ls-test-vendored-mixin-order");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let dir = tmp.join("Annotations/AddOns/Blizzard_Preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("PreviewItems.xml"), r#"<Ui>
+    <Button name="PreviewItemButton" intrinsic="true" mixin="PreviewItemButtonMixin"/>
+    <PreviewItemButton name="PreviewItemTemplate" inherits="PreviewGlowTemplate" mixin="PreviewItemMixin" virtual="true">
+        <Frames>
+            <Frame parentKey="Badge" inherits="PreviewBadgeTemplate" mixin="PreviewBadgeBaseMixin, PreviewBadgeMixin"/>
+        </Frames>
+    </PreviewItemButton>
+    <Frame name="PreviewPlainTemplate" inherits="PreviewGlowTemplate" virtual="true"/>
+</Ui>
+"#).unwrap();
+    let annotated = "\
+--- @meta _
+
+--- [Source](https://github.com/Gethe/wow-ui-source/blob/live/Interface/AddOns/Blizzard_Preview/PreviewItems.xml#L2)
+--- Intrinsic
+--- @class PreviewItemButton : Button, PreviewItemButtonMixin
+
+--- [Source](https://github.com/Gethe/wow-ui-source/blob/live/Interface/AddOns/Blizzard_Preview/PreviewItems.xml#L5)
+--- child of PreviewItemTemplate
+--- @class PreviewItemTemplate_Badge : Frame, PreviewBadgeTemplate, PreviewBadgeBaseMixin, PreviewBadgeMixin
+
+--- [Source](https://github.com/Gethe/wow-ui-source/blob/live/Interface/AddOns/Blizzard_Preview/PreviewItems.xml#L3)
+--- Template
+--- @class PreviewItemTemplate : PreviewItemButton, PreviewGlowTemplate, PreviewItemMixin
+--- @field Badge PreviewItemTemplate_Badge
+
+--- [Source](https://github.com/Gethe/wow-ui-source/blob/live/Interface/AddOns/Blizzard_Preview/PreviewItems.xml#L8)
+--- Template
+--- @class PreviewPlainTemplate : Frame, PreviewGlowTemplate
+";
+    std::fs::write(dir.join("PreviewItems.xml.annotated.lua"), annotated).unwrap();
+    // A Lua file's classes are no element's: `CreateFromMixins` lists its own order.
+    let lua = "PreviewDerivedMixin = CreateFromMixins(PreviewItemMixin);--- @class PreviewDerivedMixin : PreviewItemButtonMixin, PreviewItemMixin\n";
+    std::fs::write(dir.join("PreviewItems.lua.annotated.lua"), lua).unwrap();
+
+    let reordered = apply_template_mixin_order_to_dir(&tmp);
+    let rewritten = std::fs::read_to_string(dir.join("PreviewItems.xml.annotated.lua")).unwrap();
+    let untouched = std::fs::read_to_string(dir.join("PreviewItems.lua.annotated.lua")).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert_eq!(reordered, Ok(3));
+    let expected = annotated
+        .replace("PreviewItemButton : Button, PreviewItemButtonMixin", "PreviewItemButton : PreviewItemButtonMixin, Button")
+        .replace(
+            "PreviewItemTemplate_Badge : Frame, PreviewBadgeTemplate, PreviewBadgeBaseMixin, PreviewBadgeMixin",
+            "PreviewItemTemplate_Badge : PreviewBadgeMixin, PreviewBadgeBaseMixin, Frame, PreviewBadgeTemplate",
+        )
+        .replace(
+            "PreviewItemTemplate : PreviewItemButton, PreviewGlowTemplate, PreviewItemMixin",
+            "PreviewItemTemplate : PreviewItemMixin, PreviewItemButton, PreviewGlowTemplate",
+        );
+    assert_eq!(rewritten, expected);
+    assert_eq!(untouched, lua);
 }
 
 #[test]

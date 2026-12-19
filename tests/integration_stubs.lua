@@ -2369,3 +2369,14 @@ local function UseStubGlobalReturns()
     local _ = gCount
     --        ^ hover: (local) gCount: number
 end
+
+-- A template's own mixin overrides its intrinsic's, as the game applies it over
+-- the intrinsic and the templates it inherits: `ContainerFrameItemButtonMixin`'s
+-- `IsExtended` getter over the `ItemButtonMixin` default that returns `false`.
+-- The button's own widget methods still type its script handlers.
+---@type ContainerFrameItemButtonTemplate
+local bagButton = CreateFrame("ItemButton", nil, UIParent, "ContainerFrameItemButtonTemplate")
+local bagExtended = bagButton:IsExtended()
+--    ^ hover: (local) bagExtended: boolean
+bagButton:SetScript("OnClick", function(_, mouseButton, down) print(mouseButton, down) end)
+--                                         ^ hover: (param) mouseButton: string

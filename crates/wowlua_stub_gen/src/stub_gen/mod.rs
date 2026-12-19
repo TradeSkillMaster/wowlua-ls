@@ -304,6 +304,9 @@ const MIN_GLOBALS: usize = 50_000;
 const MIN_CLASSES: usize = 10_000;
 /// Distinct virtual templates across the wow-ui-source branches (~3600 as of 2026-10).
 const MIN_FRAMEXML_TEMPLATES: usize = 2_000;
+/// Vendored FrameXML classes whose own mixins `apply_template_mixin_order_to_dir`
+/// moves ahead of their other parents (~2500 as of 2026-12).
+const MIN_TEMPLATE_MIXIN_REORDERS: usize = 1_000;
 
 /// Maps Blizzard ScriptObject API names to their Lua class names in Ketho's stubs.
 ///
