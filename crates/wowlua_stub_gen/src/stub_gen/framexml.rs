@@ -940,6 +940,262 @@ pub(in crate::stub_gen) fn generate_inferred_field_stubs(
 }
 
 
+/// The class fields of the stub sources that a write in their code gives
+/// (`self.SetPoint = self.SetPointOverride` in a mixin's method, an instance's or a
+/// `---@class` local's write) and that the scan only registers: it reads no type off
+/// the written values (`any`, no `ClassDecl::inferred_field_types` saying more), and
+/// no declaration of the class or of an ancestor declares the field: an author's
+/// type is authoritative over a harvested one, and a class's untyped field yields to
+/// an ancestor's declaration (`strip_untyped_fields_shadowing_typed_ancestors`). A
+/// workspace's class harvest types such fields; the stub sources have none, so
+/// [`harvest_stub_class_fields`] does.
+pub(in crate::stub_gen) fn untyped_class_fields(classes: &[crate::annotations::ClassDecl]) -> HashSet<(String, String)> {
+    use crate::annotations::AnnotationType;
+    let is_any = |ty: &AnnotationType| matches!(ty, AnnotationType::Simple(name) if name == "any");
+    // Each class's parents, and the fields its declarations declare rather than the
+    // scan registering them from a write.
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::default();
+    let mut declared: HashMap<&str, HashSet<&str>> = HashMap::default();
+    for class in classes {
+        parents.entry(&class.name).or_default().extend(class.parents.iter().map(String::as_str));
+        declared.entry(&class.name).or_default().extend(class.fields.iter()
+            .filter(|(name, _, _)| !class.bare_inferred_field_names.contains(name))
+            .map(|(name, _, _)| name.as_str()));
+    }
+    let declared_by_class_or_ancestor = |class: &str, field: &str| {
+        let mut pending = vec![class];
+        let mut seen: HashSet<&str> = HashSet::default();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if declared.get(name).is_some_and(|fields| fields.contains(field)) {
+                return true;
+            }
+            pending.extend(parents.get(name).into_iter().flatten().copied());
+        }
+        false
+    };
+    classes.iter()
+        .flat_map(|class| class.fields.iter()
+            .filter(|(name, ty, _)| class.bare_inferred_field_names.contains(name)
+                && is_any(ty)
+                && class.inferred_field_types.get(name).is_none_or(is_any)
+                && !declared_by_class_or_ancestor(&class.name, name))
+            .map(|(name, _, _)| (class.name.clone(), name.clone())))
+        .collect()
+}
+
+/// What the writes of one class field give it in the stub sources' code.
+#[derive(Default)]
+struct HarvestedWrites {
+    /// Each typed write's annotation, in file and write order, without repeats.
+    types: Vec<crate::annotations::AnnotationType>,
+    /// A write the engine types as nothing the stub blob can declare (a table the
+    /// file builds, a generic function): the field stays untyped.
+    inexpressible: bool,
+}
+
+impl HarvestedWrites {
+    fn absorb(&mut self, other: HarvestedWrites) {
+        self.inexpressible |= other.inexpressible;
+        for ty in other.types {
+            if !self.types.contains(&ty) {
+                self.types.push(ty);
+            }
+        }
+    }
+
+    /// The field's type: the union of its writes, a `nil` one keeping it optional,
+    /// when it says more than `any` (the class harvest's gate). A write the engine
+    /// can't resolve says nothing, as in the class harvest.
+    fn field_type(self) -> Option<crate::annotations::AnnotationType> {
+        use crate::annotations::AnnotationType;
+        if self.inexpressible {
+            return None;
+        }
+        let mut members: Vec<AnnotationType> = Vec::new();
+        for ty in self.types {
+            let flat = match ty {
+                AnnotationType::Union(inner) => inner,
+                other => vec![other],
+            };
+            for member in flat {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+        let simple = |m: &AnnotationType, name: &str| matches!(m, AnnotationType::Simple(s) if s == name);
+        if members.iter().any(|m| simple(m, "any")) || members.iter().all(|m| simple(m, "nil")) {
+            return None;
+        }
+        // `nil` last, as `T?` reads.
+        members.sort_by_key(|m| simple(m, "nil"));
+        Some(if members.len() == 1 { members.remove(0) } else { AnnotationType::Union(members) })
+    }
+}
+
+/// The annotation the stub blob declares a value of the engine's type `ty` (in the
+/// analysis `ar` of a stub source) with, or `None` when it has none: a table only
+/// the file has, a shape, a generic function. A function is written as its
+/// definition declares it (its `@param`s and `@return`s, untyped where it has
+/// none), so a field holding a method reads as that method does in the blob; a
+/// function nested in a signature reads `function`.
+fn harvested_annotation(
+    ar: &crate::analysis::AnalysisResult,
+    ty: &crate::types::ValueType,
+    nested: bool,
+) -> Option<crate::annotations::AnnotationType> {
+    use crate::annotations::{AnnotationType, ParamInfo};
+    use crate::types::{SymbolIdentifier, ValueType};
+    let simple = |name: &str| Some(AnnotationType::Simple(name.to_string()));
+    match ty {
+        ValueType::Any => simple("any"),
+        ValueType::Nil => simple("nil"),
+        ValueType::Boolean(_) => simple("boolean"),
+        ValueType::Number | ValueType::NumberLiteral(_) => simple("number"),
+        ValueType::String(_) | ValueType::CaseInsensitive(_) => simple("string"),
+        ValueType::Userdata => simple("userdata"),
+        ValueType::Thread => simple("thread"),
+        ValueType::Table(None) => simple("table"),
+        ValueType::Table(Some(idx)) => {
+            let name = ar.ir.table(*idx).class_name.as_ref()?;
+            ar.ir.ext.classes.contains_key(name).then(|| AnnotationType::Simple(name.clone()))
+        }
+        ValueType::Function(None) => simple("function"),
+        ValueType::Function(Some(_)) if nested => simple("function"),
+        ValueType::Function(Some(idx)) => {
+            let func = ar.ir.func(*idx);
+            if !func.generics.is_empty() {
+                return None;
+            }
+            let mut params: Vec<ParamInfo> = func.args.iter().enumerate().map(|(i, &arg)| ParamInfo {
+                name: match &ar.ir.sym(arg).id {
+                    SymbolIdentifier::Name(name) => name.clone(),
+                    _ => "_".to_string(),
+                },
+                typ: func.param_annotations.get(i).cloned().unwrap_or_else(|| AnnotationType::Simple(String::new())),
+                optional: func.param_optional.get(i).copied().unwrap_or(false),
+                description: None,
+            }).collect();
+            if let Some(vararg) = func.vararg_annotation.as_ref().filter(|_| func.is_vararg) {
+                params.push(ParamInfo { name: "...".to_string(), typ: vararg.clone(), optional: false, description: None });
+            }
+            let returns = if func.return_annotations_raw.is_empty() {
+                ar.inferred_return_types(func).iter()
+                    .map(|ret| harvested_annotation(ar, &ret.widen_literals(), true).unwrap_or_else(|| AnnotationType::Simple("any".to_string())))
+                    .collect()
+            } else {
+                func.return_annotations_raw.clone()
+            };
+            Some(AnnotationType::Fun(params, returns, func.is_vararg))
+        }
+        ValueType::Union(members) => members.iter()
+            .map(|member| harvested_annotation(ar, member, nested))
+            .collect::<Option<Vec<_>>>()
+            .map(AnnotationType::Union),
+        _ => None,
+    }
+}
+
+/// Whether the stub source `text` is a declaration file (`---@meta`), whose
+/// leading comments say so: no code of it writes a field.
+fn declares_meta(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .take_while(|line| line.is_empty() || line.starts_with("--"))
+        .filter_map(crate::annotations::strip_line_annotation_prefix)
+        .any(|tag| tag.split_whitespace().next() == Some("meta"))
+}
+
+/// Type the stub sources' class fields `fields` ([`untyped_class_fields`]) from what
+/// their code writes there: the engine runs over every stub source with code (the
+/// annotated FrameXML) against `pre_globals`, as a workspace's class harvest runs
+/// over the class's files, and each field takes the union of the types it gives
+/// the written values across files (`self.SetPoint = self.SetPointOverride` reads
+/// as the override method). A field it gives no more than `any` is left out.
+pub(in crate::stub_gen) fn harvest_stub_class_fields(
+    paths: &[PathBuf],
+    pre_globals: std::sync::Arc<crate::pre_globals::PreResolvedGlobals>,
+    fields: &HashSet<(String, String)>,
+) -> HashMap<(String, String), crate::annotations::AnnotationType> {
+    use rayon::prelude::*;
+    use crate::analysis::{Analysis, AnalysisConfig};
+
+    if fields.is_empty() {
+        return HashMap::default();
+    }
+    let mut paths: Vec<&PathBuf> = paths.iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lua")))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let per_file: Vec<Vec<((String, String), HarvestedWrites)>> = paths.par_iter().map(|path| {
+        let Ok(text) = crate::syntax::read_source_file(path) else { return Vec::new() };
+        if declares_meta(&text) {
+            return Vec::new();
+        }
+        let tree = crate::syntax::parser::parse(&text);
+        let config = AnalysisConfig { file_path: Some(path.to_path_buf()), ..AnalysisConfig::default() };
+        let mut analysis = Analysis::new_with_tree(&tree, pre_globals.clone(), config);
+        analysis.resolve_types();
+        let ar = analysis.into_result();
+        let mut writes: Vec<((String, String), HarvestedWrites)> = Vec::new();
+        for fa in &ar.ir.field_assignments {
+            if fa.is_method_def {
+                continue;
+            }
+            let Some(class) = ar.ir.table(fa.table_idx).class_name.as_ref() else { continue };
+            let key = (class.clone(), fa.field_name.clone());
+            if !fields.contains(&key) {
+                continue;
+            }
+            let Some(ty) = ar.resolve_expr_type(fa.actual_expr) else { continue };
+            let write = match harvested_annotation(&ar, &ty.widen_literals(), false) {
+                Some(ty) => HarvestedWrites { types: vec![ty], inexpressible: false },
+                None => HarvestedWrites { types: Vec::new(), inexpressible: true },
+            };
+            match writes.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, field)) => field.absorb(write),
+                None => writes.push((key, write)),
+            }
+        }
+        writes
+    }).collect();
+
+    let mut by_field: HashMap<(String, String), HarvestedWrites> = HashMap::default();
+    for (key, write) in per_file.into_iter().flatten() {
+        by_field.entry(key).or_default().absorb(write);
+    }
+    by_field.into_iter()
+        .filter_map(|(key, writes)| Some((key, writes.field_type()?)))
+        .collect()
+}
+
+/// Give each class field `harvested` types ([`harvest_stub_class_fields`]) that type
+/// in `classes`, which the stub blob's build takes for it
+/// (`ClassDecl::inferred_field_types`). Returns how many fields it typed.
+pub(in crate::stub_gen) fn apply_harvested_class_fields(
+    classes: &mut [crate::annotations::ClassDecl],
+    harvested: &HashMap<(String, String), crate::annotations::AnnotationType>,
+) -> usize {
+    let mut typed = 0;
+    for class in classes {
+        for (name, _, _) in &class.fields {
+            if !class.bare_inferred_field_names.contains(name) {
+                continue;
+            }
+            if let Some(ty) = harvested.get(&(class.name.clone(), name.clone())) {
+                class.inferred_field_types.insert(name.clone(), ty.clone());
+                typed += 1;
+            }
+        }
+    }
+    typed
+}
+
+
 /// Generate override stubs for FrameXML functions whose return types were
 /// inferred by the analysis engine.  Only emits stubs for functions whose
 /// existing stub definition lacks a `@return` annotation, and carries that

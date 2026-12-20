@@ -902,9 +902,10 @@ What the scan's types used to stand in for, the harvest does:
   (`field_built_names`, Pass 3c), which no harvest does. The class harvest types the
   rest. The type the scan reads off the value stays in
   `ClassDecl::inferred_field_types` (`TypedSelfField::inferred_type`), which only the
-  stub blob's build and its scan index fold back in (`type_inferred_class_fields`):
-  the stub sources have no harvest; the workspace build and its rebuild comparison
-  never read it. What the scan's types used to settle:
+  stub blob's build and its scan index fold back in (`type_inferred_class_fields`);
+  the workspace build and its rebuild comparison never read it. Where the scan reads
+  nothing off the value there, stub_gen's harvest of the stub sources types the field
+  (below, "The stub sources' class fields"). What the scan's types used to settle:
   - A file reads its own literal write of a field the scan registered widened, as
     other files read it (`AnyFieldWrites::add`, the unannotated read branch for an
     external table's field, `own_write_type`; the build's overlay of such a write
@@ -991,6 +992,32 @@ What the scan's types used to stand in for, the harvest does:
 - **Lifts.** A value that is the analyzed file's own workspace function lifts as that
   function (`own_workspace_function`, `PreResolvedGlobals::workspace_functions_by_path`),
   and a lifted record carries its fields' definitions (`local_field_defs`).
+- **The stub sources' class fields.** No workspace harvest runs over the stub blob's
+  sources, so stub_gen runs one (`framexml.rs::harvest_stub_class_fields`, after pass
+  2): a class field the bare self-field scan only registers there, which the scan
+  reads no type off (`self.SetPoint = self.SetPointOverride` in a mixin's method, a
+  field written a number in one method and an expression in another) and no
+  declaration of the class or an ancestor declares (`untyped_class_fields`: an
+  author's type wins over a harvested one, and an ancestor's over a class's untyped
+  field, `strip_untyped_fields_shadowing_typed_ancestors`), takes the union of
+  what the engine gives its writes across every stub source with code, analyzed
+  against the pass-2 blob, through `ClassDecl::inferred_field_types` and one more
+  build. As in the class harvest, a `nil` write keeps it optional, a write the engine
+  can't resolve says nothing, and a union saying no more than `any` leaves the field
+  as the scan registered it. A function written there is declared as its definition
+  is (its raw `@param`s and `@return`s, untyped where it has none, its inferred
+  returns otherwise), so the field reads as that method does in the blob; a write
+  of a table only its file has, a shape or a generic function leaves the field
+  untyped. One round: a field whose writes read another harvested field across files
+  isn't revisited.
+  A field the harvest can't type still yields to a declaration: a class takes a field
+  from the first parent holding it, and a frame ranks its own mixins first, so
+  `adopt_declared_fields_over_untyped_parents` gives a class the field a later
+  parent declares (`@field`, an XML `KeyValue` or child, not one the scan inferred,
+  not a method a parent defines) where an earlier parent holds it untyped
+  (`self.canInterpolateScroll = canInterpolateScroll`), with its location. It runs
+  beside `strip_untyped_fields_shadowing_typed_ancestors`, which covers a class's own
+  untyped field.
 
 ### Deferred constructor self-field type args (cross-file generic recovery)
 A defclass `__init` self-field whose RHS is a chained/generic call the coarse cross-file scan can't resolve (e.g. `self._manager = UIManager.Create(state):SuppressActionLog(...)`) is typed `any` by `scan_defclass.rs`, losing the `<State>` type argument. The per-file engine *does* resolve it, so the precise type args are harvested lazily — same pattern as `@creates-global` deferred globals. Detection: `extract_self_fields_inner` records the RHS call's full byte range on `SelfFieldEntry.deferred_call_range` (only when inferred type is `any` and RHS is a funcall) → `ClassDecl.deferred_field_call_ranges` (field → range, `#[serde(skip)]`). `build_on_stubs::finish()` builds `PreResolvedGlobals::deferred_field_type_args` (`(class, field) → DeferredFieldTypeArgs { path, call_range }`, plus `_by_path`; the harvested args are memoized per defining file in `deferred_harvests` — all `#[serde(skip)]`, no blob impact). Harvest: `deferred.rs::resolve_deferred_field_type_args()` re-analyzes the defining file, matches `Expr::FunctionCall.call_range == call_range` (ret_index 0), reads the call's type args via `get_type_args_for_expr`, and lifts them to ext space (skipping `any`). Applied lazily in `get_expr_type_args`'s `FieldAccess` branch when the field's own lookups yield no args, caching into the per-file `field_type_args_cache` so both resolve-time (`class_type_param_subs` for `expression<T & ...>`) and query-time hover see the recovered `<State>`. `deferred_field_call_ranges` is positional and **excluded** from `class_semantic_eq` (a stale offset just degrades to the incomplete-context suppression until the next real rebuild). The harvest only *adds* type args; the `expression_type.rs` incomplete-context suppression is the fallback when it can't resolve. **Cache discipline in `get_expr_type_args`'s `FieldAccess` branch:** only *stable* sources are written to `field_type_args_cache` — the field's `Parameterized` annotation and the deferred-harvest result. Type args read from `call_type_args` (the field's own assignment expr / `extra_exprs`) are returned **uncached**, because a generic bound from a builder-built argument (`Mgr.Create(state)` where `state` is `@return built: Base`) refines from the declared base to the precise built subtype only late in the fixpoint; caching the early base binding poisons every later read (manifests as `expression<T & ...>` resolving `T` to the base, or `keyof T` constraint false positives). `get_type_args_for_expr` (the query-time twin) already re-reads `call_type_args` on a cache miss, so hover stays consistent.

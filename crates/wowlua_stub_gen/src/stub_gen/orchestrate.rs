@@ -912,6 +912,18 @@ pub fn regenerate_stubs() {
         phase!("PreResolvedGlobals::build (pass 2)");
     }
 
+    // Step 6e: Type the class fields the stub sources' code writes and the scan only
+    // registers (`self.SetPoint = self.SetPointOverride` in a mixin's method) by what
+    // the engine gives the written values: the inversion's class harvest, which no
+    // workspace runs over the stub sources (`ClassDecl::inferred_field_types`).
+    let untyped_fields = untyped_class_fields(&stubs.classes);
+    let harvested = harvest_stub_class_fields(&paths, std::sync::Arc::new(pre_globals), &untyped_fields);
+    let typed_fields = apply_harvested_class_fields(&mut stubs.classes, &harvested);
+    log::info!("  Class fields typed from the stub sources' writes: {typed_fields} of {} untyped", untyped_fields.len());
+    phase!("harvest_stub_class_fields");
+    pre_globals = stubs.build();
+    phase!("PreResolvedGlobals::build (harvested class fields)");
+
     // Drop untyped fields scanned from full-source `.annotated.lua` bodies (e.g.
     // Vector2DMixin's `self.x = x` in SetXY) that shadow a concretely-typed
     // inherited field, so the parent's authored type resolves instead of `any`.
@@ -919,6 +931,15 @@ pub fn regenerate_stubs() {
     if !stripped.is_empty() {
         log::info!("  Stripped {} untyped field(s) shadowing typed ancestors", stripped.len());
         for (class, field) in &stripped {
+            log::debug!("    {class}.{field}");
+        }
+    }
+    // A class reads the field a parent declares (a template's `KeyValue`) over one an
+    // earlier parent (its own mixin, ranked first) only holds untyped.
+    let adopted = pre_globals.adopt_declared_fields_over_untyped_parents();
+    if !adopted.is_empty() {
+        log::info!("  Gave {} class field(s) the declaration a parent makes over an untyped one", adopted.len());
+        for (class, field) in &adopted {
             log::debug!("    {class}.{field}");
         }
     }

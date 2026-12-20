@@ -4019,6 +4019,72 @@ impl PreResolvedGlobals {
         labeled
     }
 
+    /// Give each class the field one of its parents declares where an earlier
+    /// parent only holds the field untyped, as the stub sources' code says it
+    /// exists (`self.canInterpolateScroll = canInterpolateScroll` in a mixin's
+    /// method, a write no harvest could type): a class takes a field from the
+    /// first parent holding it, and an author's declaration of a member (`@field`,
+    /// an XML template's `KeyValue` or child) is authoritative over a write the
+    /// scan only registers. A frame ranks its own mixins first, as the game
+    /// applies them over its templates, so without this an untyped instance field
+    /// of its mixin hides the type its template declares the field.
+    ///
+    /// Only a declaration is taken (an annotation the scan didn't infer, other than
+    /// `any`), copied onto the class with its location; a method a parent defines
+    /// isn't, since a mixin writing that member replaces the parent's value. A
+    /// field the class holds itself is left alone
+    /// ([`Self::strip_untyped_fields_shadowing_typed_ancestors`] covers those).
+    ///
+    /// Returns the `(class, field)` pairs given a declaration (sorted). Meant to run
+    /// once at stub-gen build time, before serialization, once `parent_classes` is
+    /// the transitive closure, which the first parent holding a field wins in.
+    pub fn adopt_declared_fields_over_untyped_parents(&mut self) -> Vec<(String, String)> {
+        // Untyped as `strip_untyped_fields_shadowing_typed_ancestors` reads a field:
+        // its annotation, else what its expr carries, is nothing or `any`.
+        let is_untyped = |fi: &FieldInfo| match (&fi.annotation, self.try_expr(fi.expr)) {
+            (Some(annotation), _) => matches!(annotation, ValueType::Any),
+            (None, Some(Expr::Literal(ty))) => matches!(ty, ValueType::Any),
+            (None, Some(Expr::FunctionDef(_) | Expr::TableConstructor(_))) => false,
+            (None, _) => true,
+        };
+        let is_declared = |fi: &FieldInfo| !fi.from_scan && fi.annotation.as_ref().is_some_and(|a| !matches!(a, ValueType::Any));
+        let mut adopted: Vec<(String, TableIndex, String, FieldInfo, Option<ExternalLocation>)> = Vec::new();
+        for (class_name, &class_idx) in &self.classes {
+            let Some(table) = self.try_table(class_idx) else { continue };
+            // Per field, whether the first parent holding it holds it untyped.
+            let mut first_untyped: HashMap<&str, bool> = HashMap::default();
+            for &parent in &table.parent_classes {
+                let Some(parent_table) = self.try_table(parent) else { continue };
+                for (name, fi) in &parent_table.fields {
+                    if table.fields.contains_key(name) {
+                        continue;
+                    }
+                    match first_untyped.get(name.as_str()) {
+                        None => {
+                            first_untyped.insert(name, is_untyped(fi));
+                        }
+                        Some(true) if is_declared(fi) => {
+                            let location = self.field_locations.get(&parent).and_then(|fields| fields.get(name)).cloned();
+                            adopted.push((class_name.clone(), class_idx, name.clone(), fi.clone(), location));
+                            first_untyped.insert(name, false);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let mut labeled: Vec<(String, String)> = Vec::with_capacity(adopted.len());
+        for (class_name, class_idx, name, fi, location) in adopted {
+            self.tables[class_idx.ext_offset()].fields.insert(name.clone(), fi);
+            if let Some(location) = location {
+                self.field_locations.entry_or_default(class_idx).insert(name.clone(), location);
+            }
+            labeled.push((class_name, name));
+        }
+        labeled.sort();
+        labeled
+    }
+
     /// Iterate every precomputed (external) symbol.
     #[inline] pub fn iter_symbols(&self) -> impl Iterator<Item = &Symbol> { self.symbols.iter() }
 
@@ -6742,5 +6808,81 @@ function Plain:Show() end
         assert!(pg.table(mixin).fields.contains_key("GetX"), "method must be kept");
         assert!(pg.table(control).fields.contains_key("y"), "non-data-only ancestor must not strip");
         assert!(pg.table(data_parent).fields.contains_key("x"), "authored parent field is untouched");
+    }
+
+    #[test]
+    fn adopt_declared_fields_over_untyped_parents_guards() {
+        use crate::collections::HashMap;
+        let mut pg = PreResolvedGlobals::empty();
+        let field = |expr: ExprId, annotation: Option<ValueType>, from_scan: bool| FieldInfo {
+            expr,
+            extra_exprs: Vec::new(),
+            visibility: crate::annotations::Visibility::Public,
+            annotation,
+            annotation_text: None,
+            annotation_type_raw: None,
+            lateinit: false,
+            def_range: None,
+            flavor_guard: 0,
+            description: None,
+            from_scan,
+        };
+        let lit_any = pg.push_ext_expr(Expr::Literal(ValueType::Any));
+        let func_def = pg.push_ext_expr(Expr::FunctionDef(FunctionIndex(EXT_BASE)));
+        let table = |fields: Vec<(&str, FieldInfo)>| TableInfo {
+            fields: fields.into_iter().map(|(n, f)| (n.to_string(), f)).collect::<HashMap<_, _>>(),
+            ..Default::default()
+        };
+        // A mixin whose methods write fields the scan only registers (`any`), one of
+        // which (`typed`) the harvest typed, and one it holds as a method.
+        let mixin = pg.push_ext_table(table(vec![
+            ("declared", field(lit_any, Some(ValueType::Any), true)),
+            ("inferred", field(lit_any, Some(ValueType::Any), true)),
+            ("typed", field(lit_any, Some(ValueType::Number), true)),
+            ("method", field(lit_any, Some(ValueType::Any), true)),
+            ("own", field(lit_any, Some(ValueType::Any), true)),
+            ("bare", field(lit_any, None, false)),
+        ]));
+        // A template declaring them (an XML `KeyValue`), but `inferred`, which a
+        // write there types, and `method`, which a widget defines.
+        let template = pg.push_ext_table(table(vec![
+            ("declared", field(lit_any, Some(ValueType::Boolean(None)), false)),
+            ("inferred", field(lit_any, Some(ValueType::Boolean(None)), true)),
+            ("typed", field(lit_any, Some(ValueType::Boolean(None)), false)),
+            ("method", field(func_def, None, false)),
+            ("own", field(lit_any, Some(ValueType::Boolean(None)), false)),
+            ("bare", field(lit_any, Some(ValueType::String(None)), false)),
+        ]));
+        let template_location = ExternalLocation {
+            path: PathBuf::from("Template.xml.annotated.lua"), start: 10, end: 20, name_start: 10, name_end: 20, analyzed_in: None,
+        };
+        pg.field_locations.entry_or_default(template).insert("declared".to_string(), template_location.clone());
+        // A frame ranking the mixin first, holding `own` itself; and the template
+        // ranked first, which needs nothing.
+        let frame = pg.push_ext_table(TableInfo {
+            parent_classes: vec![mixin, template],
+            ..table(vec![("own", field(lit_any, Some(ValueType::Any), true))])
+        });
+        let template_first = pg.push_ext_table(TableInfo { parent_classes: vec![template, mixin], ..TableInfo::default() });
+        for (name, idx) in [("Mixin", mixin), ("Template", template), ("Frame", frame), ("TemplateFirst", template_first)] {
+            pg.classes.insert(name.to_string(), idx);
+        }
+
+        let adopted = pg.adopt_declared_fields_over_untyped_parents();
+
+        assert_eq!(adopted, vec![
+            ("Frame".to_string(), "bare".to_string()),
+            ("Frame".to_string(), "declared".to_string()),
+        ]);
+        let frame_fields = &pg.table(frame).fields;
+        assert_eq!(frame_fields["declared"].annotation, Some(ValueType::Boolean(None)));
+        assert_eq!(frame_fields["own"].annotation, Some(ValueType::Any), "the class's own field is left alone");
+        for name in ["inferred", "typed", "method"] {
+            assert!(!frame_fields.contains_key(name), "{name} keeps the mixin's field");
+        }
+        let location = pg.field_locations.get(&frame).and_then(|fields| fields.get("declared"));
+        assert_eq!(location.map(|l| (&l.path, l.start, l.end)), Some((&template_location.path, 10, 20)));
+        assert_eq!(pg.table(mixin).fields["declared"].annotation, Some(ValueType::Any), "the mixin keeps its own field");
+        assert!(pg.table(template_first).fields.is_empty());
     }
 }

@@ -4486,6 +4486,159 @@ end
     assert_eq!(returns("CreatePrivateLayout"), Some(vec!["LayoutBaseMixin".to_string()]));
 }
 
+/// The class fields a stub source's code writes and the scan only registers are
+/// typed by what the engine gives the written values, as a workspace's class
+/// harvest types its classes' fields: a mixin overriding a frame's methods through
+/// `self` (`self.SetPoint = self.SetPointOverride`) holds its override, which a
+/// frame ranking the mixin ahead of its widget reads, and a field written numbers
+/// and `nil` reads `number?`. A field only ever written a parameter no `@param`
+/// types says nothing more than `any` and stays as the scan registers it; a frame
+/// whose template declares it reads the declaration, and one whose widget defines a
+/// method the mixin's write replaces reads that write. A field an ancestor declares
+/// keeps the declared type, which the harvest doesn't override.
+#[test]
+fn harvest_types_stub_class_fields_from_their_writes() {
+    let root = std::env::temp_dir().join("wowlua-ls-test-stub-field-harvest");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("Widgets.lua"), r#"---@meta _
+---@class PreviewFrame
+PreviewFrame = {}
+---@param point string
+---@param offsetX? number
+function PreviewFrame:SetPoint(point, offsetX) end
+function PreviewFrame:Hide() end
+function PreviewFrame:Show() end
+
+---@type number
+PREVIEW_UPDATE_TIME = 0.2
+
+---@class PreviewSizeData
+---@field size 1|2|3
+"#).unwrap();
+    std::fs::write(root.join("PreviewSystem.lua.annotated.lua"), r#"PreviewSystemMixin = {};--- @class PreviewSystemMixin
+
+function PreviewSystemMixin:OnSystemLoad()
+	self.SetPointBase = self.SetPoint;
+	self.SetPoint = self.SetPointOverride;
+	self.Hide = self.HideOverride;
+	self.Show = self.handlers.show;
+	self.updateTimer = nil;
+end
+
+function PreviewSystemMixin:SetPointOverride(point, offsetX)
+	self:SetPointBase(point, offsetX);
+end
+
+---@return boolean hidden
+function PreviewSystemMixin:HideOverride()
+	return true;
+end
+
+function PreviewSystemMixin:OnUpdate(elapsed)
+	if self.updateTimer then
+		self.updateTimer = self.updateTimer - elapsed;
+		if self.updateTimer > 0 then
+			return;
+		end
+		self.updateTimer = PREVIEW_UPDATE_TIME;
+	end
+end
+
+function PreviewSystemMixin:OnEnter()
+	self.updateTimer = 0;
+end
+
+function PreviewSystemMixin:SetInterpolate(canInterpolate)
+	self.canInterpolate = canInterpolate;
+end
+
+PreviewSizeMixin = {};--- @class PreviewSizeMixin : PreviewSizeData
+
+function PreviewSizeMixin:Grow()
+	self.size = 1 + 1;
+end
+"#).unwrap();
+    std::fs::write(root.join("PreviewSystem.xml.annotated.lua"), r#"--- @meta _
+
+--- @class PreviewSystemBaseTemplate : PreviewFrame
+--- @field canInterpolate boolean
+
+--- @class PreviewSystemTemplate : PreviewSystemMixin, PreviewFrame, PreviewSystemBaseTemplate
+"#).unwrap();
+
+    let paths = ["Widgets.lua", "PreviewSystem.lua.annotated.lua", "PreviewSystem.xml.annotated.lua"].map(|f| root.join(f));
+    let mut scan = crate::lsp::scan_paths_with_overrides(
+        &paths,
+        &HashSet::default(),
+        None,
+        &crate::annotations::StubScanIndex::default(),
+        &crate::annotations::CreatesGlobalMap::default(),
+    );
+    let untyped = untyped_class_fields(&scan.classes);
+    let field = |name: &str| ("PreviewSystemMixin".to_string(), name.to_string());
+    for name in ["SetPointBase", "SetPoint", "Hide", "Show", "updateTimer", "canInterpolate"] {
+        assert!(untyped.contains(&field(name)), "{name} is a field the scan only registers: {untyped:?}");
+    }
+    assert!(!untyped.contains(&("PreviewSizeMixin".to_string(), "size".to_string())), "its parent declares it");
+    let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
+    let harvested = harvest_stub_class_fields(&paths, std::sync::Arc::new(pg), &untyped);
+    for name in ["canInterpolate", "Show"] {
+        assert!(!harvested.contains_key(&field(name)), "{name} is written nothing typed: {harvested:?}");
+    }
+    assert_eq!(apply_harvested_class_fields(&mut scan.classes, &harvested), harvested.len());
+    let mut pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
+    assert_eq!(
+        pg.strip_untyped_fields_shadowing_typed_ancestors(),
+        vec![("PreviewSizeMixin".to_string(), "size".to_string())],
+    );
+    assert_eq!(
+        pg.adopt_declared_fields_over_untyped_parents(),
+        vec![("PreviewSystemTemplate".to_string(), "canInterpolate".to_string())],
+    );
+    let pg = std::sync::Arc::new(pg);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let reader = r#"---@type PreviewSystemTemplate
+local frame
+local setPoint = frame.SetPoint
+local hide = frame.Hide
+local timer = frame.updateTimer
+local interpolate = frame.canInterpolate
+local show = frame.Show
+---@type PreviewSystemMixin
+local mixin
+local mixinInterpolate = mixin.canInterpolate
+---@type PreviewSizeMixin
+local sized
+local declaredSize = sized.size
+frame:SetPoint("TOP", 5)
+"#;
+    let tree = crate::syntax::parser::parse(reader);
+    let mut analysis = crate::analysis::Analysis::new_with_tree(&tree, pg, crate::analysis::AnalysisConfig::default());
+    analysis.resolve_types();
+    let ar = analysis.into_result();
+    let hover = |name: &str| {
+        let offset = u32::try_from(reader.find(&format!("local {name}")).unwrap() + "local ".len()).unwrap();
+        ar.hover_at(&tree, offset).map(|h| h.type_str).unwrap_or_default()
+    };
+    let call = u32::try_from(reader.find("\"TOP\"").unwrap()).unwrap();
+    let signature = ar.signature_help_at(&tree, call).map(|s| s.signatures[0].label.clone()).unwrap_or_default();
+    assert_eq!(
+        [hover("setPoint"), hover("hide"), hover("timer"), hover("interpolate"), hover("show"), hover("mixinInterpolate"), hover("declaredSize"), signature],
+        [
+            "(local) function setPoint(self, point, offsetX)",
+            "(local) function hide(self)\n  -> boolean",
+            "(local) timer: number?",
+            "(local) interpolate: boolean",
+            "(local) show: any",
+            "(local) mixinInterpolate: any",
+            "(local) declaredSize: 1 | 2 | 3",
+            "fun(point, offsetX)",
+        ].map(String::from),
+    );
+}
+
 /// What the test server does with a connection once it has read the request.
 enum Reply {
     /// Send these bytes and close the connection.
