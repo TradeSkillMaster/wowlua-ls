@@ -61,6 +61,8 @@ Templates can inherit from other templates via `inherits`. The child gets all pa
 
 `MyButton` inherits `Background`, `Title`, `label`, and `count` from `MyAddonFrame`, plus its own `Glow` field.
 
+A frame's own mixins take precedence over the templates it inherits, as in the game, which applies them last: with `<Button name="MyButton" inherits="MyAddonFrame" mixin="MyButtonMixin">`, a method `MyButtonMixin` defines replaces one `MyAddonMixin` also defines. Among its own mixins, the last applied wins: `secureMixin` over `mixin`, and a later name in either list over an earlier one.
+
 ### `$parent` name resolution
 
 Frame names containing `$parent` are resolved using the nearest named parent frame:

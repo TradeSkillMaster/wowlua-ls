@@ -702,10 +702,10 @@ fn template_stubs_rank_own_mixins_first() {
 
     let classes: Vec<&str> = lua.lines().filter(|line| line.starts_with("---@class")).collect();
     assert_eq!(classes, vec![
-        // The file also names an element `PreviewSharedTemplate`, which a frame
-        // inheriting it lists as a template: it keeps its place.
+        // The file also names an element `PreviewSharedTemplate`: a frame
+        // inheriting it lists it as a template, one applying it as a mixin.
         "---@class PreviewInheritingTemplate : PreviewInheritingMixin, Frame, PreviewSharedTemplate",
-        "---@class PreviewOddTemplate : Frame, PreviewSharedTemplate",
+        "---@class PreviewOddTemplate : PreviewSharedTemplate, Frame",
         "---@class PreviewPlainTemplate : Frame, PreviewBaseTemplate",
         // A mixin an `<OnLoad>` script applies comes last of all.
         "---@class PreviewScriptedTemplate : PreviewScriptedExtraMixin, PreviewScriptedMixin, Frame",

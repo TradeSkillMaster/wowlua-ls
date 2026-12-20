@@ -646,21 +646,23 @@ fn is_leaf_region_type(frame_type: &str) -> bool {
 
 /// Build the annotation type for a child element, incorporating inherits/mixins.
 ///
-/// The base element type (e.g. `Button`) is always kept as the first intersection
-/// member. When an `inherits` template resolves it already lists the base as a
-/// parent, so the member is redundant and intersection simplification drops it
-/// (e.g. `Button & Tpl` displays as `Tpl`); when the template is unavailable (a
-/// retail-only template referenced by a Classic frame in the generated stubs, or a
-/// missing template dependency in a user workspace) the field still resolves to the
-/// base widget instead of an unresolved type.  For leaf region elements (FontString,
-/// Texture, etc.) `inherits` names a styling object, not a sub-template, so the base
-/// is likewise kept.
+/// The base element type (e.g. `Button`) is always kept as an intersection
+/// member, ahead of the inherited templates and behind the child's own mixins,
+/// which lead as a class's parents do ([`rank_own_mixins_first`]). When an
+/// `inherits` template resolves it already lists the base as a parent, so the
+/// member is redundant and intersection simplification drops it (e.g. `Button &
+/// Tpl` displays as `Tpl`); when the template is unavailable (a retail-only
+/// template referenced by a Classic frame in the generated stubs, or a missing
+/// template dependency in a user workspace) the field still resolves to the base
+/// widget instead of an unresolved type.  For leaf region elements (FontString,
+/// Texture, etc.) `inherits` names a styling object, not a sub-template, so the
+/// base is likewise kept.
 ///
 /// Examples:
 /// - `<Frame parentKey="P" />` → `Frame`
 /// - `<Button parentKey="P" inherits="Tpl" />` → `Button & Tpl`
-/// - `<Button parentKey="P" inherits="TplA, TplB" mixin="Mix" />` → `Button & TplA & TplB & Mix`
-/// - `<Button parentKey="P" mixin="Mix" />` → `Button & Mix`
+/// - `<Button parentKey="P" inherits="TplA, TplB" mixin="MixA, MixB" />` → `MixB & MixA & Button & TplA & TplB`
+/// - `<Button parentKey="P" mixin="Mix" />` → `Mix & Button`
 /// - `<FontString parentKey="P" inherits="GameFont" />` → `FontString & GameFont`
 fn child_element_type(
     frame_type: &str,
@@ -704,8 +706,36 @@ fn child_element_type(
     if members.len() == 1 {
         members.into_iter().next().unwrap()
     } else {
-        AnnotationType::Intersection(members)
+        AnnotationType::Intersection(rank_own_mixins_first(
+            members,
+            |member| matches!(member, AnnotationType::Simple(name) if mixins.contains(name)),
+        ))
     }
+}
+
+/// An XML element's class parents, `[element type, inherited templates…, own
+/// mixins…]`, ranked for the engine, which takes a member from the first parent
+/// that has it: the element's own mixins (`is_own_mixin`) first, the last one
+/// applied first, then the rest as listed. The game applies an element's
+/// intrinsic and the templates it inherits before its own mixins, and
+/// `mixin="Base, Derived"` copies `Derived` over `Base` (`secureMixin` after
+/// `mixin`, a `Mixin(self, …)` in its `<OnLoad>` after both), so a template's
+/// mixin overrides a method its intrinsic's mixin or an inherited template's also
+/// defines (`ContainerFrameItemButtonMixin:IsExtended` over `ItemButtonMixin`'s).
+///
+/// The element type stays ahead of the inherited templates. The engine walks each
+/// parent's ancestors depth first, so a `<Frame>` template ranked ahead of a
+/// `<Button>`'s own type would give the button `Frame`'s `SetScript`, which the
+/// stubs declare per widget type with that type's handlers. For the same reason a
+/// workspace mixin, which takes the element type of each frame applying it as a
+/// parent (`build_mixin_augment`), leads the engine to that element before the
+/// frame's next own mixin: of several, only the last applied wins a method the
+/// intrinsic's mixin or the widget also defines.
+pub fn rank_own_mixins_first<T>(parents: Vec<T>, is_own_mixin: impl Fn(&T) -> bool) -> Vec<T> {
+    let (mut ranked, rest): (Vec<T>, Vec<T>) = parents.into_iter().partition(|p| is_own_mixin(p));
+    ranked.reverse();
+    ranked.extend(rest);
+    ranked
 }
 
 /// Register a `parentKey` field on the nearest frame ancestor in the stack.
@@ -1131,7 +1161,8 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
         }
     }
 
-    // Build parent list: [frame_type, ...inherits, ...mixins]
+    // Build parent list: [frame_type, ...inherits, ...mixins], its own mixins
+    // ranked first, as the game applies them.
     let mut parents = vec![ctx.frame_type.clone()];
     for p in &ctx.inherits {
         if !parents.contains(p) {
@@ -1143,6 +1174,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             parents.push(m.clone());
         }
     }
+    let parents = rank_own_mixins_first(parents, |parent| ctx.mixins.contains(parent));
 
     // Create ClassDecl
     let class_decl = ClassDecl {
@@ -1389,6 +1421,51 @@ mod tests {
         assert!(c.parents.contains(&"OtherTemplate".to_string()));
         assert!(c.parents.contains(&"MyMixin".to_string()));
         assert!(c.parents.contains(&"SecureMixin".to_string()));
+    }
+
+    #[test]
+    fn own_mixins_lead_parents_last_applied_first() {
+        let r = scan(r#"
+            <Ui>
+                <Button name="SlotButton" intrinsic="true" mixin="SlotButtonMixin"/>
+                <SlotButton name="BagSlotTemplate" virtual="true" inherits="GlowTemplate, BorderTemplate"
+                            mixin="BagSlotBaseMixin, BagSlotMixin" secureMixin="BagSlotSecureMixin">
+                    <Frames>
+                        <Frame parentKey="Badge" inherits="BadgeTemplate" mixin="BadgeBaseMixin, BadgeMixin"/>
+                        <Button parentArray="Pips" mixin="PipMixin"/>
+                        <Button parentKey="Plain" inherits="BadgeTemplate"/>
+                    </Frames>
+                    <Scripts><OnLoad>Mixin(self, BagSlotScriptMixin)</OnLoad></Scripts>
+                </SlotButton>
+                <Frame name="SharedTemplate" virtual="true"/>
+                <Frame name="InheritingTemplate" inherits="SharedTemplate" mixin="InheritingMixin" virtual="true"/>
+                <Frame name="PlainTemplate" inherits="SharedTemplate" virtual="true"/>
+                <Frame name="NamedFrame" parent="UIParent" inherits="SharedTemplate" mixin="NamedMixin"/>
+            </Ui>
+        "#);
+        let parents = |name: &str| r.classes.iter().find(|c| c.name == name).unwrap().parents.clone();
+        // The intrinsic's own mixin leads its element type.
+        assert_eq!(parents("SlotButton"), ["SlotButtonMixin", "Button"]);
+        // The last mixin applied leads: the `<OnLoad>` script's after `secureMixin`,
+        // `secureMixin` after `mixin`, each list's later entries after its earlier
+        // ones. The intrinsic stays ahead of the inherited templates.
+        assert_eq!(parents("BagSlotTemplate"), [
+            "BagSlotScriptMixin", "BagSlotSecureMixin", "BagSlotMixin", "BagSlotBaseMixin",
+            "SlotButton", "GlowTemplate", "BorderTemplate",
+        ]);
+        assert_eq!(parents("InheritingTemplate"), ["InheritingMixin", "Frame", "SharedTemplate"]);
+        assert_eq!(parents("PlainTemplate"), ["Frame", "SharedTemplate"]);
+        assert_eq!(parents("NamedFrame"), ["NamedMixin", "Frame", "SharedTemplate"]);
+
+        // A child's type ranks its own mixins the same way.
+        let field = |name: &str| r.classes.iter().find(|c| c.name == "BagSlotTemplate").unwrap()
+            .fields.iter().find(|(n, _, _)| n == name).unwrap().1.clone();
+        let simple = |names: &[&str]| AnnotationType::Intersection(
+            names.iter().map(|n| AnnotationType::Simple(n.to_string())).collect(),
+        );
+        assert_eq!(field("Badge"), simple(&["BadgeMixin", "BadgeBaseMixin", "Frame", "BadgeTemplate"]));
+        assert_eq!(field("Pips"), AnnotationType::Array(Box::new(simple(&["PipMixin", "Button"]))));
+        assert_eq!(field("Plain"), simple(&["Button", "BadgeTemplate"]));
     }
 
     #[test]

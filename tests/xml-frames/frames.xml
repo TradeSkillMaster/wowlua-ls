@@ -233,6 +233,13 @@
         </Frames>
     </Frame>
 
+    <!-- A frame's own mixins over its intrinsic and the templates it inherits,
+         the last one applied first, as the game applies them. -->
+    <Button name="OrderSlotButton" intrinsic="true" mixin="OrderSlotMixin" />
+    <Button name="OrderBaseTemplate" virtual="true" mixin="OrderBaseMixin" />
+    <OrderSlotButton name="OrderTemplate" virtual="true" inherits="OrderBaseTemplate"
+                     mixin="OrderFirstMixin" secureMixin="OrderLastMixin" />
+
     <!-- Names that should be filtered out (invalid Lua identifiers) -->
     <Frame name="!InvalidFrame" parent="UIParent" />
     <Texture name="Wood-Tile" virtual="true" />

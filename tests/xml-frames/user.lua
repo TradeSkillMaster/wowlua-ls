@@ -283,3 +283,46 @@ for _, entry in ipairs(holder.Entries) do
 end
 local firstClassID = holder.First.classID
 --    ^ hover: (local) firstClassID: any
+
+-- A frame's own mixins win a method its intrinsic's mixin or an inherited
+-- template's also defines, and of its own, the last one applied wins:
+-- `secureMixin` after `mixin`, a list's later entries after its earlier ones.
+---@class OrderSlotMixin
+OrderSlotMixin = {}
+---@return boolean
+function OrderSlotMixin:GetSlotState() return false end
+
+---@class OrderBaseMixin
+OrderBaseMixin = {}
+---@return boolean
+function OrderBaseMixin:GetState() return false end
+---@return number
+function OrderBaseMixin:GetCount() return 0 end
+
+---@class OrderFirstMixin
+OrderFirstMixin = {}
+---@return string
+function OrderFirstMixin:GetState() return "" end
+---@return string
+function OrderFirstMixin:GetLabel() return "" end
+
+---@class OrderLastMixin
+OrderLastMixin = {}
+---@return number
+function OrderLastMixin:GetLabel() return 1 end
+---@return string
+function OrderLastMixin:GetSlotState() return "" end
+
+---@type OrderTemplate
+local ordered = CreateFrame("Button", nil, UIParent, "OrderTemplate")
+local orderState = ordered:GetState()
+--    ^ hover: (local) orderState: string
+local orderSlotState = ordered:GetSlotState()
+--    ^ hover: (local) orderSlotState: string
+local orderLabel = ordered:GetLabel()
+--    ^ hover: (local) orderLabel: number
+local orderCount = ordered:GetCount()
+--    ^ hover: (local) orderCount: number
+-- The button's own widget type still types its script handlers.
+ordered:SetScript("OnClick", function(_, mouseButton, down) print(mouseButton, down) end)
+--                                       ^ hover: (param) mouseButton: string

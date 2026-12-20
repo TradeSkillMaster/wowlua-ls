@@ -1,6 +1,6 @@
 use super::*;
 use crate::annotations::{AnnotationType, ClassDecl};
-use crate::xml_scan::is_valid_global_name;
+use crate::xml_scan::{is_valid_global_name, rank_own_mixins_first};
 
 pub(in crate::stub_gen) fn extract_xml_frames_and_mixins(
     ui_source_dir: &Path,
@@ -128,26 +128,6 @@ pub(in crate::stub_gen) fn extract_xml_parentkey_fields(
 }
 
 
-/// An XML element's class parents, listed `[element type, inherited templates…,
-/// own mixins…]` by the vendored annotations and `xml_scan` alike, ranked for the
-/// engine, which takes a member from the first parent that has it: the element's
-/// own mixins (`is_own_mixin`) first, the last one applied first, then the rest as
-/// listed. The game applies an element's intrinsic and the templates it inherits
-/// before its own mixins, and `mixin="Base, Derived"` copies `Derived` over `Base`,
-/// so a template's mixin overrides a method its intrinsic's mixin also defines
-/// (`ContainerFrameItemButtonMixin:IsExtended` over `ItemButtonMixin`'s).
-///
-/// The element type stays ahead of the inherited templates. The engine walks each
-/// parent's ancestors depth first, so a `<Frame>` template ranked ahead of a
-/// `<Button>`'s own type would give the button `Frame`'s `SetScript`, which the
-/// vendored stubs declare per widget type with that type's handlers.
-fn rank_own_mixins_first<T>(parents: Vec<T>, is_own_mixin: impl Fn(&T) -> bool) -> Vec<T> {
-    let (mut ranked, rest): (Vec<T>, Vec<T>) = parents.into_iter().partition(|p| is_own_mixin(p));
-    ranked.reverse();
-    ranked.extend(rest);
-    ranked
-}
-
 /// The names an XML file's frames take as their own mixins (`mixin=`,
 /// `secureMixin=`, `Mixin(self, …)` in a script), less any the file also gives an
 /// element, which a frame inheriting that element lists as a template.
@@ -157,20 +137,6 @@ fn own_mixin_names(scan: &crate::xml_scan::XmlScanResult) -> HashSet<String> {
         .filter(|augment| !elements.contains(augment.name.as_str()))
         .map(|augment| augment.name.clone())
         .collect()
-}
-
-/// A child's declared type with its own mixins ranked first, as a class's parents
-/// are ([`rank_own_mixins_first`]): the template stubs make a child's intersection
-/// type a class with its members as parents.
-fn rank_child_mixins(typ: AnnotationType, own_mixins: &HashSet<String>) -> AnnotationType {
-    match typ {
-        AnnotationType::Array(element) => AnnotationType::Array(Box::new(rank_child_mixins(*element, own_mixins))),
-        AnnotationType::Intersection(members) => AnnotationType::Intersection(rank_own_mixins_first(
-            members,
-            |member| matches!(member, AnnotationType::Simple(name) if own_mixins.contains(name)),
-        )),
-        other => other,
-    }
 }
 
 /// Rank each frame's own mixins first ([`rank_own_mixins_first`]) in the `@class`
@@ -275,7 +241,8 @@ pub(in crate::stub_gen) fn generate_template_stubs(
                 let (entry, _) = templates.entry(class.name.clone()).or_insert_with(|| {
                     (TemplateClass { parents: Vec::new(), fields: Vec::new() }, source)
                 });
-                for parent in rank_own_mixins_first(class.parents, |parent| own_mixins.contains(parent)) {
+                // `xml_scan` ranks each definition's own mixins first.
+                for parent in class.parents {
                     if parent != class.name && is_valid_global_name(&parent) && !entry.parents.contains(&parent) {
                         entry.parents.push(parent);
                     }
@@ -285,7 +252,7 @@ pub(in crate::stub_gen) fn generate_template_stubs(
                         continue;
                     }
                     if let Some(typ) = identifier_names_only(&typ) {
-                        entry.fields.push((name, rank_child_mixins(typ, &own_mixins)));
+                        entry.fields.push((name, typ));
                     }
                 }
             }
