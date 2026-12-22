@@ -2,11 +2,9 @@
 
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Marketplace-install-blue)](https://marketplace.visualstudio.com/items?itemName=TradeSkillMaster.wowlua-ls)
 [![Open VSX](https://img.shields.io/open-vsx/v/TradeSkillMaster/wowlua-ls?label=Open%20VSX)](https://open-vsx.org/extension/TradeSkillMaster/wowlua-ls)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/XgqevqEqJK)
 
 A language server for World of Warcraft addon development. Built specifically for WoW Lua, not a general-purpose Lua LS with WoW bolted on.
-
-> [!NOTE]
-> **wowlua-ls is in beta.** It's under active development and improving fast. If you run into issues, have feature requests, or want to contribute, join us on [Discord](https://discord.gg/XgqevqEqJK). Your feedback directly shapes the project.
 
 ## Why wowlua-ls
 
