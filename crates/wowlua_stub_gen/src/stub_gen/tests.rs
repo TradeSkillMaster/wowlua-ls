@@ -1662,6 +1662,36 @@ Build info.
 }
 
 #[test]
+fn test_parse_wikitext_alternative_arguments() {
+    let wikitext = "{{apisig|isFoo {{=}} IsFoo(\"fooName\" or fooIndex, fooType)}}\n\
+        ==Arguments==\n\
+        :;fooName:{{apitype|string}}\n\
+        :;fooIndex:{{apitype|number}}\n\
+        :;fooType:{{apitype|string}}\n";
+    let stub = parse_wikitext("IsFoo", wikitext, "IsFoo", None).unwrap();
+    // `IsFoo(fooName)` passes no type.
+    assert!(stub.contains("---@param fooName any\n---@param fooType? string\n"), "{stub}");
+    assert!(stub.ends_with("function IsFoo(fooName, fooType) end"), "{stub}");
+    // In a list of optional arguments.
+    let stub = parse_wikitext("SetFoo", "{{apisig|SetFoo(slot[, fooType] or fooName)}}", "SetFoo", None).unwrap();
+    assert!(stub.contains("---@param slot any\n---@param fooType? any\n"), "{stub}");
+    assert!(stub.ends_with("function SetFoo(slot, fooType) end"), "{stub}");
+}
+
+#[test]
+fn test_parse_wikitext_malformed_argument_lists() {
+    // A `]` typed for the closing `)` used to swallow the next form.
+    let wikitext = "{{apisig|link {{=}} GetFooLink(foo]\n          {{=}} GetFooLink(index [, fooType])}}";
+    let stub = parse_wikitext("GetFooLink", wikitext, "GetFooLink", None).unwrap();
+    assert!(stub.contains("---@overload fun(index: any, fooType?: any): string\n"), "{stub}");
+    assert!(stub.ends_with("function GetFooLink(foo) end"), "{stub}");
+    // Markers on the names themselves aren't part of them.
+    let stub = parse_wikitext("SetFoo", "{{apisig|SetFoo(\"type\", id, level?)}}", "SetFoo", None).unwrap();
+    assert!(stub.contains("---@param level? any\n"), "{stub}");
+    assert!(stub.ends_with("function SetFoo(type, id, level) end"), "{stub}");
+}
+
+#[test]
 fn test_widget_wiki_apitype_template() {
     // Widget method with {{apisig}} and {{apitype}} — standard well-formatted page
     let wikitext = r#"{{widgetmethod|system=SimpleScriptRegionAPI}}
@@ -4806,6 +4836,121 @@ fn ls_remote_heads_give_each_branch_commit() {
         ]),
     );
     assert!(parse_ls_remote_heads(output, &["forever"]).is_err());
+}
+
+/// A documented function whose entries are `(name, type)`.
+fn documented_function(name: &str, arguments: &[(&str, &str)], returns: &[(&str, &str)]) -> BlizzardFunction {
+    let entries = |entries: &[(&str, &str)]| {
+        entries.iter()
+            .map(|(name, ty)| BlizzardParam {
+                name: name.to_string(),
+                type_name: ty.to_string(),
+                nilable: false,
+                inner_type: None,
+                mixin: None,
+                secrecy: ParamSecrecy::default(),
+            })
+            .collect()
+    };
+    BlizzardFunction {
+        name: name.to_string(),
+        namespace: None,
+        arguments: entries(arguments),
+        returns: entries(returns),
+        may_return_nothing: false,
+        secrecy: EntrySecrecy::default(),
+    }
+}
+
+#[test]
+fn documented_stubs_take_every_clients_signature() {
+    use crate::flavor::FLAVOR_RETAIL;
+    let docs = |functions: Vec<BlizzardFunction>| BlizzardApiDocs {
+        functions, events: Vec::new(), structures: Vec::new(), script_objects: Vec::new(), predicates: Vec::new(),
+    };
+    let retail = docs(vec![
+        documented_function("GetFoo", &[("unit", "UnitToken")], &[("fooID", "number"), ("duration", "number")]),
+        documented_function("SetFoo", &[("name", "cstring")], &[("success", "bool")]),
+        documented_function("SetBar", &[("barID", "number"), ("value", "number")], &[]),
+        documented_function("UnitFoo", &[], &[("base", "number")]),
+        documented_function("UnitBar", &[], &[("base", "number")]),
+        documented_function("GetBaz", &[], &[("a", "number")]),
+    ]);
+    let classic = docs(vec![
+        documented_function("GetFoo", &[("unit", "UnitToken")], &[("fooID", "number"), ("itemID", "number"), ("duration", "number")]),
+        documented_function("SetFoo", &[("name", "cstring"), ("script", "cstring")], &[("success", "bool")]),
+        documented_function("SetBar", &[("barID", "number"), ("kind", "cstring"), ("value", "number")], &[]),
+        documented_function("UnitBar", &[], &[("base", "number")]),
+        documented_function("GetBaz", &[], &[("a", "number"), ("b", "number")]),
+    ]);
+    // Classic has UnitFoo without documenting it, so its page is read; it documents UnitBar.
+    let page = |name: &str| format!(
+        "{{{{apisig|base {{{{=}}}} {name}()}}}}\n{{{{apisig|base, bonus, extra {{{{=}}}} {name}(school)}}}}\n==Returns==\n:;bonus:{{{{apitype|number}}}}\n"
+    );
+    let wiki_pages = HashMap::from_iter(["UnitFoo", "UnitBar"].map(|name| (name.to_string(), page(name))));
+    let clients = [(FLAVOR_RETAIL, &retail), (FLAVOR_CLASSIC, &classic)];
+    let both = FLAVOR_RETAIL | FLAVOR_CLASSIC;
+    let flavor_map = HashMap::from_iter(["UnitFoo", "UnitBar"].map(|name| (name.to_string(), both)));
+    let signatures = client_signatures(&clients, &flavor_map, &wiki_pages, &HashSet::default());
+
+    let stubs = "\
+---Gets a foo.
+---@param unit UnitToken
+---@return number fooID
+---@return number duration
+function GetFoo(unit) end
+
+---@param name string
+---@return boolean success
+function SetFoo(name) end
+
+---@param barID number
+---@param value number
+function SetBar(barID, value) end
+
+---@return number base
+function UnitFoo() end
+
+---@return number base
+function UnitBar() end
+
+---@overload fun(): number, number, number
+---@return number a
+function GetBaz() end
+";
+    let expected = "\
+---Gets a foo.
+---@param unit UnitToken
+---@return number fooID
+---@return number duration
+---@return number? duration
+function GetFoo(unit) end
+
+---@param name string
+---@param script? string
+---@return boolean success
+function SetFoo(name, script) end
+
+---@param barID number
+---@param value number
+---@overload fun(barID: number, kind: string, value: number)
+function SetBar(barID, value) end
+
+---@param school? any
+---@return number base
+---@return number? bonus
+---@return any extra
+function UnitFoo(school) end
+
+---@return number base
+function UnitBar() end
+
+---@overload fun(): number, number, number
+---@return number a
+function GetBaz() end
+";
+    assert_eq!(widen_to_client_signatures(stubs, &signatures).as_deref(), Some(expected));
+    assert_eq!(widen_to_client_signatures(expected, &signatures), None);
 }
 
 #[test]

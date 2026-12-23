@@ -1,5 +1,5 @@
 # wowlua-ls precomputed stubs
-# Generated: 2026-12-23T03:38:02Z
+# Generated: 2026-12-23T18:54:59Z
 # Source: https://github.com/Ketho/vscode-wow-api.git @ d0b5b51fac4c52c493371b9b18e66ce604ea4326
 # Source: https://github.com/Gethe/wow-ui-source.git @ 1b7e7107d1f4 (branch: live)
 # Source: https://github.com/Gethe/wow-ui-source.git @ 7ad9be457306 (branch: classic_era)
@@ -9,5 +9,5 @@
 # Source: https://github.com/Ketho/BlizzardInterfaceResources.git @ 1f1dec331d23927fefe3d50c3d7f6e0915cda96f (branch: classic_era)
 # Source: https://github.com/Ketho/BlizzardInterfaceResources.git @ 877c67e9e0a64b5daae348a7b72b7a64bfaab90f (branch: classic)
 # Source: https://github.com/Ketho/BlizzardInterfaceResources.git @ bac27281b3eefc8d1cce526c96ad63a2039d41ad (branch: forever)
-# Symbols: 178437, Functions: 64003, Tables: 33619
-# Embedded source files: 2868
+# Symbols: 178595, Functions: 64006, Tables: 33620
+# Embedded source files: 2869

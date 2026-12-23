@@ -341,13 +341,11 @@ pub(in crate::stub_gen) fn parse_wikitext(
     };
 
     // Extract function name and args
-    let call_re = regex_lite::Regex::new(r"\s*(\w[\w.]*)\s*\(([^)]*)\)").unwrap();
-    let call_cap = call_re.captures(&call_part)?;
-    let func_name = call_cap.get(1)?.as_str();
-    let orig_args = call_cap.get(2)?.as_str().trim();
+    let mut call_forms = apisig_call_forms(&call_part).into_iter();
+    let (func_name, orig_args) = call_forms.next()?;
 
     // Parse the primary call form's argument list (optional-bracket aware).
-    let (arg_names, has_vararg_param, optional_params) = parse_apisig_call_args(orig_args);
+    let args = parse_apisig_call_args(orig_args);
 
     // Parse parameter/return types from wikitext sections
     // Compile regexes once for the whole function, not per line
@@ -431,12 +429,15 @@ pub(in crate::stub_gen) fn parse_wikitext(
     // Build annotation. `resolve_param_type` / `resolve_return_type` are the single
     // source of truth for per-name type resolution, shared by the primary signature
     // below and the `@overload` forms (which must mirror it) so the two can't drift.
-    let resolve_param_type = |name: &str, optional_set: &HashSet<String>| -> (String, bool) {
-        let (typ, mut optional) = param_types
+    let resolve_param_type = |name: &str, args: &ApisigArgs| -> (String, bool) {
+        let (mut typ, mut optional) = param_types
             .get(name)
             .cloned()
             .unwrap_or_else(|| ("any".to_string(), false));
-        if optional_set.contains(name) {
+        if args.alternatives.contains(name) {
+            typ = "any".to_string();
+        }
+        if args.optional.contains(name) {
             optional = true;
         }
         (typ, optional)
@@ -452,12 +453,12 @@ pub(in crate::stub_gen) fn parse_wikitext(
 
     let mut lines = vec![doc_link];
 
-    for arg in &arg_names {
-        let (typ, optional) = resolve_param_type(arg, &optional_params);
+    for arg in &args.names {
+        let (typ, optional) = resolve_param_type(arg, &args);
         let opt = if optional { "?" } else { "" };
         lines.push(format!("---@param {arg}{opt} {typ}"));
     }
-    if has_vararg_param {
+    if args.has_vararg {
         lines.push("---@param ... any".to_string());
     }
     for ret in &ret_names {
@@ -490,23 +491,21 @@ pub(in crate::stub_gen) fn parse_wikitext(
         // `GetBuildInfo()` documented once per flavor) don't emit a redundant
         // overload. The primary form seeds the set.
         let mut seen_arg_lists: HashSet<Vec<String>> = HashSet::default();
-        seen_arg_lists.insert(arg_names.clone());
+        seen_arg_lists.insert(args.names.clone());
 
-        for cap in call_re.captures_iter(&call_part).skip(1) {
-            let oname = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        for (oname, oargs_raw) in call_forms {
             if oname != func_name {
                 continue;
             }
-            let oargs_raw = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
-            let (oarg_names, ovararg, oopt) = parse_apisig_call_args(oargs_raw);
-            if !seen_arg_lists.insert(oarg_names.clone()) {
+            let oargs = parse_apisig_call_args(oargs_raw);
+            if !seen_arg_lists.insert(oargs.names.clone()) {
                 continue;
             }
-            let mut params: Vec<String> = oarg_names.iter().map(|a| {
-                let (typ, optional) = resolve_param_type(a, &oopt);
+            let mut params: Vec<String> = oargs.names.iter().map(|a| {
+                let (typ, optional) = resolve_param_type(a, &oargs);
                 format!("{a}{}: {typ}", if optional { "?" } else { "" })
             }).collect();
-            if ovararg {
+            if oargs.has_vararg {
                 params.push("...: any".to_string());
             }
             if ret_type_list.is_empty() {
@@ -517,8 +516,8 @@ pub(in crate::stub_gen) fn parse_wikitext(
         }
     }
 
-    let mut all_args: Vec<String> = arg_names;
-    if has_vararg_param {
+    let mut all_args: Vec<String> = args.names;
+    if args.has_vararg {
         all_args.push("...".to_string());
     }
     // Prefer the apisig call name's casing over the page-title name when they differ only by
@@ -535,34 +534,68 @@ pub(in crate::stub_gen) fn parse_wikitext(
     Some(lines.join("\n"))
 }
 
-/// Parse one wiki `{{apisig}}` call form's raw argument string into
-/// `(arg_names, has_vararg, optional_names)`.
+/// The call forms in the call part of a wiki `{{apisig}}`, as `(function, arguments)`.
+/// An argument list ends at its `)`, or at a `]` that closes nothing, which some pages
+/// have in its place.
+fn apisig_call_forms(call_part: &str) -> Vec<(&str, &str)> {
+    let name_re = regex_lite::Regex::new(r"(\w[\w.]*)\s*\(").unwrap();
+    let mut forms = Vec::new();
+    let mut from = 0;
+    while let Some(cap) = name_re.captures(&call_part[from..]) {
+        let args = &call_part[from + cap.get(0).unwrap().end()..];
+        let mut brackets = 0usize;
+        let end = args.find(|c| match c {
+            '[' => { brackets += 1; false }
+            ']' if brackets > 0 => { brackets -= 1; false }
+            _ => matches!(c, ')' | ']'),
+        });
+        let Some(end) = end else { break };
+        forms.push((cap.get(1).unwrap().as_str(), args[..end].trim()));
+        from = call_part.len() - args.len() + end;
+    }
+    forms
+}
+
+/// The argument list of one wiki `{{apisig}}` call form.
+#[derive(Default)]
+struct ApisigArgs {
+    names: Vec<String>,
+    has_vararg: bool,
+    optional: HashSet<String>,
+    /// The arguments given as alternatives (`spellID or name`), by the first one's name.
+    alternatives: HashSet<String>,
+}
+
+/// Parse one wiki `{{apisig}}` call form's raw argument string.
 ///
 /// Handles the wiki's optional-marker conventions: `[, optional]` brackets and
 /// `{optional}` braces mark every word inside as optional (a bracket group can
 /// list several trailing optionals at once, e.g.
-/// `JoinChannelByName(channelName [, password, frameID, hasVoice])`). The bracket
-/// and brace delimiters are then stripped so the remaining comma-separated names
-/// are the parameter list. Shared by the primary form and every `@overload` form.
-fn parse_apisig_call_args(orig_args: &str) -> (Vec<String>, bool, HashSet<String>) {
+/// `JoinChannelByName(channelName [, password, frameID, hasVoice])`), and so does a
+/// name's own `name?`. The delimiters are then stripped so the remaining
+/// comma-separated names are the parameter list. An argument can also be alternatives,
+/// some in quotes: `IsPassiveSpell(spellId or index, bookType)` takes `(spellId)` or
+/// `(index, bookType)`, so what follows them is optional, and the type the page gives the
+/// first isn't the others'. Shared by the primary form and every `@overload` form.
+fn parse_apisig_call_args(orig_args: &str) -> ApisigArgs {
     let orig_args = orig_args.trim();
     let opt_re = regex_lite::Regex::new(r"\[\s*,?\s*(\w+)").unwrap();
     let bracket_group_re = regex_lite::Regex::new(r"\[([^\]]+)\]").unwrap();
     let brace_re = regex_lite::Regex::new(r"\{([^}]+)\}").unwrap();
     let word_re = regex_lite::Regex::new(r"(\w+)").unwrap();
 
-    let mut optional_params: HashSet<String> = HashSet::default();
+    let mut args = ApisigArgs::default();
     for c in opt_re.captures_iter(orig_args) {
-        optional_params.insert(c.get(1).unwrap().as_str().to_string());
+        args.optional.insert(c.get(1).unwrap().as_str().to_string());
     }
     for c in bracket_group_re.captures_iter(orig_args) {
         for wc in word_re.captures_iter(c.get(1).unwrap().as_str()) {
-            optional_params.insert(wc.get(1).unwrap().as_str().to_string());
+            args.optional.insert(wc.get(1).unwrap().as_str().to_string());
         }
     }
     for c in brace_re.captures_iter(orig_args) {
         for wc in word_re.captures_iter(c.get(1).unwrap().as_str()) {
-            optional_params.insert(wc.get(1).unwrap().as_str().to_string());
+            args.optional.insert(wc.get(1).unwrap().as_str().to_string());
         }
     }
 
@@ -570,21 +603,24 @@ fn parse_apisig_call_args(orig_args: &str) -> (Vec<String>, bool, HashSet<String
     let bracket2_re = regex_lite::Regex::new(r"\[\s*").unwrap();
     let mut args_text = bracket_re.replace_all(orig_args, ", ").to_string();
     args_text = bracket2_re.replace_all(&args_text, "").to_string();
-    args_text = args_text.replace([']', '{', '}'], "").trim().to_string();
+    args_text = args_text.replace([']', '{', '}', '"'], "").trim().to_string();
 
-    if args_text == "..." {
-        (Vec::new(), true, optional_params)
-    } else if !args_text.is_empty() {
-        let has_va = args_text.contains("...");
-        let names: Vec<String> = args_text
-            .split(',')
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty() && a != "...")
-            .collect();
-        (names, has_va, optional_params)
-    } else {
-        (Vec::new(), false, optional_params)
+    args.has_vararg = args_text.contains("...");
+    let mut after_alternatives = false;
+    for arg in args_text.split(',') {
+        let mut names = arg.split(" or ").map(str::trim).filter(|a| !a.is_empty() && *a != "...");
+        let Some(first) = names.next() else { continue };
+        let name = first.trim_end_matches('?').to_string();
+        if after_alternatives || name != first {
+            args.optional.insert(name.clone());
+        }
+        if names.next().is_some() {
+            after_alternatives = true;
+            args.alternatives.insert(name.clone());
+        }
+        args.names.push(name);
     }
+    args
 }
 
 // ── Structure pages ───────────────────────────────────────────────────────────
@@ -1296,7 +1332,7 @@ pub(in crate::stub_gen) fn variant_page_overloads(
 
 /// The function the first call form of a page's `{{apisig}}` names (`GetTalentInfo` in
 /// `name, rank = GetTalentInfo(tabIndex, talentIndex)`).
-fn apisig_function_name(wikitext: &str) -> Option<String> {
+pub(in crate::stub_gen) fn apisig_function_name(wikitext: &str) -> Option<String> {
     let clean = strip_nowiki_tags(wikitext).replace("{{=}}", "=");
     let sig_re = regex_lite::Regex::new(r"(?s)\{\{apisig\|(.+?)\}\}").unwrap();
     let call_re = regex_lite::Regex::new(r"(\w[\w.:]*)\s*\(").unwrap();
