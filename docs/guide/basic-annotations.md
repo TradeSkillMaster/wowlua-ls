@@ -63,7 +63,7 @@ The `?` suffix makes a parameter optional (its type becomes `T | nil`). Callers 
 
 ### When to use it
 
-Annotate parameters on functions that are called from other files or that form your addon's API. For small local helpers, the LS can often infer parameter types from how they're used in the body - see [backward inference](#backward-inference) below.
+Annotate parameters on functions that are called from other files or that form your addon's API. For small local helpers, the LS can often infer parameter types from how they're used in the body - see [backward inference](#backward-inference) below. A method that overrides an annotated one [takes its parameter types](/guide/classes#overriding-methods), so you don't need to repeat them.
 
 ### Common patterns
 

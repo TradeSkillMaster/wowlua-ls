@@ -1,4 +1,5 @@
 use super::*;
+use crate::analysis::overrides::Inherited;
 
 /// Context for quick fixes that edit the project's `.wowluarc.json` (e.g. "add to
 /// allowed globals"). The code-action handler resolves the nearest config file
@@ -416,16 +417,22 @@ pub(super) fn make_add_field_edit(
 
 /// The `---@generic` line declaring the generics the analysis gave `func`'s
 /// unannotated parameters (`mixin: T1`, a parameter a returned call's generic
-/// binds), which the generated `@param`/`@return` lines name. An annotated
-/// generic's parameter is annotated, so its `@generic` is already written.
-fn inferred_generics_line(analysis: &AnalysisResult, func: &crate::types::Function) -> Option<String> {
-    let names: Vec<&str> = (0..func.args.len())
+/// binds) and the ones only its `inherited` parameters name, which the generated
+/// `@param`/`@return` lines name. An annotated generic's parameter is annotated, so
+/// its `@generic` is already written.
+fn generics_line(analysis: &AnalysisResult, func: &crate::types::Function, inherited: Option<&Inherited>) -> Option<String> {
+    let inferred = (0..func.args.len())
         .filter(|&i| func.param_annotations.get(i).is_none_or(crate::annotations::annotation_type_is_empty))
         .filter_map(|i| match analysis.ir.param_decl_type(func, i) {
-            Some(ValueType::TypeVariable(name)) => Some(name.as_str()),
+            Some(ValueType::TypeVariable(name)) => Some(name.clone()),
             _ => None,
-        })
-        .collect();
+        });
+    let named = inherited.into_iter().flat_map(|inherited| &inherited.generics)
+        .map(|(name, constraint)| match constraint {
+            Some(constraint) => format!("{name}: {constraint}"),
+            None => name.clone(),
+        });
+    let names: Vec<String> = inferred.chain(named).collect();
     (!names.is_empty()).then(|| format!("---@generic {}", names.join(", ")))
 }
 
@@ -448,7 +455,7 @@ pub(super) fn make_generate_annotations_action(
     let sentinel = AnnotationType::Simple(String::new());
 
     // Collect @param lines for unannotated parameters (skip self).
-    let mut annotation_lines: Vec<String> = inferred_generics_line(analysis, func).into_iter().collect();
+    let mut annotation_lines: Vec<String> = generics_line(analysis, func, None).into_iter().collect();
     for (arg_idx, &sym_idx) in func.args.iter().enumerate() {
         let name = match &analysis.sym(sym_idx).id {
             SymbolIdentifier::Name(n) => n.clone(),
@@ -536,20 +543,31 @@ pub fn make_generate_annotation_stubs_source_action(
     // cursor on the `function` keyword line (which is the most natural place for
     // this action) would not be covered. def_node.end is an exclusive bound
     // (TextRange convention), so the comparison is `start <= cursor < end`.
-    let func = analysis.ir.local_functions().map(|(_, f)| f)
-        .filter(|f| f.def_node.start <= cursor_offset && cursor_offset < f.def_node.end)
-        .min_by_key(|f| f.def_node.end - f.def_node.start)?;
+    let (func_idx, func) = analysis.ir.local_functions()
+        .filter(|(_, f)| f.def_node.start <= cursor_offset && cursor_offset < f.def_node.end)
+        .min_by_key(|(_, f)| f.def_node.end - f.def_node.start)?;
 
-    // Collect @param lines for unannotated parameters (skip self).
+    // Collect @param lines for unannotated parameters (skip self), one the overridden
+    // method declares written out as that method has it.
     // Use the same sentinel-detection pattern as build_ir.rs: an unannotated
     // parameter slot holds `AnnotationType::Simple("")`.
-    let mut annotation_lines: Vec<String> = inferred_generics_line(analysis, func).into_iter().collect();
+    let inherited = analysis.ir.inherited_params.get(&func_idx);
+    let inherited_line = |pos: usize, name: &str| {
+        let param = inherited?.params.iter().find(|p| p.pos == pos)?;
+        let optional = if param.optional { "?" } else { "" };
+        Some(format!("---@param {}{} {}", name, optional, crate::annotations::format_annotation_type(&param.annotation)))
+    };
+    let mut annotation_lines: Vec<String> = generics_line(analysis, func, inherited).into_iter().collect();
     for (arg_idx, &sym_idx) in func.args.iter().enumerate() {
         let name = match &analysis.sym(sym_idx).id {
             SymbolIdentifier::Name(n) => n.clone(),
             _ => continue,
         };
         if name == "self" { continue; }
+        if let Some(line) = inherited_line(arg_idx, &name) {
+            annotation_lines.push(line);
+            continue;
+        }
         let is_annotated = func.param_annotations.get(arg_idx)
             .is_some_and(|a| !matches!(a, AnnotationType::Simple(s) if s.is_empty()));
         if is_annotated { continue; }
@@ -562,7 +580,9 @@ pub fn make_generate_annotation_stubs_source_action(
     }
 
     // Add @param for varargs if unannotated.
-    if func.is_vararg && func.vararg_annotation.is_none() {
+    if let Some(line) = inherited_line(func.args.len(), "...") {
+        annotation_lines.push(line);
+    } else if func.is_vararg && func.vararg_annotation.is_none() {
         annotation_lines.push("---@param ... any".to_string());
     }
 

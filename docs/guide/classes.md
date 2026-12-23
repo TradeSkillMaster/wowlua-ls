@@ -213,6 +213,37 @@ function describe(dog)
 end
 ```
 
+### Overriding methods {#overriding-methods}
+
+A method that overrides a parent's doesn't need to repeat its `@param`s. A parameter you leave unannotated takes the type the parent's method declares for it:
+
+```lua
+---@class Bar
+local Bar = {}
+
+---@param width number
+---@param label? string
+function Bar:SetWidth(width, label) end
+
+---@class TimerBar : Bar
+local TimerBar = {}
+
+function TimerBar:SetWidth(width, label)
+    -- width: number, label: string | nil
+end
+```
+
+This works through any number of levels, for parents in other files, for the game's own classes (`---@class MyButton : Button`), and for a mixin built with `CreateFromMixins` and stored in a global. Calls to `TimerBar:SetWidth` are checked against the same types.
+
+- The parameter must have **the same name at the same position** as the parent's, apart from a leading `_`. Overrides often take different parameters, constructors in particular, and those stay as they are.
+- A `@param` on the override wins, one parameter at a time, so you can annotate only what differs.
+- Only types the parent declares are taken, not ones [inferred](/guide/basic-annotations#backward-inference) from its body.
+- If the override gives the parameter a default (`width = width or 10`) or checks whether it is there (`if callback then`), it also accepts `nil`. A check that must pass (`assert(row)`, `if not row then error() end`) doesn't count, and neither does testing a `boolean`.
+- If the parent's method has `@overload`s that take another or a wider type for the parameter, it stays untyped. An override with an `@overload` of its own takes nothing from the parent.
+- If the override takes a narrower or wider type than the parent's method (`CopyFrom(other)` reading fields only the subclass has), write its `@param`.
+
+The class has to be known where the method is defined: a function in the table a class is created with (`local TimerBar = { SetWidth = function(self, width) ... end }`), a local built by `CreateFromMixins` without a `---@class`, and a table that inherits only through `setmetatable` take nothing.
+
 ### Multiple parents {#multiple-parents}
 
 A class can inherit from multiple parents. Use commas or `&`; both are equivalent:

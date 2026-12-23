@@ -116,3 +116,25 @@ end
 local function _overloadOnly(x)
     return x > 0
 end
+
+-- A parameter taking its type from the overridden method (`@param` there) is
+-- documented there: it neither starts this signature's documentation nor lacks it.
+---@class ISDBase
+local _ISDBase = {}
+---@param width number
+---@param ... string
+function _ISDBase:setWidth(width, ...) end
+
+---@class ISDChild: ISDBase
+local _ISDChild = {}
+function _ISDChild:setWidth(width, extra)
+    return width, extra
+end
+
+---@class ISDChild2: ISDBase
+local _ISDChild2 = {}
+---@param extra number
+function _ISDChild2:setWidth(width, extra, other)
+--                                         ^ diag: incomplete-signature-doc
+    self.sum = width + extra + (other or 0)
+end

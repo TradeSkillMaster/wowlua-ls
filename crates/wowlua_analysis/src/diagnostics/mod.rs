@@ -783,7 +783,8 @@ pub fn unwrap_to_inner_expr(ir: &crate::analysis::Ir, mut id: ExprId) -> ExprId 
 /// - **list element reads through a call** (`tremove(list)`): nil for an
 ///   empty list, like an out-of-bounds index.
 /// - **unannotated parameters**: backward inference may resolve to a non-nil
-///   type, but the parameter is intended to be optional.
+///   type, or the overridden method declare one, but the parameter is intended to be
+///   optional.
 /// - **uninitialized upvalues**: a `local x` declared without a value, read in
 ///   another function, is typed by the values the file assigns it but is nil
 ///   until one of them runs.
@@ -1117,16 +1118,18 @@ pub(crate) fn returns_generic(analysis: &AnalysisResult, expr_id: ExprId) -> boo
 }
 
 /// Unannotated function parameter: backward inference may resolve to a non-nil
-/// type, but the parameter may be intended as optional.
+/// type, or the overridden method declare one, but the parameter may be intended as
+/// optional.
 fn is_unannotated_param_ref(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
     let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
     let Expr::SymbolRef(sym_idx, _) = analysis.expr(id) else { return false };
     let sym_idx = *sym_idx;
     if sym_idx.is_external() { return false; }
-    for (_, func) in analysis.local_functions() {
+    for (func_idx, func) in analysis.local_functions() {
         if let Some(pos) = func.args.iter().position(|&s| s == sym_idx) {
-            return func.param_annotations.get(pos)
-                .is_none_or(|ann| matches!(ann, crate::annotations::AnnotationType::Simple(s) if s.is_empty()));
+            return analysis.ir.param_is_inherited(func_idx, pos)
+                || func.param_annotations.get(pos)
+                    .is_none_or(|ann| matches!(ann, crate::annotations::AnnotationType::Simple(s) if s.is_empty()));
         }
     }
     false

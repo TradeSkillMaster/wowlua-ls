@@ -6,7 +6,7 @@ Quick reference for every annotation wowlua-ls supports. For detailed usage and 
 
 | Annotation | Description | Guide |
 |---|---|---|
-| `@param name type` | Parameter type. `name?` for optional. | [Basic Annotations](/guide/basic-annotations) |
+| `@param name type` | Parameter type. `name?` for optional. A method that overrides an annotated one [takes its types](/guide/classes#overriding-methods). | [Basic Annotations](/guide/basic-annotations) |
 | `@return type [name]` | Return type. Use multiple lines or one comma-separated line (`@return A, B`) for multi-return. | [Basic Annotations](/guide/basic-annotations) |
 | `@return (A, B) \| (C, D)` | Tuple-union return with correlated narrowing. | [Multi-Return](/guide/multi-return) |
 | `@return ...T` | Variadic return: fills remaining positions with T. `T ...` means the same. | [Multi-Return](/guide/multi-return) |

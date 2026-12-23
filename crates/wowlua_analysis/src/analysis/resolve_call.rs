@@ -5063,7 +5063,7 @@ impl<'a> Analysis<'a> {
     /// `@cast x -T`), or a merge one of whose values does (after
     /// `if c then x = y end`) — not a reassignment or a `@cast`, which the
     /// inferred type doesn't reach.
-    fn version_holds_argument(&self, sym: SymbolIndex, ver: usize) -> bool {
+    pub(super) fn version_holds_argument(&self, sym: SymbolIndex, ver: usize) -> bool {
         let mut seen = crate::collections::HashSet::default();
         let mut pending = vec![ver];
         while let Some(ver) = pending.pop() {
@@ -5482,7 +5482,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// The candidate param `expr_id` reads, and the version it reads.
-    fn candidate_version_in(&self, expr_id: ExprId, candidates: &crate::collections::HashSet<SymbolIndex>) -> Option<(SymbolIndex, usize)> {
+    pub(super) fn candidate_version_in(&self, expr_id: ExprId, candidates: &crate::collections::HashSet<SymbolIndex>) -> Option<(SymbolIndex, usize)> {
         let mut cur = expr_id;
         loop {
             match self.expr(cur) {

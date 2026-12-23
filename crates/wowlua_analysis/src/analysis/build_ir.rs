@@ -696,6 +696,15 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// Record `condition`, `branch`'s, as one that must be false where the branch ends
+    /// in a `@noreturn` call (`if not row then error() end`).
+    fn record_failing_condition(&mut self, branch: &IfBranch<'a>, condition: ExprId, scope_idx: ScopeIndex) {
+        let statements = branch.block().map(|block| block.statements()).unwrap_or_default();
+        if let Some(Statement::FunctionCall(call)) = statements.last() && self.call_never_returns(call, scope_idx) {
+            self.required_conditions.push((condition, false));
+        }
+    }
+
     /// Returns the chain's exit narrowing for the caller to apply once the branch
     /// bodies pushed onto `stack` have been lowered.
     fn build_stmt_if(&mut self, if_chain: &IfChain<'a>, scope_idx: ScopeIndex, func_id: Option<FunctionIndex>, constructor_of: Option<TableIndex>, stack: &mut Vec<Frame<'a>>, pending_branch_merges: &mut Vec<PendingBranchMerge>) -> Option<PendingExitNarrowing<'a>> {
@@ -720,6 +729,7 @@ impl<'a> Analysis<'a> {
                 if let Some(cond) = branch.expression() {
                     let expr_id = self.lower_expression(&cond, scope_idx);
                     self.ir.record_condition_site(expr_id, cond.syntax().text_range(), ConditionKind::Branch, exit_else);
+                    self.record_failing_condition(branch, expr_id, scope_idx);
                 }
             }
             if let Some(inner_block) = branch.block() {
@@ -743,6 +753,7 @@ impl<'a> Analysis<'a> {
                     if let Some(cond) = branch.expression() {
                         let expr_id = self.lower_expression(&cond, new_scope_idx);
                         self.ir.record_condition_site(expr_id, cond.syntax().text_range(), ConditionKind::Branch, exit_else);
+                        self.record_failing_condition(branch, expr_id, scope_idx);
                     }
                 }
                 if let Some(cond) = branch.expression() {
@@ -1268,7 +1279,8 @@ impl<'a> Analysis<'a> {
                 } else {
                     None
                 };
-                self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref());
+                let method = self.method_class(&names, scope_idx).map(|class| (class, field_name.as_str()));
+                self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref(), method);
                 let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
                 // The definition is a write of the field, as the workspace sees it
                 // where the scan doesn't type the function (a slot its file's harvest
@@ -2104,7 +2116,9 @@ impl<'a> Analysis<'a> {
         let field_name = &names[names.len() - 1];
         let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
         let func_idx = FunctionIndex(self.ir.functions.len() - 1);
-        self.apply_annotations(func_idx, scope_idx, assign.syntax());
+        let method = (!ident.is_indexed_expression()).then(|| self.method_class(names, scope_idx)).flatten()
+            .map(|class| (class, field_name.as_str()));
+        self.apply_annotations_with_owner(func_idx, scope_idx, assign.syntax(), None, method);
         let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
         *narrow_rhs_expr_id = Some(func_def_expr);
         self.record_sub_field_write(ident, names, func_def_expr, scope_idx);
@@ -3304,6 +3318,11 @@ impl<'a> Analysis<'a> {
             let names = ident.names();
             if names.len() == 1 && names[0] == "assert"
                 && let Some(args) = call.arguments() {
+                    if let Expr::FunctionCall { args: lowered, .. } = self.expr(call_expr_id)
+                        && let Some(&condition) = lowered.first()
+                    {
+                        self.required_conditions.push((condition, true));
+                    }
                     let exprs = args.expressions();
                     if let Some(first_arg) = exprs.first() {
                         let (call_start, call_end) = node_range(call.syntax());
@@ -3888,14 +3907,20 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn apply_annotations(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>) {
-        self.apply_annotations_with_owner(func_idx, _scope_idx, node, None);
+        self.apply_annotations_with_owner(func_idx, _scope_idx, node, None, None);
     }
 
-    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>) {
+    /// Give the function `func_idx` the annotations written on it. `method` is the
+    /// class it is a method of and its name there, whose parents' method it overrides
+    /// (`inherit_param_annotations`).
+    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>, method: Option<(TableIndex, &str)>) {
         if let Some(name) = owner_class_name {
             self.function_owner_class.insert(func_idx, name.to_string());
         }
-        let annotations = extract_annotations(node);
+        let mut annotations = extract_annotations(node);
+        if let Some((class, name)) = method {
+            self.inherit_param_annotations(func_idx, class, name, &mut annotations);
+        }
         let generics = &annotations.generics;
 
         // Inherit class-level type params for colon methods.
@@ -3958,7 +3983,9 @@ impl<'a> Analysis<'a> {
                 }
                 self.ir.functions[func_idx.val()].vararg_annotation = Some(p.typ.clone());
                 self.ir.functions[func_idx.val()].vararg_description = p.description.clone();
-                self.vararg_user_annotated_fns.insert(func_idx);
+                if !self.ir.param_is_inherited(func_idx, func_args.len()) {
+                    self.vararg_user_annotated_fns.insert(func_idx);
+                }
                 continue;
             }
             // Positional `@param x params<F>` is rejected — `params<F>` only

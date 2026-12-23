@@ -258,7 +258,7 @@ Show inferred type hints on `for ... in` loop variables.
 - **Type:** `boolean`
 - **Default:** `false`
 
-Show inferred type hints on function parameters that have no `@param` annotation. Suppressed for `self`, `any`, and `nil` parameters.
+Show type hints on function parameters that have no `@param` annotation: the inferred type, or the one [the overridden method declares](/guide/classes#overriding-methods). Suppressed for `self`, `any`, and `nil` parameters.
 
 ### `hint.chainedReturnTypes`
 

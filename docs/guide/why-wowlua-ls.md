@@ -170,6 +170,10 @@ end
 
 This also works through typed function calls. If a parameter is passed to a function that expects `number`, the parameter is inferred as `number`. Explicit `@param` annotations always take precedence.
 
+### Parameter types from the overridden method
+
+A method that overrides an annotated one takes its parameter types, so you don't repeat the `@param`s on every subclass. See [Overriding methods](/guide/classes#overriding-methods).
+
 ### List element inference
 
 A list built by inserting into an empty table takes its element type from the inserted values, so its elements keep hover, completion, and diagnostics:

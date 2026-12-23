@@ -15,6 +15,7 @@ pub mod deferred;
 pub mod element_writes;
 pub mod layered_map;
 pub mod upvalues;
+pub mod overrides;
 
 #[cfg(test)]
 mod proptests;
@@ -873,6 +874,9 @@ pub struct Ir {
     /// an earlier one in its list (see [`Function::param_version`]). Every other
     /// parameter declares version 0.
     pub repeated_param_versions: HashMap<u32, usize>,
+    /// The `@param`s each method takes from the one it overrides (`overrides.rs`),
+    /// which `Function::param_annotations` holds beside the ones written on it.
+    pub inherited_params: HashMap<FunctionIndex, overrides::Inherited>,
     /// Symbols introduced by a lexical binding statement (`local` declaration,
     /// `local function`, for-loop variable, function parameter) — as opposed to
     /// implicit globals, which are created by [`Self::insert_or_version_symbol`].
@@ -5272,6 +5276,10 @@ pub struct Analysis<'a> {
     /// default: a parameter defaulted so accepts nil, as one used `x or default`
     /// does (backward param-type inference).
     pub nil_defaulted_symbols: HashSet<SymbolIndex>,
+    /// Conditions the code doesn't run on without, each with the value it must have:
+    /// `assert`'s argument (true), and the condition of an `if` whose block ends in a
+    /// `@noreturn` call (false).
+    pub required_conditions: Vec<(ExprId, bool)>,
     /// Pending refinements for synthesized return-only overloads. Each entry
     /// points at one `overloads[overload_idx].returns[ret_pos]` slot that was
     /// emitted as `ValueType::Any` at build time because the return expression
@@ -5508,6 +5516,7 @@ impl<'a> Analysis<'a> {
                 class_def_symbols: HashMap::default(),
                 param_symbols: HashSet::default(),
                 repeated_param_versions: HashMap::default(),
+                inherited_params: HashMap::default(),
                 local_decl_symbols: HashSet::default(),
                 alias_def_ranges: HashMap::default(),
                 next_creation_order: 0,
@@ -5630,6 +5639,7 @@ impl<'a> Analysis<'a> {
             and_or_num_sentinel: HashMap::default(),
             conditionally_reached_exprs: HashSet::default(),
             nil_defaulted_symbols: HashSet::default(),
+            required_conditions: Vec::new(),
             synth_return_overload_refinements: Vec::new(),
             defclass_vars: HashMap::default(),
             narrowing: NarrowingState::default(),
@@ -5680,6 +5690,7 @@ impl<'a> Analysis<'a> {
         analysis.prescan_classes_and_aliases();
         analysis.prescan_defclass_calls();
         analysis.build_ir();
+        analysis.make_nil_tested_inherited_params_optional();
         analysis.type_scanned_fields_by_own_writes();
         analysis.mark_harvested_field_maps();
         analysis.share_duplicate_class_fields();

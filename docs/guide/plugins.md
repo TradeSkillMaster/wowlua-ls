@@ -169,8 +169,8 @@ The right-hand side of the variable's declaration or assignment.
 |---|---|---|
 | `name` | `string` | Parameter name |
 | `index` | `integer` | 1-based parameter index |
-| `type_name` | `string?` | Annotation type name from `@param` (e.g. `"ActionType"`), or nil if untyped. Always nil for `self` |
-| `nilable` | `boolean` | `true` if declared as `@param name?` or the type contains nil (e.g. `string|nil`). Untyped parameters (no `@param`) report `false` - check `type_name` to distinguish untyped from typed-non-nilable |
+| `type_name` | `string?` | Annotation type name from `@param` (e.g. `"ActionType"`), the function's own or [the overridden method's](/guide/classes#overriding-methods), or nil if untyped. Always nil for `self` |
+| `nilable` | `boolean` | `true` if declared as `@param name?` or the type contains nil (e.g. `string|nil`). Untyped parameters report `false` - check `type_name` to distinguish untyped from typed-non-nilable |
 
 | Method | Returns | Description |
 |---|---|---|

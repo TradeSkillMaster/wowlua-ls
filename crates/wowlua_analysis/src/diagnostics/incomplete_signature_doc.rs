@@ -16,14 +16,17 @@ impl DiagnosticPass for IncompleteSignatureDoc {
 
         let sentinel = crate::annotations::AnnotationType::Simple(String::new());
 
-        for (_func_idx, func) in analysis.local_functions() {
+        for (func_idx, func) in analysis.local_functions() {
             let Some(nid) = func.def_node.node_id else { continue };
 
             let has_return_ann = !func.return_annotations.is_empty()
                 || func.returns_self
                 || func.returns_built;
-            let has_param_ann = func.param_annotations.iter().any(|a| a != &sentinel)
-                || func.vararg_annotation.is_some();
+            // A `@param` taken from the overridden method starts no documentation here,
+            // nor is it missing from what there is.
+            let written = |pos: usize| !analysis.ir.param_is_inherited(func_idx, pos);
+            let has_param_ann = func.param_annotations.iter().enumerate().any(|(i, a)| a != &sentinel && written(i))
+                || (func.vararg_annotation.is_some() && written(func.args.len()));
             if !has_param_ann && !has_return_ann { continue; }
 
             let func_node = SyntaxNode { tree, id: nid };

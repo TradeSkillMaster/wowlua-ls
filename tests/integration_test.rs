@@ -2965,6 +2965,44 @@ fn slot_signatures_agree_across_files() {
     assert!(report.contains(", 0 of which disagree"), "{report}");
 }
 
+// A method's unannotated parameters take the types the method it overrides declares:
+// through several levels, accessors, generics and overloads, by a parameter of the
+// same name at the same position, in the defining file and in its callers
+// (`tests/override-params`).
+#[test]
+fn override_params_take_the_overridden_methods_types() {
+    for lua_file in ["tests/override-params/child.lua", "tests/override-params/use.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/override-params"),
+        });
+    }
+}
+
+// The same, overriding the stubs' widget methods and a mixin's.
+#[test]
+fn override_params_of_widget_and_mixin_methods() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/override-params/frames.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/override-params"),
+    });
+}
+
+// `crossfile-types` finds no path of `tests/override-params` whose type differs
+// between the files reading and writing it.
+#[test]
+fn override_params_agree_across_files() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wowlua_ls"))
+        .args(["crossfile-types", "tests/override-params"])
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run crossfile-types");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains(", 0 of which disagree"), "{report}");
+}
+
 // `crossfile-types` finds no path of `tests/slot-writers` whose type differs
 // between the files reading and writing it.
 #[test]
@@ -8537,6 +8575,36 @@ fn source_action_generate_stubs_declares_inferred_generics() {
     assert!(result.contains("---@generic T1\n"), "{result}");
     assert!(result.contains("---@param mixin T1\n"), "{result}");
     assert!(result.contains("---@return Frame & T1\n"), "{result}");
+}
+
+#[test]
+fn source_action_generate_stubs_writes_inherited_params() {
+    // An override's parameters are written as the overridden method declares them,
+    // with the `@generic`s they name.
+    let src = "---@class SaBase\nlocal SaBase = {}\n\
+        ---@generic T: table\n---@param item T\n---@param list T[]\n---@param width? number\n---@param ... string\n\
+        function SaBase:Add(item, list, width, ...) end\n\
+        ---@class SaChild: SaBase\nlocal SaChild = {}\n\
+        function SaChild:Add(item, list, width, ...)\nend\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let action = generate_stubs_at(src, &tree, &analysis, 10, 10).expect("expected source action for the override");
+    let edit = action.edit.unwrap().changes.unwrap().into_values().next().unwrap().into_iter().next().unwrap();
+    assert_eq!(edit.new_text, "---@generic T: table\n---@param item T\n---@param list T[]\n---@param width? number\n---@param ... string\n");
+}
+
+#[test]
+fn source_action_generate_stubs_repeats_no_generic_of_an_override() {
+    // A class's type parameters and the `@generic`s written on the override are
+    // declared already.
+    let src = "---@class SgBase<T>\nlocal SgBase = {}\n\
+        ---@generic V: table\n---@param obj T\n---@param item V\n---@param list V[]\n\
+        function SgBase:Add(obj, item, list) end\n\
+        ---@class SgChild<T>: SgBase<T>\nlocal SgChild = {}\n\
+        ---@generic V: table\n---@param item V\nfunction SgChild:Add(obj, item, list)\nend\n";
+    let (tree, analysis) = build_analysis_for_quickfix(src);
+    let action = generate_stubs_at(src, &tree, &analysis, 11, 10).expect("expected source action for the override");
+    let edit = action.edit.unwrap().changes.unwrap().into_values().next().unwrap().into_iter().next().unwrap();
+    assert_eq!(edit.new_text, "---@param obj T\n---@param list V[]\n");
 }
 
 #[test]

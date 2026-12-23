@@ -95,6 +95,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use crate::analysis::{Analysis, AnalysisConfig, Ir};
+use crate::analysis::overrides::InheritedParam;
 use crate::pre_globals::PreResolvedGlobals;
 use crate::types::{DefNode, Expr, ExprId, FunctionIndex, ResolvedOverload, SymbolIndex, TableIndex, ValueType};
 
@@ -225,10 +226,39 @@ pub struct DeferredSig {
     /// than `any`; a call object's method's receiver is harvested).
     pub params: Vec<Option<ValueType>>,
     /// The generics the defining file's analysis gives the function beyond its
-    /// `@generic`s that a harvested parameter carries: a parameter it returns as
-    /// passed (`return 0, guid`) is one, so a call types that return by its argument
-    /// in every file.
-    pub generics: Vec<String>,
+    /// `@generic`s that a harvested parameter carries, with their constraints: a
+    /// parameter it returns as passed (`return 0, guid`) is one, so a call types that
+    /// return by its argument in every file; so is one an inherited `@param` names.
+    pub generics: Vec<(String, Option<String>)>,
+    /// The `@param`s the function takes from the method it overrides
+    /// (`Ir::inherited_params`).
+    pub inherited: Vec<InheritedParam>,
+}
+
+impl DeferredSig {
+    /// Give `func`, the coarse function of this signature, the generics and the
+    /// inherited `@param`s its defining file's analysis gave it.
+    fn declare_on(&self, func: &mut crate::types::Function, ext: &PreResolvedGlobals) {
+        for (name, constraint) in &self.generics {
+            let resolved = constraint.as_ref()
+                .and_then(|c| crate::annotations::resolve_annotation_type(&crate::annotations::parse_type(c), &[], &ext.classes, &ext.aliases));
+            func.generic_constraints_raw.push((name.clone(), constraint.clone()));
+            func.generics.push((name.clone(), resolved));
+        }
+        for param in &self.inherited {
+            match func.param_annotations.get_mut(param.pos) {
+                Some(annotation) => {
+                    annotation.clone_from(&param.annotation);
+                    func.param_optional[param.pos] = param.optional;
+                }
+                None => {
+                    let generics: Vec<String> = func.generics.iter().map(|(name, _)| name.clone()).collect();
+                    func.vararg_projection = crate::annotations::match_projection(&param.annotation, &generics);
+                    func.vararg_annotation = Some(param.annotation.clone());
+                }
+            }
+        }
+    }
 }
 
 /// A unit of deferred harvest: one file analyzed on its own (its deferred returns,
@@ -825,16 +855,13 @@ impl Ir {
             ver.resolved_type = Some(ty.clone());
             self.symbol_overlay.insert(sym_idx, sym);
         }
-        if returns || !sig.generics.is_empty() {
+        if returns || !sig.generics.is_empty() || !sig.inherited.is_empty() {
             let mut precise = coarse.clone();
+            sig.declare_on(&mut precise, &ext);
             if returns {
                 precise.return_annotations = sig.returns;
                 precise.overloads = sig.overloads;
                 precise.element_returns = sig.element_returns;
-            }
-            for name in sig.generics {
-                precise.generic_constraints_raw.push((name.clone(), None));
-                precise.generics.push((name, None));
             }
             self.overlay.insert(func_idx, precise);
         }
@@ -1449,11 +1476,18 @@ impl Analysis<'_> {
                     self.ir.symbol_overlay.insert(sym_idx, sym);
                 }
             }
-            if ext.deferred_returns.contains(&fidx) {
+            let inherited = self.ir.inherited_params.get(&local_idx).map(|i| i.params.clone()).unwrap_or_default();
+            let returns = ext.deferred_returns.contains(&fidx);
+            if returns || !inherited.is_empty() {
                 let local = &self.ir.functions[local_idx.val()];
                 let mut precise = coarse.clone();
-                precise.return_annotations = crate::analysis::queries::inferred_return_types(&self.ir, local);
-                precise.overloads = local.overloads.clone();
+                let mut generics = generics_beyond(coarse, local);
+                generics.retain(|(name, _)| inherited.iter().any(|p| p.names(name)));
+                DeferredSig { generics, inherited, ..DeferredSig::default() }.declare_on(&mut precise, &ext);
+                if returns {
+                    precise.return_annotations = crate::analysis::queries::inferred_return_types(&self.ir, local);
+                    precise.overloads = local.overloads.clone();
+                }
                 self.ir.overlay.insert(fidx, precise);
             }
         }
@@ -3150,18 +3184,17 @@ fn harvest_sigs(
             let Some(loc) = ext.function_locations.get(&fidx) else { continue };
             let sig = match by_start.get(&loc.start) {
                 Some(&local_idx) if !ext.deferred_returns.contains(&fidx) => {
-                    let (params, generics) = harvest_params_and_generics(ext, fidx, &ir.functions[local_idx.val()], result, path, globals);
-                    DeferredSig { params, generics, ..DeferredSig::default() }
+                    harvest_params_and_generics(ext, fidx, local_idx, result, path, globals)
                 }
                 Some(&local_idx) => {
                     let local = &ir.functions[local_idx.val()];
-                    let (params, generics) = harvest_params_and_generics(ext, fidx, local, result, path, globals);
+                    let sig = harvest_params_and_generics(ext, fidx, local_idx, result, path, globals);
                     // The returns may also carry the function's own `@generic`s,
                     // which its `@param`s bind (`return Mixin(f, mixin)` with
                     // `mixin: T` returns `Frame & T`).
                     let type_vars: Vec<String> = ext.func(fidx).generics.iter()
                         .map(|(name, _)| name.clone())
-                        .chain(generics.iter().cloned())
+                        .chain(sig.generics.iter().map(|(name, _)| name.clone()))
                         .collect();
                     // Derive both arity and per-slot types from the engine's
                     // inferred returns, using the *same* summary the definition
@@ -3201,7 +3234,7 @@ fn harvest_sigs(
                     let element_returns = (0..returns.len())
                         .filter(|&slot| crate::diagnostics::returns_element(result, local_idx, slot, 0))
                         .collect();
-                    DeferredSig { returns, overloads, element_returns, params, generics }
+                    DeferredSig { returns, overloads, element_returns, ..sig }
                 }
                 // No matching function in the re-analyzed file (shouldn't happen, but
                 // be safe): keep the coarse values so we don't re-analyze repeatedly.
@@ -3247,29 +3280,37 @@ fn harvest_params(
     }).collect()
 }
 
-/// [`harvest_params`] for `local`, and the generics its file's analysis gave it
-/// beyond its `@generic`s (the parameters it returns as passed) that a harvested
-/// parameter carries: a call binds no other (one for a `:` method's implicit
-/// `self`, which the build types), so it decays to `any` where it appears.
+/// The parameters' part of the signature of `local_idx`, the defining file's function
+/// for the deferred `fidx`: [`harvest_params`], the `@param`s it inherits, and the
+/// generics its file's analysis gave it beyond its `@generic`s (the parameters it
+/// returns as passed, the ones an inherited `@param` names) that one of those carries:
+/// a call binds no other (one for a `:` method's implicit `self`, which the build
+/// types), so it decays to `any` where it appears.
 fn harvest_params_and_generics(
     ext: &Arc<PreResolvedGlobals>,
     fidx: FunctionIndex,
-    local: &crate::types::Function,
+    local_idx: FunctionIndex,
     result: &crate::analysis::AnalysisResult,
     path: &Path,
     globals: &GlobalTables,
-) -> (Vec<Option<ValueType>>, Vec<String>) {
-    let coarse = ext.func(fidx);
-    let inferred: Vec<String> = local.generics.iter()
-        .map(|(name, _)| name)
-        .filter(|name| !coarse.generics.iter().any(|(c, _)| c == *name))
+) -> DeferredSig {
+    let (coarse, local) = (ext.func(fidx), result.func(local_idx));
+    let mut generics = generics_beyond(coarse, local);
+    let names: Vec<String> = generics.iter().map(|(name, _)| name.clone()).collect();
+    let params = harvest_params(ext, fidx, local, result, path, globals, &names);
+    let inherited = result.ir.inherited_params.get(&local_idx).map(|i| i.params.clone()).unwrap_or_default();
+    generics.retain(|(name, _)| {
+        params.iter().flatten().any(|ty| mentions_type_variable(ty, name)) || inherited.iter().any(|p| p.names(name))
+    });
+    DeferredSig { params, generics, inherited, ..DeferredSig::default() }
+}
+
+/// The generics `local`, the defining file's function for `coarse`, has beyond it.
+fn generics_beyond(coarse: &crate::types::Function, local: &crate::types::Function) -> Vec<(String, Option<String>)> {
+    local.generic_constraints_raw.iter()
+        .filter(|(name, _)| !coarse.generics.iter().any(|(c, _)| c == name))
         .cloned()
-        .collect();
-    let params = harvest_params(ext, fidx, local, result, path, globals, &inferred);
-    let generics = inferred.into_iter()
-        .filter(|name| params.iter().flatten().any(|ty| mentions_type_variable(ty, name)))
-        .collect();
-    (params, generics)
+        .collect()
 }
 
 /// Whether the type variable `name` appears anywhere in `ty`.

@@ -112,7 +112,7 @@ Flag functions that lack `@param` / `@return` documentation. Enable them when yo
 }
 ```
 
-`missing-param-annotation` fires once per source parameter without a matching `@param` (the implicit `self` of a colon method and the conventional `_` throwaway are skipped). `missing-return-annotation` fires once on a function whose body returns a value but has no `@return`.
+`missing-param-annotation` fires once per source parameter without a matching `@param` (the implicit `self` of a colon method and the conventional `_` throwaway are skipped, and so is a parameter that [takes its type from the method it overrides](/guide/classes#overriding-methods)). `missing-return-annotation` fires once on a function whose body returns a value but has no `@return`.
 
 **Only functions reachable beyond their file are checked.** Checked:
 

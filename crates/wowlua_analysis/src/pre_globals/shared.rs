@@ -336,8 +336,9 @@ pub fn annotated_table_global_type(annotation: &ValueType, own: TableIndex, tabl
 
 /// Registers what the signature harvest (`analysis/deferred.rs`) types of the
 /// workspace function `g`, built as `func_idx`: its returns when its body gives
-/// them (no `@return`), and its parameters when no `@param` types one. Identical
-/// across both builds.
+/// them (no `@return`), and its parameters when no `@param` types one (a method's
+/// `...` too, whose type the method it overrides may declare). Identical across both
+/// builds.
 pub fn register_deferred_sig(
     g: &crate::annotations::ExternalGlobal,
     func_idx: FunctionIndex,
@@ -347,7 +348,8 @@ pub fn register_deferred_sig(
     if g.body_derived_returns {
         deferred_returns.insert(func_idx);
     }
-    if g.params.iter().any(|p| p.name != "..." && crate::annotations::annotation_type_is_empty(&p.typ)) {
+    let method = matches!(g.kind, crate::annotations::ExternalGlobalKind::Method(..));
+    if g.params.iter().any(|p| (method || p.name != "...") && crate::annotations::annotation_type_is_empty(&p.typ)) {
         deferred_params.insert(func_idx);
     }
 }

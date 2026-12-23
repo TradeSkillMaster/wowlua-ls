@@ -225,7 +225,7 @@ impl AnalysisResult {
 
             let annotated = func.param_annotations.get(arg_i)
                 .is_some_and(|a| a != &sentinel);
-            if annotated { continue; }
+            if annotated && !self.ir.param_is_inherited(func_idx, arg_i) { continue; }
 
             let sym_idx = func.args[arg_i];
             if sym_idx.is_external() { continue; }

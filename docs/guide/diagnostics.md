@@ -706,7 +706,7 @@ end
 greet("Jaina", "Hello")
 ```
 
-Functions with no annotations at all aren't reported (see `missing-param-annotation` for those). The quick fix generates the missing annotations.
+Functions with no annotations at all aren't reported (see `missing-param-annotation` for those), and neither are parameters that [take their type from the method they override](/guide/classes#overriding-methods). The quick fix generates the missing annotations.
 
 Enable in `.wowluarc.json`: `"diagnostics": { "enable": ["incomplete-signature-doc"] }`
 

@@ -483,3 +483,16 @@ local function withMap(m)
     one("bad", 2)
 --      ^ diag: type-mismatch
 end
+
+-- An override's parameters show the types they take from the overridden method.
+---@class HintBase
+local HintBase = {}
+---@param width number
+---@param ... string
+function HintBase:SetWidth(width, ...) end
+---@class HintChild: HintBase
+local HintChild = {}
+function HintChild:SetWidth(width, ...)
+--                               ^ hint: : number
+--                                    ^ hint: : string
+end

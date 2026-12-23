@@ -95,3 +95,21 @@ function forwardLocal(value)
     return value
 end
 forwardLocal(1)
+
+-- ── Overrides: a parameter the overridden method declares needs no `@param` ──
+
+---@class WidgetBase
+WidgetBase = {}
+---@param value number
+---@param ... string
+function WidgetBase:SetValue(value, ...) end
+
+---@class WidgetChild: WidgetBase
+WidgetChild = {}
+function WidgetChild:SetValue(value, extra)
+--                                   ^ diag: missing-param-annotation
+    self.value = value + extra
+end
+---@class WidgetChild2: WidgetBase
+WidgetChild2 = {}
+function WidgetChild2:SetValue(value, ...) self.value = value end
