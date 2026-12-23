@@ -277,10 +277,13 @@ impl ProjectConfig {
     /// Check if an absolute file path matches any absolute library patterns.
     /// A Windows drive letter names the same drive in either case, and the two
     /// sides spell it differently — an entry as it was typed, a document's path
-    /// as its URI gives it (uppercase) — so the drive is compared uppercased.
+    /// as its URI gives it (uppercase) — so the drive is compared uppercased. An entry
+    /// can have `\\` between names there, which patterns are matched without.
     pub fn matches_absolute_library(&self, absolute_path: &Path) -> bool {
         if self.library_absolute.is_empty() { return false; }
-        let patterns: Vec<String> = self.library_absolute.iter().map(|p| upper_drive(p)).collect();
+        let patterns: Vec<String> = self.library_absolute.iter()
+            .map(|p| if cfg!(windows) { upper_drive(&p.replace('\\', "/")) } else { upper_drive(p) })
+            .collect();
         let path = upper_drive(&absolute_path.to_string_lossy());
         matches_path_patterns(&patterns, Path::new(&path))
     }
