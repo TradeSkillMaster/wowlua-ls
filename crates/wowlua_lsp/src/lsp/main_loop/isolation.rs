@@ -441,9 +441,9 @@ mod tests {
         assert_eq!(caught_tasks(&path), vec![Task::Analysis]);
 
         let hover = request(&mut documents, &mut ws, "textDocument/hover", hover_params(&path, 0, 6));
-        assert!(hover.error.is_none() && hover.result == Some(serde_json::Value::Null), "{hover:?}");
+        assert!(matches!(&hover.response_result, Ok(v) if v.is_null()), "{hover:?}");
         let pulled = request(&mut documents, &mut ws, "textDocument/diagnostic", serde_json::json!({ "textDocument": { "uri": uri_of(&path).to_string() } }));
-        assert_eq!(pulled.result.as_ref().unwrap()["items"], serde_json::json!([]), "{pulled:?}");
+        assert_eq!(pulled.response_result.as_ref().unwrap()["items"], serde_json::json!([]), "{pulled:?}");
 
         // Another document opens as usual.
         let other = dir.join("Other.lua");
@@ -506,7 +506,7 @@ mod tests {
         let d = doc(&documents, &path);
         assert!(d.pending_text.is_none() && !d.dirty, "edits are ignored");
         let hover = request(&mut documents, &mut ws, "textDocument/hover", hover_params(&path, 0, 6));
-        assert_eq!(hover.result, Some(serde_json::Value::Null));
+        assert_eq!(hover.response_result.as_ref().ok(), Some(&serde_json::Value::Null));
 
         open(&mut documents, &mut ws, &path, "local z = 3\n");
         let d = doc(&documents, &path);
@@ -526,14 +526,14 @@ mod tests {
         open(&mut documents, &mut ws, &path, "local x = 1 --@panic:hover\n");
 
         let hover = request(&mut documents, &mut ws, "textDocument/hover", hover_params(&path, 0, 6));
-        let error = hover.error.expect("an error response");
+        let error = hover.response_result.expect_err("an error response");
         assert_eq!(error.code, lsp_server::ErrorCode::RequestFailed as i32);
         assert!(error.message.contains("textDocument/hover") && error.message.contains("Hovered.lua"), "{}", error.message);
         assert_eq!(caught_tasks(&path), vec![Task::Request("textDocument/hover".to_string())]);
 
         assert!(doc(&documents, &path).analysis.is_some());
         let symbols = request(&mut documents, &mut ws, "textDocument/documentSymbol", serde_json::json!({ "textDocument": { "uri": uri_of(&path).to_string() } }));
-        assert!(symbols.error.is_none(), "{symbols:?}");
+        assert!(symbols.response_result.is_ok(), "{symbols:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -552,10 +552,10 @@ mod tests {
         assert_eq!(caught_tasks(&path), vec![Task::Diagnostics]);
 
         let pulled = request(&mut documents, &mut ws, "textDocument/diagnostic", serde_json::json!({ "textDocument": { "uri": uri_of(&path).to_string() } }));
-        assert_eq!(pulled.result.as_ref().unwrap()["items"], serde_json::json!([]));
+        assert_eq!(pulled.response_result.as_ref().unwrap()["items"], serde_json::json!([]));
         assert!(caught_tasks(&path).is_empty(), "served from the cache, not run again");
         let hover = request(&mut documents, &mut ws, "textDocument/hover", hover_params(&path, 0, 6));
-        assert!(hover.result.is_some_and(|r| !r.is_null()));
+        assert!(hover.response_result.is_ok_and(|r| !r.is_null()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -668,8 +668,8 @@ mod tests {
             "context": { "includeDeclaration": false },
         });
         let response = request(&mut documents, &mut ws, "textDocument/references", params);
-        assert!(response.error.is_none(), "{response:?}");
-        let found: Vec<lsp_types::Location> = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert!(response.response_result.is_ok(), "{response:?}");
+        let found: Vec<lsp_types::Location> = serde_json::from_value(response.response_result.unwrap()).unwrap();
         let found: Vec<String> = found.iter().map(|l| l.uri.to_string()).collect();
         assert_eq!(found, vec![uri_of(&dir.join("Good.lua")).to_string()]);
         assert_eq!(caught_tasks(&dir.join("Bad.lua")), vec![Task::Analysis]);
@@ -697,7 +697,7 @@ mod tests {
 
         // Closed, on disk.
         let response = rename(&mut documents, &mut ws);
-        let error = response.error.expect("the rename is refused");
+        let error = response.response_result.expect_err("the rename is refused");
         assert_eq!(error.code, lsp_server::ErrorCode::RequestFailed as i32);
         assert!(error.message.contains("Bad.lua"), "{}", error.message);
         assert_eq!(caught_tasks(&dir.join("Bad.lua")), vec![Task::Analysis]);
@@ -706,14 +706,14 @@ mod tests {
         let bad = dir.join("Bad.lua");
         open(&mut documents, &mut ws, &bad, files[2].1);
         assert_eq!(doc(&documents, &bad).failure, Some(Failure::Analysis));
-        assert!(rename(&mut documents, &mut ws).error.is_some(), "an open document that failed is unsearched too");
+        assert!(rename(&mut documents, &mut ws).response_result.is_err(), "an open document that failed is unsearched too");
 
         // Fixed, the rename covers every file.
         change(&mut documents, &mut ws, &bad, "Shared()\n");
         analyze_current_text_for(&[completion_on(&bad)], &mut documents, &ws);
         let response = rename(&mut documents, &mut ws);
-        assert!(response.error.is_none(), "{response:?}");
-        let edit: lsp_types::WorkspaceEdit = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert!(response.response_result.is_ok(), "{response:?}");
+        let edit: lsp_types::WorkspaceEdit = serde_json::from_value(response.response_result.unwrap()).unwrap();
         let mut renamed: Vec<String> = edit.changes.unwrap_or_default().into_keys()
             .map(|uri| uri.to_string())
             .collect();
@@ -747,7 +747,7 @@ mod tests {
             }] },
         });
         let answer = |documents: &mut HashMap<String, Document>, ws: &mut WorkspaceState, method: &str, params: &serde_json::Value| {
-            request(documents, ws, method, params.clone()).result.unwrap_or_default()
+            request(documents, ws, method, params.clone()).response_result.unwrap_or_default()
         };
         assert!(answer(&mut documents, &mut ws, "textDocument/onTypeFormatting", &on_type).is_array(), "an `end` is inserted");
         assert!(answer(&mut documents, &mut ws, "textDocument/codeAction", &code_actions).as_array().is_some_and(|a| !a.is_empty()));
@@ -956,7 +956,7 @@ mod tests {
         let hovered = dir.join("Hovered.lua");
         open(&hovered, "local h = 1 --@panic:hover\n");
         let response = hover(&hovered, 0, 6);
-        assert_eq!(response.error.map(|e| e.code), Some(lsp_server::ErrorCode::RequestFailed as i32));
+        assert_eq!(response.response_result.err().map(|e| e.code), Some(lsp_server::ErrorCode::RequestFailed as i32));
         let message = wait_for(&client, "the request's report", |msg| show_message(msg).filter(|m| m.contains("textDocument/hover")));
         assert!(message.contains("Hovered.lua"), "{message}");
 
@@ -971,7 +971,7 @@ mod tests {
         change(&broken, "local fixed = 1\nprint(fixed)\n");
         analyzed("the fixed document's analysis", &mut record);
         let response = hover(&broken, 1, 7);
-        assert!(response.error.is_none() && response.result.is_some_and(|r| !r.is_null()), "the fixed document answers");
+        assert!(response.response_result.is_ok_and(|r| !r.is_null()), "the fixed document answers");
         assert!(
             !shown.iter().any(|m| m.contains("Broken.lua")),
             "Broken.lua is reported once, however often it panics: {shown:?}",

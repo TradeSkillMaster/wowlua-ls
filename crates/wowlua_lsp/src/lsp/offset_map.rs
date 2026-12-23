@@ -39,7 +39,7 @@ impl OffsetMap {
         let old_contents: Vec<&str> = old_lines.iter().map(|line| content(line)).collect();
         let new_contents: Vec<&str> = new_lines.iter().map(|line| content(line)).collect();
         let deadline = Instant::now() + DIFF_DEADLINE;
-        let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &old_contents, &new_contents, Some(deadline));
+        let ops = similar::capture_diff_slices_deadline(similar::Algorithm::RawMyers, &old_contents, &new_contents, Some(deadline));
         let old_starts = line_starts(&old_lines);
         let new_starts = line_starts(&new_lines);
         let mut hunks = Vec::new();
@@ -162,7 +162,7 @@ fn refine(
     };
     let (old_chars, old_at) = offsets(old, &old_range);
     let (new_chars, new_at) = offsets(new, &new_range);
-    let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &old_chars, &new_chars, Some(deadline));
+    let ops = similar::capture_diff_slices_deadline(similar::Algorithm::RawMyers, &old_chars, &new_chars, Some(deadline));
     let mut run: Option<(Range<usize>, Range<usize>)> = None;
     for (equal, o, n) in spans(&ops) {
         if equal && o.len() >= MIN_SHARED_CHARS {

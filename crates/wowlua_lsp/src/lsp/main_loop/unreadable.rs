@@ -149,7 +149,7 @@ mod tests {
         let params = serde_json::json!({ "textDocument": { "uri": user_uri }, "position": { "line": 0, "character": 12 } });
         serve_request(&server, &mut documents, &mut ws, Request::new(RequestId::from(1), "textDocument/definition".to_string(), params), &ClientSupport::default());
         let Some(Message::Response(response)) = client.receiver.try_iter().next() else { panic!("a response") };
-        let locations: Vec<Location> = match response.result.unwrap() {
+        let locations: Vec<Location> = match response.response_result.unwrap() {
             serde_json::Value::Array(locations) => locations.into_iter().map(|l| serde_json::from_value(l).unwrap()).collect(),
             location => vec![serde_json::from_value(location).unwrap()],
         };

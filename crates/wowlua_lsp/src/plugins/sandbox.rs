@@ -25,8 +25,9 @@
 //! elements they shift, and `table.sort`'s built-in comparison by a Lua one, so
 //! that every comparison passes the hooks (5.1's quicksort is quadratic on
 //! crafted input). The VM's memory is capped by mlua's allocator. A Rust panic
-//! inside the VM (mlua panics when a Lua 5.1 state runs out of reference slots)
-//! is caught, and the plugin's VM is never used again.
+//! inside the VM (a bug in a Rust function, or mlua running out of reference slots
+//! where it can't return an error) is caught, and the plugin's VM is never used
+//! again.
 //!
 //! A Rust function that calls back into plugin code (a `gsub` replacement, a
 //! metamethod) does so through [`reenter`], which caps how deeply those calls
@@ -39,7 +40,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mlua::prelude::*;
-use mlua::{ChunkMode, DebugEvent, HookTriggers, LuaOptions, StdLib, VmState};
+use mlua::chunk::ChunkMode;
+use mlua::debug::DebugEvent;
+use mlua::{HookTriggers, LuaOptions, StdLib, VmState};
 
 use super::pattern;
 
@@ -283,17 +286,14 @@ impl Sandbox {
             .eval()
     }
 
-    /// Run `f`, which calls into plugin code, under a fresh CPU budget. Fails
-    /// with the exceeded limit if the call ran past one, even if the plugin
-    /// caught the error and returned normally.
-    pub(super) fn guarded<R>(&self, f: impl FnOnce(&Lua) -> LuaResult<R>) -> Result<R, String> {
-        if self.crashed() {
-            return Err("plugin VM is unusable after a crash".into());
-        }
-        self.budget.arm();
-        // Re-setting the hook also restarts the VM's own instruction countdown.
+    /// Install the hook charging the budget. Re-setting it also restarts the VM's
+    /// own instruction countdown.
+    fn set_hook(&self) -> LuaResult<()> {
         let budget = self.budget.clone();
-        self.lua.set_hook(
+        // mlua allocates the hook in the VM: lift the memory limit, so a VM that
+        // is full still gets it. No plugin code runs meanwhile.
+        self.lua.set_memory_limit(0)?;
+        let set = self.lua.set_hook(
             HookTriggers::new().on_calls().every_nth_instruction(HOOK_INTERVAL),
             move |_, debug| {
                 match debug.event() {
@@ -303,6 +303,20 @@ impl Sandbox {
                 Ok(VmState::Continue)
             },
         );
+        self.lua.set_memory_limit(MEMORY_LIMIT)?;
+        set
+    }
+
+    /// Run `f`, which calls into plugin code, under a fresh CPU budget. Fails
+    /// with the exceeded limit if the call ran past one, even if the plugin
+    /// caught the error and returned normally.
+    pub(super) fn guarded<R>(&self, f: impl FnOnce(&Lua) -> LuaResult<R>) -> Result<R, String> {
+        if self.crashed() {
+            return Err("plugin VM is unusable after a crash".into());
+        }
+        self.budget.arm();
+        // Never run plugin code without the hook.
+        self.set_hook().map_err(|e| describe_error(&e))?;
         let result = match panic::catch_unwind(AssertUnwindSafe(|| f(&self.lua))) {
             Ok(result) => result,
             Err(payload) => {
@@ -589,6 +603,14 @@ impl Sandbox {
     pub(super) fn env(&self) -> &LuaTable {
         &self.env
     }
+
+    /// Give plugin code a `boom()` that panics, as a bug in a Rust function
+    /// would.
+    #[cfg(test)]
+    pub(super) fn add_panicking_function(&self) {
+        let boom = self.lua.create_function(|_, ()| -> LuaResult<()> { panic!("boom") }).unwrap();
+        self.env.raw_set("boom", boom).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -854,18 +876,50 @@ mod tests {
 
     #[test]
     fn a_rust_panic_disables_the_vm() {
-        // mlua panics once a Lua 5.1 state holds ~8000 references; a plugin's
-        // `pcall` must not swallow that and carry on.
-        for source in [
-            "local t = {} for i = 1, 7999 do t[i] = {} end print(unpack(t))",
-            "local t = {} for i = 1, 7999 do t[i] = {} end pcall(function() print(unpack(t)) end) return 'survived'",
-        ] {
+        // A panic in a Rust function; a plugin's `pcall` must not swallow it
+        // and carry on.
+        for source in ["boom()", "pcall(boom) return 'survived'"] {
             let sandbox = Sandbox::for_tests();
+            sandbox.add_panicking_function();
             let err = eval(&sandbox, source).unwrap_err();
             assert!(err.contains("crashed"), "{source}: {err}");
             assert!(sandbox.crashed());
             assert!(eval(&sandbox, "return 1").unwrap_err().contains("unusable"));
         }
+    }
+
+    #[test]
+    fn running_out_of_references_is_an_error() {
+        // A Lua 5.1 state holds ~8000 references. mlua reports running out as
+        // an ordinary error, and the VM goes on working.
+        let sandbox = Sandbox::for_tests();
+        let err = eval(&sandbox, "local t = {} for i = 1, 7999 do t[i] = {} end print(unpack(t))").unwrap_err();
+        assert!(err.contains("stack overflow"), "{err}");
+        assert!(!sandbox.crashed());
+        assert!(eval(&sandbox, "local t = { {}, {} } print(unpack(t)) return 1").is_ok());
+    }
+
+    #[test]
+    fn a_full_vm_still_runs_under_the_cpu_limit() {
+        let sandbox = Sandbox::for_tests();
+        // Compiled while there is room for it.
+        let spin = sandbox
+            .guarded(|lua| {
+                let chunk = sandbox.eval_chunk(b"return function() while true do end end", "=test")?;
+                LuaFunction::from_lua(chunk, lua)
+            })
+            .unwrap();
+        // Fill the VM with small tables it keeps, up to its memory limit, over
+        // as many calls as the instruction limit makes that take.
+        loop {
+            let err = eval(&sandbox, "while true do kept = { kept } end").unwrap_err();
+            if err.contains("memory limit") {
+                break;
+            }
+            assert!(err.contains("instruction limit"), "{err}");
+        }
+        let err = sandbox.guarded(|_| spin.call::<()>(())).unwrap_err();
+        assert!(err.contains("instruction limit"), "{err}");
     }
 
     #[test]

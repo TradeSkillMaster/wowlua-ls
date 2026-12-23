@@ -1,4 +1,4 @@
--- Exhausts mlua's reference slots, which panics inside the VM.
+-- Exhausts mlua's reference slots, which fails the call that needed them.
 return {
     code = "test-crash",
     run = function(ctx)

@@ -10,22 +10,22 @@ workspace = true
 
 [dependencies]
 wowlua_analysis = { path = "../wowlua_analysis" }
-rayon = "1.10"
+rayon = "1.12"
 line-numbers = "0.4.0"
-crossbeam-channel = "0.5"
-lsp-server = "=0.7.8"
+crossbeam-channel = "0.5.17"
+lsp-server = "=0.10.0"
 lsp-types = "0.97.0"
-serde = { version = "1.0.219", features = ["derive"] }
-serde_json = "1.0.140"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 bincode = "1.3"
-zstd = "0.13"
-url = "2"
-percent-encoding = "2"
-log = "0.4"
-mlua = { version = "0.10", features = ["lua51", "vendored", "send"] }
+zstd = "0.14"
+url = "2.5.9"
+percent-encoding = "2.3.2"
+log = "0.4.35"
+mlua = { version = "0.12", features = ["lua51", "vendored", "send"] }
 file-id = "0.2.3"
-notify = "8.2"
-similar = "2.7"
+notify = "9.0"
+similar = "3.3"
 
 [dev-dependencies]
 # main_loop tests build ClassDecl via the test-util construction helper, gated

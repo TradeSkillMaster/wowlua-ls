@@ -271,3 +271,35 @@ fn truncate_for_log(message: &str) -> String {
     }
     format!("{}… [{} more bytes]", &message[..cut], message.len() - cut)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{Analysis, AnalysisConfig};
+    use crate::pre_globals::PreResolvedGlobals;
+
+    #[test]
+    fn plugin_that_crashes_its_vm_is_disabled() {
+        // A Rust panic inside the VM would otherwise unwind out of `run_plugins`
+        // and take the language server's main loop down with it.
+        let path = std::env::temp_dir().join(format!("wowlua_ls_crash_plugin_{}.lua", std::process::id()));
+        std::fs::write(&path, r#"return { code = "test-crash", run = function(ctx)
+            pcall(boom)
+            ctx:warn({ start = 0, ["end"] = 1 }, "survived")
+        end }"#).unwrap();
+        let mut engine = PluginEngine::new(std::slice::from_ref(&path));
+        let _ = std::fs::remove_file(&path);
+        engine.plugins[0].sandbox.add_panicking_function();
+
+        let src = "local x = 1\n";
+        let tree = crate::syntax::parser::parse(src);
+        let mut analysis = Analysis::new_with_tree(&tree, Arc::new(PreResolvedGlobals::empty()), AnalysisConfig::default());
+        analysis.resolve_types();
+        let result = analysis.into_result();
+        for _ in 0..2 {
+            let diags = engine.run_plugins(&result, src, "test://file.lua", "file.lua", std::slice::from_ref(&path));
+            assert!(diags.is_empty(), "{diags:?}");
+            assert_eq!(engine.plugins[0].failures, MAX_FAILURES);
+        }
+    }
+}

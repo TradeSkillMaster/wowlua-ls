@@ -510,7 +510,7 @@ mod tests {
             self.connection.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
             loop {
                 match self.connection.receiver.recv_timeout(Duration::from_secs(30)).expect("server response") {
-                    Message::Response(r) if r.id == id => return r.result.unwrap_or_default(),
+                    Message::Response(r) if r.id == id => return r.response_result.unwrap_or_default(),
                     _ => {}
                 }
             }

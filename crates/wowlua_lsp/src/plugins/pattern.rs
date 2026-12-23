@@ -907,7 +907,7 @@ end
         }
         for call in calls {
             let source = format!("return select(2, pcall(function() return {call} end))");
-            let reference: String = vms.reference.load(&source).eval().unwrap();
+            let reference: String = vms.reference.load(&source).set_name("reference").eval().unwrap();
             let sandboxed = vms
                 .sandbox
                 .guarded(|_| vms.sandbox.eval_chunk(source.as_bytes(), "=test"))

@@ -525,7 +525,7 @@ fn plugin_bytecode_is_rejected() {
     let dir = scratch_dir("bytecode");
     let plugin = dir.join("compiled.lua");
     let lua = mlua::Lua::new();
-    let bytecode: mlua::String = lua
+    let bytecode: mlua::LuaString = lua
         .load(r#"return string.dump(function() return { code = "compiled", run = function() end } end)"#)
         .eval()
         .unwrap();
@@ -605,16 +605,17 @@ fn plugin_files_must_be_small_regular_files() {
 }
 
 #[test]
-fn plugin_that_crashes_its_vm_is_disabled() {
-    // A Rust panic inside the VM would otherwise unwind out of `run_plugins`
-    // and take the language server's main loop down with it.
+fn plugin_that_runs_out_of_references_goes_on() {
+    // Running out of mlua's reference slots is an error the plugin's `pcall`
+    // catches, and the VM goes on working.
     let src = "local x = 1\n";
     let result = analysis_of(src);
     let path = plugin_path("crash_plugin.lua");
     let mut engine = PluginEngine::new(std::slice::from_ref(&path));
     for _ in 0..2 {
         let diags = engine.run_plugins(&result, src, "test://file.lua", "file.lua", std::slice::from_ref(&path));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "survived");
     }
 }
 

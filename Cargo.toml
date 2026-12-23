@@ -21,7 +21,7 @@ repository = "https://github.com/TradeSkillMaster/wowlua-ls"
 [workspace.dependencies]
 # Deterministic hasher for the workspace-wide `collections::{HashMap, HashSet}`
 # aliases (see `wowlua_core::collections`).
-rustc-hash = "2.1"
+rustc-hash = "2.1.5"
 
 # Single source of truth for the zero-warnings policy that was previously only a
 # convention (see CLAUDE.md). Every member crate opts in with `lints.workspace =
@@ -70,19 +70,19 @@ wowlua_analysis = { path = "crates/wowlua_analysis" }
 wowlua_lsp = { path = "crates/wowlua_lsp", default-features = false }
 wowlua_stub_gen = { path = "crates/wowlua_stub_gen", default-features = false }
 wowlua_doc = { path = "crates/wowlua_doc" }
-rayon = "1.10"
-clap = { version = "4", features = ["derive"] }
+rayon = "1.12"
+clap = { version = "4.6", features = ["derive"] }
 line-numbers = "0.4.0"
 lsp-types = "0.97.0"
-log = "0.4"
-env_logger = { version = "0.11", default-features = false }
-mimalloc = "0.1"
+log = "0.4.35"
+env_logger = { version = "0.11.13", default-features = false }
+mimalloc = "0.1.52"
 # `extended` for `mi_collect`, the server's release-memory hook (see `main.rs`).
-libmimalloc-sys = { version = "0.1", features = ["extended"] }
-mlua = { version = "0.10", features = ["lua51", "vendored", "send"] }
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+mlua = { version = "0.12", features = ["lua51", "vendored", "send"] }
 
 [dev-dependencies]
-serde_json = "1.0.140"
+serde_json = "1.0.157"
 
 [features]
 default = ["embedded-stubs"]

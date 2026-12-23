@@ -247,7 +247,7 @@ mod tests {
 
     /// The innermost range the answer to `req` selects (what a double-click takes).
     fn innermost(resp: &Response) -> Option<Range> {
-        let ranges: Vec<SelectionRange> = serde_json::from_value(resp.result.clone()?).ok()?;
+        let ranges: Vec<SelectionRange> = serde_json::from_value(resp.response_result.clone().ok()?).ok()?;
         Some(ranges.first()?.range)
     }
 

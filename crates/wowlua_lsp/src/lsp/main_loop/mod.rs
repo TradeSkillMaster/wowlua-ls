@@ -2291,7 +2291,7 @@ fn analyze_current_text_for(requests: &[Request], documents: &mut HashMap<String
 
 fn send_response(connection: &Connection, id: RequestId, result: &impl serde::Serialize) {
     let Ok(result) = serde_json::to_value(result) else { return };
-    let resp = Response { id, result: Some(result), error: None };
+    let resp = Response { id, response_result: Ok(result) };
     let _ = connection.sender.send(Message::Response(resp));
 }
 
@@ -5169,7 +5169,7 @@ end
 
         let result = client.receiver.try_iter()
             .find_map(|msg| match msg {
-                Message::Response(resp) if resp.id == RequestId::from(1) => resp.result,
+                Message::Response(resp) if resp.id == RequestId::from(1) => resp.response_result.ok(),
                 _ => None,
             })
             .expect("the completion is answered");
@@ -5616,7 +5616,7 @@ end
                 client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
                 loop {
                     match client.receiver.recv_timeout(Duration::from_secs(30)).expect("server response") {
-                        Message::Response(r) if r.id == id => return r.result.unwrap_or_default(),
+                        Message::Response(r) if r.id == id => return r.response_result.unwrap_or_default(),
                         _ => {}
                     }
                 }
@@ -5713,7 +5713,7 @@ end
                 client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
                 loop {
                     match client.receiver.recv_timeout(Duration::from_secs(30)).expect("server response") {
-                        Message::Response(r) if r.id == id => return r.result.unwrap_or_default(),
+                        Message::Response(r) if r.id == id => return r.response_result.unwrap_or_default(),
                         _ => {}
                     }
                 }
@@ -6001,7 +6001,7 @@ end
                 client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
                 loop {
                     match client.receiver.recv_timeout(Duration::from_secs(30)).expect("server response") {
-                        Message::Response(r) if r.id == id => return r.result.unwrap_or_default(),
+                        Message::Response(r) if r.id == id => return r.response_result.unwrap_or_default(),
                         _ => {}
                     }
                 }
@@ -6162,7 +6162,7 @@ end
                 client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
                 loop {
                     match client.receiver.recv_timeout(Duration::from_secs(30)).expect("server response") {
-                        Message::Response(r) if r.id == id => return r.result.unwrap_or_default(),
+                        Message::Response(r) if r.id == id => return r.response_result.unwrap_or_default(),
                         _ => {}
                     }
                 }
@@ -6330,7 +6330,7 @@ end
                 client.sender.send(Message::Request(Request::new(id.clone(), method.to_string(), params))).unwrap();
                 loop {
                     match client.receiver.recv_timeout(Duration::from_secs(30)).expect("server response") {
-                        Message::Response(r) if r.id == id => return r.result.unwrap_or_default(),
+                        Message::Response(r) if r.id == id => return r.response_result.unwrap_or_default(),
                         _ => {}
                     }
                 }
@@ -6571,9 +6571,9 @@ end
                     send("workspace/diagnostic", serde_json::json!({ "previousResultIds": previous }))
                 };
                 let report = |r: Response| -> WorkspaceDiagnosticReport {
-                    serde_json::from_value(r.result.unwrap_or_else(|| panic!("a report: {:?}", r.error))).unwrap()
+                    serde_json::from_value(r.response_result.unwrap_or_else(|e| panic!("a report: {e:?}"))).unwrap()
                 };
-                let cancelled = |r: Option<Response>| r.and_then(|r| r.error).map(|e| e.code) == Some(lsp_server::ErrorCode::RequestCanceled as i32);
+                let cancelled = |r: Option<Response>| r.and_then(|r| r.response_result.err()).map(|e| e.code) == Some(lsp_server::ErrorCode::RequestCanceled as i32);
                 let quiet = Duration::from_millis(500);
                 let ids = |reports: &HashMap<String, (String, Vec<String>)>| -> HashMap<String, String> {
                     reports.iter().map(|(uri, (id, _))| (uri.clone(), id.clone())).collect()
@@ -6678,7 +6678,7 @@ end
                     let previous: Vec<_> = held.iter().map(|(uri, id)| serde_json::json!({ "uri": uri, "value": id })).collect();
                     send("workspace/diagnostic", serde_json::json!({ "previousResultIds": previous }))
                 };
-                let report = |r: Response| reports_by_uri(&serde_json::from_value(r.result.expect("a report")).unwrap());
+                let report = |r: Response| reports_by_uri(&serde_json::from_value(r.response_result.expect("a report")).unwrap());
                 let quiet = Duration::from_millis(500);
 
                 let first = pull(&HashMap::default());
@@ -7094,7 +7094,7 @@ end
         let req = Request::new(RequestId::from(1), method.to_string(), params);
         handle_request(&server, documents, ws, req, &ClientSupport::default());
         match client.receiver.try_recv().expect("a response") {
-            Message::Response(r) => r.result.unwrap_or_default(),
+            Message::Response(r) => r.response_result.unwrap_or_default(),
             other => panic!("expected a response, got {other:?}"),
         }
     }

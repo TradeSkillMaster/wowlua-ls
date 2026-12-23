@@ -223,10 +223,10 @@ struct StackEntry {
 }
 
 /// Extract an attribute value from a quick-xml `BytesStart` event.
-fn get_attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn get_attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         if a.key.as_ref() == name {
-            String::from_utf8(a.value.to_vec()).ok()
+            Some(a.value.into_owned())
         } else {
             None
         }
@@ -250,15 +250,17 @@ fn parse_attr_list(value: &str) -> Vec<String> {
 pub fn xml_loaded_files(text: &str) -> Vec<String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(text);
+    // A stray `&` in text must not end the scan.
+    reader.config_mut().allow_dangling_amp = true;
     let mut files = Vec::new();
     let mut buf = Vec::new();
     loop {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e) | Event::Empty(ref e))
-                if matches!(e.local_name().as_ref(), b"Script" | b"Include") =>
+                if matches!(e.local_name().as_ref(), "Script" | "Include") =>
             {
-                if let Some(file) = get_attr(e, b"file").filter(|f| !f.trim().is_empty()) {
+                if let Some(file) = get_attr(e, "file").filter(|f| !f.trim().is_empty()) {
                     files.push(file.trim().to_string());
                 }
             }
@@ -282,6 +284,8 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
     use quick_xml::Reader;
 
     let mut reader = Reader::from_str(text);
+    // A stray `&` in text must not end the scan (see `TextRun`).
+    reader.config_mut().allow_dangling_amp = true;
     let mut ctx = ScanContext {
         stack: Vec::new(),
         classes: Vec::new(),
@@ -293,14 +297,40 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
     };
     let mut script_depth: usize = 0;
 
+    let mut run = TextRun::default();
+
     let mut buf = Vec::new();
     loop {
         buf.clear();
         let event = reader.read_event_into(&mut buf);
+        // The reader splits a text node at each entity reference: gather the
+        // pieces, and scan the node once something else follows it.
+        match &event {
+            Ok(Event::Text(e)) => {
+                run.push_text(e);
+                continue;
+            }
+            Ok(Event::GeneralRef(e)) => {
+                run.push_ref(e);
+                continue;
+            }
+            _ => {
+                if let Some(text) = run.take()
+                    // A `<Script>` body is an opaque embedded Lua chunk, not frame
+                    // structure: there `self` is a method receiver, not the frame, so a
+                    // `Mixin(self, X)` inside one must not be attributed to the enclosing
+                    // frame. Skip it exactly like the Start/Empty/End arms do. Inline
+                    // `<OnLoad>…</OnLoad>` handler bodies are *not* `<Script>` elements
+                    // (script_depth stays 0), so they are still scanned.
+                    && script_depth == 0
+                {
+                    scan_text(&mut ctx, &text);
+                }
+            }
+        }
         match event {
             Ok(Event::Start(ref e)) => {
-                let tag_name =
-                    String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let tag_name = e.local_name().as_ref().to_string();
                 if script_depth > 0 {
                     if tag_name == "Script" {
                         script_depth += 1;
@@ -315,8 +345,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
                 process_open_tag(e, &tag_name, tag_start, false, path, &mut ctx);
             }
             Ok(Event::Empty(ref e)) => {
-                let tag_name =
-                    String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let tag_name = e.local_name().as_ref().to_string();
                 if script_depth > 0 {
                     continue;
                 }
@@ -328,8 +357,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
                 process_open_tag(e, &tag_name, tag_start, true, path, &mut ctx);
             }
             Ok(Event::End(ref e)) => {
-                let tag_name =
-                    String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let tag_name = e.local_name().as_ref().to_string();
                 if script_depth > 0 {
                     if tag_name == "Script" {
                         script_depth -= 1;
@@ -359,37 +387,11 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
                     finalize_frame(frame_ctx, path, &mut ctx);
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                // A `<Script>` body is an opaque embedded Lua chunk, not frame
-                // structure: there `self` is a method receiver, not the frame, so a
-                // `Mixin(self, X)` inside one must not be attributed to the enclosing
-                // frame. Skip it exactly like the Start/Empty/End arms do. Inline
-                // `<OnLoad>…</OnLoad>` handler bodies are *not* `<Script>` elements
-                // (script_depth stays 0), so they are still scanned below.
-                if script_depth > 0 {
-                    continue;
-                }
-                // `unescape()` borrows when there are no entities, so the common
-                // whitespace-only text nodes don't allocate before the gate.
-                let text = e.unescape().unwrap_or_default();
-                if text.contains("Mixin") {
-                    record_inline_mixins(&mut ctx.stack, &mut ctx.xml_bound_names, &text);
-                }
-                if ctx.stack.last().is_some_and(|entry| entry.onload) && text.contains("self") {
-                    record_onload_script(&mut ctx.stack, &text);
-                }
-            }
             Ok(Event::CData(ref e)) => {
                 if script_depth > 0 {
                     continue;
                 }
-                let text = String::from_utf8_lossy(e.as_ref());
-                if text.contains("Mixin") {
-                    record_inline_mixins(&mut ctx.stack, &mut ctx.xml_bound_names, &text);
-                }
-                if ctx.stack.last().is_some_and(|entry| entry.onload) && text.contains("self") {
-                    record_onload_script(&mut ctx.stack, &text);
-                }
+                scan_text(&mut ctx, e);
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -409,6 +411,50 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
     }
 }
 
+/// Scan the text or CDATA of an element for what an inline script binds.
+fn scan_text(ctx: &mut ScanContext, text: &str) {
+    if text.contains("Mixin") {
+        record_inline_mixins(&mut ctx.stack, &mut ctx.xml_bound_names, text);
+    }
+    if ctx.stack.last().is_some_and(|entry| entry.onload) && text.contains("self") {
+        record_onload_script(&mut ctx.stack, text);
+    }
+}
+
+/// One text node, put together from the reader's text and entity reference
+/// events. A node holding a reference that doesn't resolve (or a stray `&`)
+/// reads as empty.
+#[derive(Default)]
+struct TextRun {
+    text: String,
+    malformed: bool,
+}
+
+impl TextRun {
+    fn push_text(&mut self, piece: &str) {
+        // References arrive as their own events, so any `&` left is a stray one.
+        self.malformed |= piece.contains('&');
+        self.text.push_str(piece);
+    }
+
+    fn push_ref(&mut self, reference: &quick_xml::events::BytesRef<'_>) {
+        match reference.resolve_char_ref() {
+            Ok(Some(c)) => self.text.push(c),
+            Ok(None) => match quick_xml::escape::resolve_predefined_entity(reference) {
+                Some(value) => self.text.push_str(value),
+                None => self.malformed = true,
+            },
+            Err(_) => self.malformed = true,
+        }
+    }
+
+    /// The node gathered so far, if any, leaving the run empty.
+    fn take(&mut self) -> Option<String> {
+        let run = std::mem::take(self);
+        (!run.malformed && !run.text.is_empty()).then_some(run.text)
+    }
+}
+
 /// Process an opening or self-closing XML tag.
 fn process_open_tag(
     e: &quick_xml::events::BytesStart<'_>,
@@ -425,7 +471,7 @@ fn process_open_tag(
     }
 
     if tag_name == "OnLoad"
-        && let Some(method) = get_attr(e, b"method")
+        && let Some(method) = get_attr(e, "method")
         && is_valid_global_name(&method)
         && let Some(frame) = nearest_frame(&mut ctx.stack, 0)
         && !frame.onload.methods.contains(&method)
@@ -435,7 +481,7 @@ fn process_open_tag(
 
     // Extract handler function names from <On* function="..."> script handler elements
     if tag_name.starts_with("On")
-        && let Some(handler) = get_attr(e, b"function")
+        && let Some(handler) = get_attr(e, "function")
         && is_valid_global_name(&handler)
     {
         if tag_name == "OnLoad"
@@ -490,24 +536,24 @@ fn handle_frame_element(
     intrinsics: &mut HashMap<String, String>,
     xml_bound_names: &mut HashSet<String>,
 ) {
-    let raw_name = get_attr(e, b"name");
-    let is_virtual = get_attr(e, b"virtual")
+    let raw_name = get_attr(e, "name");
+    let is_virtual = get_attr(e, "virtual")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let is_intrinsic = get_attr(e, b"intrinsic")
+    let is_intrinsic = get_attr(e, "intrinsic")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let parent_key_attr = get_attr(e, b"parentKey");
-    let parent_array_attr = get_attr(e, b"parentArray");
+    let parent_key_attr = get_attr(e, "parentKey");
+    let parent_array_attr = get_attr(e, "parentArray");
 
     // Collect inherits
-    let inherits = get_attr(e, b"inherits")
+    let inherits = get_attr(e, "inherits")
         .map(|v| parse_attr_list(&v))
         .unwrap_or_default();
 
     // Collect mixins from both mixin and secureMixin
-    let mut mixins = get_attr(e, b"mixin")
+    let mut mixins = get_attr(e, "mixin")
         .map(|v| parse_attr_list(&v))
         .unwrap_or_default();
-    if let Some(sm) = get_attr(e, b"secureMixin") {
+    if let Some(sm) = get_attr(e, "secureMixin") {
         for m in parse_attr_list(&sm) {
             if !mixins.contains(&m) {
                 mixins.push(m);
@@ -579,12 +625,12 @@ fn handle_key_value(
     stack: &mut [StackEntry],
     tag_start: u32,
 ) {
-    let Some(key) = get_attr(e, b"key") else {
+    let Some(key) = get_attr(e, "key") else {
         return;
     };
-    let value = get_attr(e, b"value").unwrap_or_default();
+    let value = get_attr(e, "value").unwrap_or_default();
     // UI.xsd defaults `type` to "string".
-    let kv_type = get_attr(e, b"type").unwrap_or_else(|| "string".to_string());
+    let kv_type = get_attr(e, "type").unwrap_or_else(|| "string".to_string());
 
     // Find nearest frame ancestor
     let Some(frame_ctx) = stack
@@ -2268,5 +2314,36 @@ mod tests {
         "#);
         assert!(r.xml_bound_names.contains("Valid_Handler"));
         assert!(!r.xml_bound_names.contains("!invalid"));
+    }
+
+    #[test]
+    fn inline_script_text_is_read_across_entity_references() {
+        let r = scan(r#"
+            <Ui>
+                <Frame name="F" virtual="true">
+                    <Scripts>
+                        <OnLoad>if 1 &lt; 2 then Mixin(self, &#65;Mixin) end</OnLoad>
+                    </Scripts>
+                </Frame>
+            </Ui>
+        "#);
+        assert!(r.xml_bound_names.contains("AMixin"));
+    }
+
+    #[test]
+    fn a_stray_ampersand_does_not_end_the_scan() {
+        let xml = r#"
+            <Ui>
+                <Frame name="F" virtual="true">
+                    <Scripts><OnLoad>print("A & B")</OnLoad></Scripts>
+                </Frame>
+                <Frame name="G" virtual="true">
+                    <Scripts><OnLoad function="G_OnLoad"/></Scripts>
+                </Frame>
+                <Script file="late.lua"/>
+            </Ui>
+        "#;
+        assert!(scan(xml).xml_bound_names.contains("G_OnLoad"));
+        assert_eq!(xml_loaded_files(xml), ["late.lua"]);
     }
 }

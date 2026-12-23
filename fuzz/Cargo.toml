@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4"
+libfuzzer-sys = "0.4.13"
 wowlua_ls = { path = "..", default-features = false }
 
 # Avoid compiling the expensive embedded-stubs feature for fuzz builds.
