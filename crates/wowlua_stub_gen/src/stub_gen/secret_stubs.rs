@@ -832,7 +832,7 @@ fn rewrite_named_line(line: &str, tag: &str, is_secret: impl Fn(&str) -> bool) -
 
 /// The `NAME` and parameter names of a `function NAME(a, b) end` line
 /// (`NAME` may be `A.B` or `A:B`).
-fn function_line_signature(line: &str) -> Option<(&str, Vec<String>)> {
+pub(in crate::stub_gen) fn function_line_signature(line: &str) -> Option<(&str, Vec<String>)> {
     let rest = line.strip_prefix("function ")?;
     let open = rest.find('(')?;
     let name = &rest[..open];

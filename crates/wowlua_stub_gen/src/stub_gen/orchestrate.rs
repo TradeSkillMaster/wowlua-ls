@@ -540,6 +540,16 @@ pub fn regenerate_stubs() {
         source_errors.push(format!("Tooltip data accessors: {e}"));
     }
 
+    // Step 4b0a: Widen Ketho's functions to the arguments and returns other clients have,
+    // before the secret-value annotations below, which cover the added returns too.
+    let classic_docs: Vec<BlizzardApiDocs> = classic_ui_dirs.iter().map(|dir| parse_blizzard_api_docs(dir)).collect();
+    let mut client_docs = vec![(crate::flavor::FLAVOR_RETAIL, &blizzard_docs)];
+    client_docs.extend(branch_flavors.iter().copied().zip(&classic_docs));
+    let client_signatures = client_signatures(&client_docs, &branch_data.flavor_map, &wiki_pages, &known_enum_names);
+    if let Err(e) = widen_dir_to_client_signatures(&clone_dir.join("Annotations/Core"), &client_signatures) {
+        source_errors.push(e);
+    }
+
     // Step 4b1: Secret-value annotations from the retail docs' secrecy keys, applied
     // to Ketho's vendor stubs (which drop those keys) and later to our generated files.
     log::info!("Applying secret-value annotations...");
@@ -680,6 +690,9 @@ pub fn regenerate_stubs() {
     log::info!("  Existing names for dedup: {}", existing_for_dedup.len());
 
     let mut blizzard_api_lua = generate_blizzard_api_stubs(&blizzard_docs, &existing_for_dedup, &known_enum_names);
+    if let Some(text) = widen_to_client_signatures(&blizzard_api_lua, &client_signatures) {
+        blizzard_api_lua = text;
+    }
     let mut variant_bases: Vec<&String> = variant_overloads.keys().collect();
     variant_bases.sort();
     for base in variant_bases {

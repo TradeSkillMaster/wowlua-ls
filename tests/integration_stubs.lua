@@ -1959,6 +1959,29 @@ local p2, b2, g2, _, s2, bag2 = EquipmentManager_UnpackLocation(5)
 --                   ^ hover: (local) s2: number
 --                         ^ hover: (local) bag2: number
 
+-- ── One signature per function for every client ──
+-- Regression: calls correct on a Classic client were `unbalanced-assignments` or
+-- `redundant-parameter` where its signature is longer than the source the stub came from.
+-- Their absence is verified by the harness.
+
+-- stubs/overrides/ClassicSignatures.lua: undocumented, and the wiki page is short.
+local _, _, _, _, _, firstAidTab = GetProfessions()
+--                       ^ hover: (local) firstAidTab: number?
+local _, _, _, _, _, _, tabHidden, tabSpecID = GetSpellTabInfo(1)
+--                      ^ hover: (local) tabHidden: boolean?
+--                                 ^ hover: (local) tabSpecID: number?
+-- Retail's documentation has four returns; the wiki has the Classic fifth.
+local _, _, _, _, armorNegBuff = UnitArmor("player")
+--                ^ hover: (local) armorNegBuff: any
+-- Retail's documentation has three returns, the Classic clients' has four.
+local _, _, _, ccDuration = C_PvP.GetArenaCrowdControlInfo("arena1")
+--             ^ hover: (local) ccDuration: secret<number>?
+local cvarSet = C_CVar.SetCVar("fooCVar", "1", "FOO_CHANGED")
+--                     ^ hover: (field) function SetCVar(name: CVar, value?: string | number, scriptCVar?: string)
+-- The wiki gives alternatives: `IsPassiveSpell(spellId or index, bookType)`.
+local passiveByID, passiveBySlot = IsPassiveSpell(1), IsPassiveSpell(1, "spell")
+--                                 ^ hover: (global) function IsPassiveSpell(spellId: any, bookType?: string)
+
 -- ── C_EncounterJournal.GetDungeonEntrancesForMap: vector2 field is a Vector2DMixin ──
 -- Regression: Blizzard tags struct fields such as DungeonEntranceMapInfo.position as
 -- `Type = "vector2", Mixin = "Vector2DMixin"`. The vendor `vector2` alias lives in
