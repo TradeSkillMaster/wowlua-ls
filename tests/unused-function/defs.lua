@@ -148,6 +148,18 @@ function Dispatched:DynamicMethod()
     return 50
 end
 
+---@generic Obj, K: keyof Obj
+---@param obj Obj
+---@param ... K
+function Dispatcher:CallMethods(obj, ...)
+end
+
+-- Referenced only as a later name in `disp:CallMethods(d, "DynamicMethod",
+-- "LaterDynamicMethod")` in user.lua. Should NOT be flagged as unused.
+function Dispatched:LaterDynamicMethod()
+    return 52
+end
+
 -- Genuinely unused method on the same class — proves dynamic-dispatch tracking
 -- doesn't blanket-suppress real unused methods.
 function Dispatched:UnusedDynamicMethod()

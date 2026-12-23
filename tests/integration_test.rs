@@ -1704,6 +1704,17 @@ fn keyof_indexed_access() {
 }
 
 #[test]
+fn keyof_variadic_crossfile() {
+    for lua_file in ["tests/keyof-variadic/defs.lua", "tests/keyof-variadic/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/keyof-variadic"),
+        });
+    }
+}
+
+#[test]
 fn document_highlight() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/document-highlight.lua",
@@ -9744,6 +9755,10 @@ fn test_unused_function_cross_file() {
     assert!(
         !unused_names.contains("Dispatched:DynamicMethod"),
         "Dispatched:DynamicMethod should not be flagged — referenced by a string literal passed to a keyof-constrained generic, got: {:?}", unused_names,
+    );
+    assert!(
+        !unused_names.contains("Dispatched:LaterDynamicMethod"),
+        "Dispatched:LaterDynamicMethod should not be flagged — named by a later argument of a variadic keyof generic, got: {:?}", unused_names,
     );
     // The sibling method never named anywhere IS still flagged — dynamic-dispatch
     // tracking doesn't blanket-suppress the whole class.

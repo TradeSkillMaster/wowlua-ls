@@ -1994,6 +1994,10 @@ impl<'a> Analysis<'a> {
         if let AnnotationType::NonNil(inner) = at {
             return self.resolve_annotation_type_mut_gen(inner, generics);
         }
+        // A bare name may be a variadic generic (`...M`).
+        if let AnnotationType::VarArgs(inner) = at && !matches!(**inner, AnnotationType::Simple(_)) {
+            return self.resolve_annotation_type_mut_gen(inner, generics);
+        }
         if let AnnotationType::TableLiteral(fields) = at {
             return Some(self.materialize_table_literal(fields, generics));
         }
@@ -2004,14 +2008,6 @@ impl<'a> Analysis<'a> {
                 0 => None, 1 => converted.into_iter().next(),
                 _ => Some(ValueType::Intersection(converted)),
             };
-        }
-        if let AnnotationType::IndexedAccess(base, _) = at {
-            // If the base is a generic, return TypeVariable as placeholder.
-            // Real resolution happens at call sites via generic substitution.
-            if generics.iter().any(|(g, _)| g == base) {
-                return Some(ValueType::TypeVariable(base.clone()));
-            }
-            return Some(ValueType::Any);
         }
         self.resolve_annotation_type_gen(at, generics)
     }

@@ -199,6 +199,41 @@ function CallMethod(obj, method, ...)
 end
 ```
 
+`T[K]` can be part of a larger type, such as `T[K]?`, `T[K][]` or `fun(): T[K]`. When the key isn't a string the LS can see (a variable holding any string), `T[K]` is `any`.
+
+#### Variadic keys {#variadic-keys}
+
+With `@param ... K`, a function takes any number of keys, and a variadic return `...T[K]` gives one value for each of them, in order:
+
+```lua
+---@class Row
+---@field itemString string
+---@field quantity number
+
+---@class Query<T>
+local Query = {}
+
+---@generic K: keyof T
+---@param ... K
+---@return ...T[K]
+function Query:GetMany(...) end
+
+---@generic K: keyof T
+---@param ... K
+---@return fun(): number, ...T[K]
+function Query:Iterator(...) end
+
+---@type Query<Row>
+local query
+
+local quantity, itemString = query:GetMany("quantity", "itemString") -- number, string
+for index, itemString in query:Iterator("itemString") do end         -- number, string
+
+query:GetMany("quantity", "bogus") -- generic-constraint-mismatch: "bogus" is not a field of Row
+```
+
+Each key is validated and completed like a single one. Parameters and returns can come before the variadic ones. Without a variadic return, `K` stands for any of the keys: `@return T[K]` is `number | string` for the call above.
+
 #### `keyof self`
 
 Inside a method, `keyof self` resolves to the field names of the call's receiver. This avoids declaring a separate generic for the receiver type when the only thing you need is its key set:

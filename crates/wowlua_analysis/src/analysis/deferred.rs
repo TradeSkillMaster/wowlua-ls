@@ -3275,7 +3275,7 @@ fn harvest_params_and_generics(
 /// Whether the type variable `name` appears anywhere in `ty`.
 fn mentions_type_variable(ty: &ValueType, name: &str) -> bool {
     match ty {
-        ValueType::TypeVariable(n) => n == name,
+        ValueType::TypeVariable(n) => crate::types::type_variable_mentions(n, name),
         ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| mentions_type_variable(m, name)),
         ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => mentions_type_variable(inner, name),
         ValueType::FunctionSig(shape) => shape.params.iter().any(|p| mentions_type_variable(&p.ty, name))
@@ -4587,6 +4587,16 @@ impl<'a> LiftGuard<'a> {
         self.budget = rest;
         true
     }
+
+    /// Whether the type variable `name`, or both sides of an indexed access, are
+    /// generics of the signature lifted.
+    fn names_type_vars(&self, name: &str) -> bool {
+        let declared = |name: &str| self.type_vars.iter().any(|v| v == name);
+        match crate::types::split_indexed_access(name) {
+            Some((base, key)) => declared(base) && (declared(key) || key.starts_with('"')),
+            None => declared(name),
+        }
+    }
 }
 
 /// Convert a `ValueType` produced by per-file analysis into external-index space
@@ -4854,7 +4864,7 @@ fn lift_local_type_to_ext_depth(
         }
         // Unbound type variables have no meaning in the caller's context, but for
         // the generics of the signature lifted.
-        ValueType::TypeVariable(name) if guard.type_vars.contains(name) => ty.clone(),
+        ValueType::TypeVariable(name) if guard.names_type_vars(name) => ty.clone(),
         ValueType::TypeVariable(_) => ValueType::Any,
         // Primitives, Any, Nil, Table(None), Function(None), FunctionSig, etc.
         other => other.clone(),

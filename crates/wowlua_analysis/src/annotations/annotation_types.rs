@@ -730,7 +730,15 @@ fn parse_overload_at(s: &str, nesting: &mut TypeDepth) -> Option<OverloadSig> {
     let returns = if let Some(ret_str) = after_paren.strip_prefix(':') {
         let ret_str = ret_str.trim();
         if ret_str.is_empty() { Vec::new() }
-        else { split_params(ret_str).iter().map(|r| parse_type_at(r.trim(), nesting)).collect() }
+        else {
+            split_params(ret_str).iter().map(|r| {
+                let r = r.trim();
+                match r.strip_suffix("...").filter(|ty| ty.ends_with(char::is_whitespace)) {
+                    Some(ty) => mark_variadic(parse_type_at(ty, nesting), "..."),
+                    None => parse_type_at(r, nesting),
+                }
+            }).collect()
+        }
     } else { Vec::new() };
 
     Some(OverloadSig { params, returns, is_vararg, is_return_only: false })
@@ -741,9 +749,20 @@ fn parse_tuple_positions(parts: &[&str], nesting: &mut TypeDepth) -> Vec<TuplePo
         let part = part.trim();
         if part.is_empty() { return None; }
         let type_text = extract_type_prefix(part);
-        let name = extract_trailing_ident(part[type_text.len()..].trim());
-        Some(TuplePosition { typ: parse_type_at(type_text, nesting), name })
+        let trailing = part[type_text.len()..].trim();
+        let name = extract_trailing_ident(trailing);
+        Some(TuplePosition { typ: mark_variadic(parse_type_at(type_text, nesting), trailing), name })
     }).collect()
+}
+
+/// `ty`, a return type, as a variadic one if a `...` begins what follows it: the
+/// LuaLS spelling `T ...` of `...T`.
+fn mark_variadic(ty: AnnotationType, trailing: &str) -> AnnotationType {
+    if trailing.starts_with("...") && !matches!(ty, AnnotationType::VarArgs(_)) {
+        AnnotationType::VarArgs(Box::new(ty))
+    } else {
+        ty
+    }
 }
 
 /// A single parsed `@return` value: `(type, optional name, optional description)`.
@@ -755,7 +774,7 @@ pub type ReturnEntry = (AnnotationType, Option<String>, Option<String>);
 /// entry). Returns `None` when the line is a *single* return — i.e. the first
 /// `<type> [name]` is not immediately followed by a top-level comma — so the
 /// caller falls back to `parse_return_line` for the richer single-return forms
-/// (parenthesized tuples, tuple-unions, vararg `T ...`, and `built`).
+/// (parenthesized tuples, tuple-unions, and `built`).
 ///
 /// The parse is left-to-right, matching LuaLS: after each `<type> [name]` the
 /// type list continues only when the very next non-space char is a comma.
@@ -772,16 +791,17 @@ pub fn parse_multi_return_line(s: &str) -> Option<Vec<ReturnEntry>> {
         let type_only = extract_type_prefix(rem);
         if type_only.trim().is_empty() { return None; }
         let after_type = rem[type_only.len()..].trim_start();
-        let (name, after_name) = split_leading_identifier(after_type);
+        let typ = mark_variadic(parse_type(type_only.trim()), after_type);
+        let (name, after_name) = split_leading_identifier(after_type.strip_prefix("...").unwrap_or(after_type).trim_start());
         let after_name = after_name.trim_start();
         if let Some(next) = after_name.strip_prefix(',') {
-            entries.push((parse_type(type_only.trim()), name, None));
+            entries.push((typ, name, None));
             rem = next.trim_start();
             continue;
         }
         // Final segment: trailing text after the optional name is the description.
         let desc = trailing_description(after_name);
-        entries.push((parse_type(type_only.trim()), name, desc));
+        entries.push((typ, name, desc));
         break;
     }
     if entries.len() >= 2 { Some(entries) } else { None }
@@ -1115,6 +1135,14 @@ pub fn extract_type_prefix(s: &str) -> &str {
                 }
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+                // `fun(): T ...` — the function's last return, spelled variadic as in a
+                // `@return` line.
+                if in_fun_ret
+                    && let Some(rest) = s.get(j..).and_then(|rest| rest.strip_prefix("..."))
+                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                {
+                    return &s[..j + 3];
+                }
                 // `fun(...) : R` — a space before the return colon keeps the return type.
                 let fun_return = in_fun_ret && before.ends_with(')') && bytes.get(j) == Some(&b':');
                 if !(fun_return || matches!(bytes.get(j), Some(b'|' | b'&'))) {
@@ -1253,6 +1281,22 @@ mod tests {
             let (ty, _, _) = parse_return_line(line, false);
             assert!(matches!(ty, AnnotationType::VarArgs(_)), "{line:?} -> {ty:?}");
         }
+        // Likewise in the other places a return list is written.
+        let variadic = |at: &AnnotationType| matches!(at, AnnotationType::VarArgs(inner) if format_annotation_type(inner) == "T[K]");
+        for line in ["number count, T[K] ...", "number, T[K] ... values", "number, ...T[K]"] {
+            let entries = parse_multi_return_line(line).unwrap();
+            assert!(entries.len() == 2 && variadic(&entries[1].0), "{line:?} -> {entries:?}");
+        }
+        for line in ["fun(): number, T[K] ...", "fun(): number, T[K] ... each row", "fun(): number, ...T[K] each row"] {
+            let (ty, _, _) = parse_return_line(line, false);
+            let AnnotationType::Fun(_, returns, _) = &ty else { panic!("{line:?} -> {ty:?}") };
+            assert!(returns.len() == 2 && variadic(&returns[1]), "{line:?} -> {ty:?}");
+        }
+        let AnnotationType::Parameterized(_, args) = parse_type("Iter<fun(): number, T[K] ...>") else { panic!() };
+        assert!(matches!(&args[0], AnnotationType::Fun(_, returns, _) if variadic(&returns[1])), "{args:?}");
+        let (ty, _, _) = parse_return_line("(true, T[K] ...) | (false, string)", false);
+        let AnnotationType::Union(cases) = &ty else { panic!("{ty:?}") };
+        assert!(matches!(&cases[0], AnnotationType::Tuple(positions, _) if variadic(&positions[1].typ)), "{ty:?}");
         // A plain `<type> <name>` return is unaffected (not variadic).
         let (ty, name, _) = parse_return_line("number spellID", false);
         assert!(!matches!(ty, AnnotationType::VarArgs(_)), "plain return wrongly variadic: {ty:?}");
@@ -1300,6 +1344,9 @@ mod tests {
             ("A &  B both", "A &  B"),
             ("fun(x: number):  string the text", "fun(x: number):  string"),
             ("fun(): string,  number both", "fun(): string,  number"),
+            ("fun(): string, number ... each", "fun(): string, number ..."),
+            ("fun(): string ...and so on", "fun(): string"),
+            ("fun(): string\u{3000}the text", "fun(): string"),
             // A bracketed return doesn't end the return list
             ("fun(q: string): string[], number rows and count", "fun(q: string): string[], number"),
             ("fun(): table<string, number>, number by name", "fun(): table<string, number>, number"),

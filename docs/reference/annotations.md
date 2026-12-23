@@ -9,7 +9,7 @@ Quick reference for every annotation wowlua-ls supports. For detailed usage and 
 | `@param name type` | Parameter type. `name?` for optional. | [Basic Annotations](/guide/basic-annotations) |
 | `@return type [name]` | Return type. Use multiple lines or one comma-separated line (`@return A, B`) for multi-return. | [Basic Annotations](/guide/basic-annotations) |
 | `@return (A, B) \| (C, D)` | Tuple-union return with correlated narrowing. | [Multi-Return](/guide/multi-return) |
-| `@return ...T` | Variadic return: fills remaining positions with T. | [Multi-Return](/guide/multi-return) |
+| `@return ...T` | Variadic return: fills remaining positions with T. `T ...` means the same. | [Multi-Return](/guide/multi-return) |
 | `@type type` | Variable type annotation. `@type A, B` types each target of a multi-target assignment (`local a, b = ...`) in order. | [Basic Annotations](/guide/basic-annotations) |
 | `@as type` | Inline expression type assertion (`--[[@as T]]`). | [Basic Annotations](/guide/basic-annotations) |
 | `@cast var [+\|-]type` | Change variable type: replace, add (`+`), remove (`-`). | [Basic Annotations](/guide/basic-annotations) |
@@ -351,7 +351,7 @@ The built-in WoW types the game resolves without regard to case are declared thi
 | `A \| B` | Union |
 | `A & B` | Intersection |
 | `T[]` | Array |
-| `T[K]` | Indexed access: field type of K on T |
+| `T[K]` | Indexed access: field type of K on T. A variadic return `...T[K]` with `@param ... K` gives [one value per key](/guide/generics#variadic-keys) |
 | `keyof T` | A string that is one of `T`'s field/method names (see below) |
 | `secret<T>` | A `T` that may be a [secret value](/guide/secrets) (retail); `T\|secret<T>` means the same. As a parameter type with a generic `T`, it binds `T` to the argument's type without its secrecy (`secretunwrap`) |
 | `[T1, T2]` | Tuple: fixed-shape table (`{ [1]: T1, [2]: T2 }`) |

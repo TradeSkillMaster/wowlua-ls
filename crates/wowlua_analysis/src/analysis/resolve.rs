@@ -1522,13 +1522,16 @@ impl<'a> Analysis<'a> {
 
     /// How many values the resolved call `call` returns when its callee ends in a
     /// `returns<F>` projection: the slots before the projection plus every value of
-    /// the `F` this call bound. The callee's `@return` list counts the projection as
-    /// one slot, so a function that only tail-calls it (`return run(f)`) would
-    /// otherwise keep just F's first value. `None` without such a projection
-    /// (`call_projected_function`).
+    /// the `F` this call bound. Likewise a value per key the call passes (`...T[K]`).
+    /// The callee's `@return` list counts either as one slot, so a function that only
+    /// tail-calls it (`return run(f)`) would otherwise keep just the first value.
+    /// `None` for a callee ending in neither.
     fn projected_call_arity(&self, call: ExprId, callee: FunctionIndex) -> Option<usize> {
-        let (slot, f_idx) = self.call_projected_function(call, callee)?;
-        Some(slot + self.declared_return_arity(f_idx))
+        if let Some((slot, f_idx)) = self.call_projected_function(call, callee) {
+            return Some(slot + self.declared_return_arity(f_idx));
+        }
+        let keys = self.ir.call_resolutions.get(&call)?.key_arguments.as_ref()?;
+        self.ir.keyed_call_arity(self.func(callee), keys)
     }
 
     /// `callee`'s return-only overloads as the call `call` returns them, for a
@@ -1536,16 +1539,19 @@ impl<'a> Analysis<'a> {
     /// bound are substituted, and a case ending in the trailing `returns<F>` — its
     /// placeholder slot reads `any` — ends instead in every value of the function
     /// bound to `F`: `pcall(f)`'s `(true, returns<F>) | (false, string)` gives
-    /// `(true, <f's returns>) | (false, string)`.
+    /// `(true, <f's returns>) | (false, string)`. One ending in a value per key ends in
+    /// the call's (`call_cases`).
     fn call_site_return_overloads(&mut self, call: ExprId, callee: FunctionIndex) -> Vec<ResolvedOverload> {
         let mut overloads: Vec<ResolvedOverload> = self.func(callee).overloads.iter()
             .filter(|o| o.is_return_only)
             .cloned()
             .collect();
         if overloads.is_empty() { return overloads; }
-        let subs: HashMap<String, ValueType> = self.ir.call_resolutions.get(&call)
-            .map(|cr| cr.generic_subs.iter().map(|(generic, bound, _)| (generic.clone(), bound.clone())).collect())
-            .unwrap_or_default();
+        let resolution = self.ir.call_resolutions.get(&call);
+        let subs: HashMap<String, ValueType> = resolution.map(CallResolution::generic_bindings).unwrap_or_default();
+        if let Some(keys) = resolution.and_then(|cr| cr.key_arguments.clone()) {
+            return self.call_cases(callee, Some(&keys), &subs);
+        }
         let projected = self.call_projected_function(call, callee).and_then(|(slot, f_idx)| {
             let f = self.func(f_idx);
             let f_returns = if f.return_annotations.is_empty() {
@@ -2420,10 +2426,21 @@ impl<'a> Analysis<'a> {
             // overloads (the coarse external overloads are `any`). A no-op for
             // non-deferred functions and already-warm slots.
             self.ir.ensure_overlay(func_idx);
-            let overloads: Vec<_> = self.func(func_idx).overloads.iter()
-                .filter(|o| o.is_return_only)
-                .cloned()
-                .collect();
+            // With a value per key, the cases are the call's own.
+            let keyed = self.find_call_resolution_from_inner(inner, func_expr)
+                .and_then(|cr| Some((cr.key_arguments.clone()?, cr.generic_bindings())));
+            let overloads: Vec<_> = if let Some((keys, subs)) = &keyed {
+                let (cases, waits) = self.noting_indexed_waits(|this| this.call_cases(func_idx, Some(keys), subs));
+                if waits {
+                    return None;
+                }
+                cases
+            } else {
+                self.func(func_idx).overloads.iter()
+                    .filter(|o| o.is_return_only)
+                    .cloned()
+                    .collect()
+            };
             if !overloads.is_empty() {
                 // Filter overloads compatible with all narrowed siblings.
                 // `return_type_at` honors `has_vararg_tail` — positions past
@@ -2479,8 +2496,13 @@ impl<'a> Analysis<'a> {
                         // argument types (cached during resolve_function_call).
                         // Try the func_expr cache first, then fall back to
                         // tracing the inner SymbolRef → FunctionCall → CallResolution.
-                        let subs = self.call_site_generic_subs.get(&func_expr).cloned()
-                            .or_else(|| self.find_generic_subs_from_inner(inner, func_expr));
+                        let subs = if keyed.is_some() {
+                            None
+                        } else {
+                            self.call_site_generic_subs.get(&func_expr).cloned().or_else(|| {
+                                self.find_call_resolution_from_inner(inner, func_expr).map(CallResolution::generic_bindings)
+                            })
+                        };
                         if let Some(ref subs) = subs {
                             types = types.into_iter()
                                 .map(|t| self.substitute_generics_deep(&t, subs))
@@ -2721,9 +2743,9 @@ impl<'a> Analysis<'a> {
         false
     }
 
-    /// Find generic substitution bindings by tracing from an OverloadNarrow's
+    /// Find a call's generic bindings by tracing from an OverloadNarrow's
     /// inner SymbolRef back to its FunctionCall type_source, then looking up
-    /// the CallResolution's generic_subs. This handles the case where each
+    /// its CallResolution. This handles the case where each
     /// multi-return slot has its own FunctionCall ExprId, so the
     /// `call_site_generic_subs` cache keyed by func_expr may not contain the
     /// right entry.
@@ -2739,7 +2761,7 @@ impl<'a> Analysis<'a> {
     /// `returns<deser>` from a later `pcall(deser, ..)`). Matching the sibling
     /// FunctionCall whose callee is exactly this call's `func_expr` selects the
     /// correct binding.
-    fn find_generic_subs_from_inner(&self, inner: ExprId, func_expr: ExprId) -> Option<HashMap<String, ValueType>> {
+    fn find_call_resolution_from_inner(&self, inner: ExprId, func_expr: ExprId) -> Option<&CallResolution> {
         // inner is a SymbolRef(sym, ver) — get its symbol's type_source
         let (sym_idx, _ver) = match self.expr(inner) {
             Expr::SymbolRef(si, v) => (*si, *v),
@@ -2754,13 +2776,8 @@ impl<'a> Analysis<'a> {
         } else {
             vec![sym_idx]
         };
-        let subs_at = |ts: ExprId| -> Option<HashMap<String, ValueType>> {
-            let cr = self.ir.call_resolutions.get(&ts)?;
-            let subs: HashMap<String, ValueType> = cr.generic_subs.iter()
-                .map(|(name, bound_type, _)| (name.clone(), bound_type.clone()))
-                .collect();
-            (!subs.is_empty()).then_some(subs)
-        };
+        let resolution_at = |ts: ExprId| self.ir.call_resolutions.get(&ts)
+            .filter(|cr| !cr.generic_subs.is_empty() || cr.key_arguments.is_some());
         // First pass: the sibling FunctionCall whose callee matches this
         // OverloadNarrow's `func_expr` is *this* call — its binding is the only
         // correct one. If found, commit to it (return None when its subs aren't
@@ -2773,8 +2790,8 @@ impl<'a> Analysis<'a> {
                 let Expr::FunctionCall { func, .. } = self.ir.expr(ts) else { continue };
                 if *func != func_expr { continue; }
                 found_matching_call = true;
-                if let Some(subs) = subs_at(ts) {
-                    return Some(subs);
+                if let Some(resolution) = resolution_at(ts) {
+                    return Some(resolution);
                 }
             }
         }
@@ -2790,8 +2807,8 @@ impl<'a> Analysis<'a> {
             for v in self.ir.symbols[candidate.val()].versions.iter().rev() {
                 let Some(ts) = v.type_source else { continue };
                 if !matches!(self.ir.expr(ts), Expr::FunctionCall { .. }) { continue; }
-                if let Some(subs) = subs_at(ts) {
-                    return Some(subs);
+                if let Some(resolution) = resolution_at(ts) {
+                    return Some(resolution);
                 }
             }
         }
@@ -5497,7 +5514,7 @@ impl<'a> Analysis<'a> {
 
     /// What a read of `field` through a receiver of type `table_type` resolves to
     /// (`resolve_field_access`).
-    fn resolve_field_of(&mut self, table_type: ValueType, field: &str) -> Option<ValueType> {
+    pub(super) fn resolve_field_of(&mut self, table_type: ValueType, field: &str) -> Option<ValueType> {
         // Field access on any yields any
         if matches!(table_type, ValueType::Any) { return Some(ValueType::Any); }
         // Unwrap opaque aliases — field access works on the inner type

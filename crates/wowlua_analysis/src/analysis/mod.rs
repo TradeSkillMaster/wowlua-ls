@@ -3,6 +3,7 @@ pub mod build_ir;
 pub mod lower_expression;
 pub mod narrowing;
 pub mod guard_functions;
+pub mod indexed_access;
 pub mod secret_narrowing;
 pub mod secret_context;
 pub mod resolve;
@@ -1732,7 +1733,11 @@ impl Ir {
     /// carries, not free generics.
     fn type_contains_type_variable_deep_inner(&self, vt: &ValueType, visited: &mut HashSet<TableIndex>, bound: &[String]) -> bool {
         match vt {
-            ValueType::TypeVariable(name) => !bound.contains(name),
+            // `T[K]` by its base: what `K` stands for, a call binds.
+            ValueType::TypeVariable(name) => {
+                let name = crate::types::split_indexed_access(name).map_or(name.as_str(), |(base, _)| base);
+                !bound.iter().any(|b| b == name)
+            }
             ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(t, visited, bound))),
             ValueType::Table(Some(idx)) => {
                 if !visited.insert(*idx) { return false; }
@@ -5210,10 +5215,13 @@ pub struct Analysis<'a> {
     /// into its argument still to type it (`Analysis::awaits_elements`): the call waits.
     binding_awaits_elements: bool,
     /// The calls that waited on a variadic generic's argument with no type yet
-    /// (`Mixin(f, M)` before `M` resolves): the fixpoint and the deferred field
+    /// (`Mixin(f, M)` before `M` resolves), or on the field a `T[K]` they return
+    /// names (`indexed_access_waits`): the fixpoint and the deferred field
     /// writes go first, then they resolve again with `variadic_settled`, giving
     /// what never resolved `any`.
     variadic_waiting_calls: HashSet<ExprId>,
+    /// Set by `indexed_access_type` when the type it gave isn't final.
+    indexed_access_waits: bool,
     /// Set after the deferred field writes: a variadic generic's argument still
     /// untyped is `any` (`Mixin(f, mixin)` → `Frame & any`) rather than waiting.
     variadic_settled: bool,
@@ -5611,6 +5619,7 @@ impl<'a> Analysis<'a> {
             own_elements: HashSet::default(),
             binding_awaits_elements: false,
             variadic_waiting_calls: HashSet::default(),
+            indexed_access_waits: false,
             variadic_settled: false,
             deferred_class_eq_narrowings: Vec::new(),
             deferred_event_narrowings: Vec::new(),

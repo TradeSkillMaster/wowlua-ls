@@ -2164,11 +2164,11 @@ pub fn resolve_annotation_type(
             resolve_annotation_type(inner, generics, classes, aliases)
         }
         AnnotationType::Tuple(..) => None,
-        AnnotationType::IndexedAccess(base, _key) => {
+        AnnotationType::IndexedAccess(base, key) => {
             // If the base is a generic, return TypeVariable; otherwise Any placeholder.
-            // Real resolution happens at call sites in resolve_call.rs.
+            // Real resolution happens at call sites (`Analysis::indexed_access_type`).
             if generics.iter().any(|(g, _)| g == base) {
-                Some(ValueType::TypeVariable(base.clone()))
+                Some(ValueType::indexed_access(base, &super::format_annotation_type(key)))
             } else {
                 Some(ValueType::Any)
             }

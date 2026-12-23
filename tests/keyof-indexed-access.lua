@@ -231,10 +231,10 @@ lookup(reg, "invalid")
 
 ---@type Config
 local cfg2 = {}
--- Variable key — keyof constraint doesn't fire (can't validate at analysis time)
+-- Variable key — neither the constraint nor the field it names is known at analysis time
 local key = "name"
 local r = getField(cfg2, key)
---    ^ hover: (local) r: Config
+--    ^ hover: (local) r: any
 
 -- ═══════════════════════════════════════════════════════════════════════════════
 -- Deep inheritance chain (grandparent fields)
@@ -526,3 +526,357 @@ end
 
 -- Suppress the unused-local hint for the bad-annotation example.
 local _ = looseDispatch
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- T[K] inside another type
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+---@class Rows<T>
+local Rows = {}
+
+---@generic K: keyof T
+---@param column K
+---@return T[K]? first
+---@return T[K][] all
+function Rows:Column(column) return nil, {} end
+
+---@generic K: keyof T
+---@param column K
+---@return fun(): number, T[K]
+function Rows:Values(column) return function() return 1, nil end end
+
+---@generic K: keyof T
+---@param column K
+---@param value T[K]
+---@param callback? fun(value: T[K])
+function Rows:Where(column, value, callback) return self, column, value, callback end
+
+---@type Rows<Config>
+local rows = {}
+local firstValue, allValues = rows:Column("value")
+--    ^ hover: (local) firstValue: number?
+_ = allValues
+--  ^ hover: (local) allValues: number[]
+for _, v2 in rows:Values("value") do
+    _ = v2
+    --  ^ hover: (local) v2: number
+end
+rows:Where("value", 5, function(value) _ = value end)
+--                              ^ hover: (param) value: number
+rows:Where("value", "five")
+--                  ^ diag: type-mismatch
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- Variadic keys: `@param ... K` gives `...T[K]` one value per key
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+---@generic K: keyof T
+---@param ... K
+---@return ...T[K]
+function Rows:Get(...) return ... end
+
+local g1, g2, g3 = rows:Get("value", "name")
+--    ^ hover: (local) g1: number
+_ = g2
+--  ^ hover: (local) g2: string
+_ = g3
+--  ^ hover: (local) g3: nil
+local g4 = rows:Get("value", "name")
+--    ^ hover: (local) g4: number
+_ = rows:Get()
+rows:Get("value", "bogus", "name", "")
+--                 ^ diag: generic-constraint-mismatch
+--                                  ^ comp: enabled, name, value  diag: generic-constraint-mismatch
+
+-- A key only known to be one of several gives either's type, one not known `any`
+---@type "name"|"enabled"
+local either = "name"
+local v3, v4, v5 = rows:Get(either, key, "value")
+--    ^ hover: (local) v3: string | boolean
+_ = v4
+--  ^ hover: (local) v4: any
+_ = v5
+--  ^ hover: (local) v5: number
+
+-- The last argument may pass on more keys, or none
+---@param ... string
+local function forward(...)
+    local f1, f2, f3 = rows:Get("value", ...)
+    --    ^ hover: (local) f1: number
+    _ = f2
+    --  ^ hover: (local) f2: any
+    _ = f3
+    --  ^ hover: (local) f3: any
+end
+forward()
+
+-- A named parameter may take the first key
+---@generic K: keyof T
+---@param column K
+---@param ... K
+---@return T[K], ...T[K]
+function Rows:GetSome(column, ...) return column, ... end
+local s1, s2, s3 = rows:GetSome("value", "name", "enabled")
+--    ^ hover: (local) s1: number
+_ = s2
+--  ^ hover: (local) s2: string
+_ = s3
+--  ^ hover: (local) s3: boolean
+
+-- Returns that aren't one per key: `K` is any of the keys passed, or the only one
+---@generic K: keyof T
+---@param ... K
+---@return T[K]
+function Rows:GetAny(...) return (...) end
+local a1 = rows:GetAny("value", "name")
+--    ^ hover: (local) a1: number | string
+---@generic K: keyof T
+---@param column K
+---@return ...T[K]
+function Rows:GetAll(column) return column end
+local b1, b2 = rows:GetAll("value")
+--    ^ hover: (local) b1: number
+_ = b2
+--  ^ hover: (local) b2: number
+
+-- One value per key in one of the cases a call returns
+---@generic K: keyof T
+---@param ... K
+---@return (true, ...T[K]) | (false, string)
+function Rows:TryGet(...) return true, ... end
+local ok2, c1, c2, c3 = rows:TryGet("value", "enabled")
+if ok2 then
+    _ = c1
+    --  ^ hover: (local) c1: number
+    _ = c2
+    --  ^ hover: (local) c2: boolean
+    _ = c3
+    --  ^ hover: (local) c3: nil
+else
+    _ = c1
+    --  ^ hover: (local) c1: string
+end
+
+-- An unannotated function returning them all
+local function both() return rows:Get("value", "name") end
+local e1, e2 = both()
+--    ^ hover: (local) e1: number
+_ = e2
+--  ^ hover: (local) e2: string
+
+-- Fields only the class's code writes
+---@class Holder
+local Holder = {}
+function Holder:Init()
+    self.part = {}
+    self.part.size = 5
+    self.part.label = "x"
+end
+---@generic T, K: keyof T
+---@param obj T
+---@param ... K
+---@return ...T[K]
+local function pick(obj, ...) return obj, ... end
+function Holder:Use()
+    local size, label = pick(self.part, "size", "label")
+    --    ^ hover: (local) size: number
+    _ = label
+    --  ^ hover: (local) label: string
+    _ = getField(self.part, "size")
+    local lone = getField(self.part, "label")
+    --    ^ hover: (local) lone: string
+end
+
+-- Each key is a reference to the field or method it names
+---@class Handlers
+local Handlers = {}
+function Handlers:OnShow() end
+function Handlers:OnHide() end
+---@generic K: keyof self
+---@param ... K
+function Handlers:Run(...) return ... end
+Handlers:OnHide()
+--       ^ refs: 694:19, 698:10, 700:25
+Handlers:Run("OnShow", "OnHide", "OnClose")
+--                                ^ diag: generic-constraint-mismatch
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- Variadic keys: optional first key, tuple-union cases, fields as a read types them
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+-- An optional named parameter takes the first key too
+---@generic K: keyof T
+---@param column? K
+---@param ... K
+---@return ...T[K]
+function Rows:GetOptional(column, ...) return column, ... end
+local o1, o2, o3 = rows:GetOptional("value", "name")
+--    ^ hover: (local) o1: number
+_ = o2
+--  ^ hover: (local) o2: string
+_ = o3
+--  ^ hover: (local) o3: nil
+rows:GetOptional("bogus", "name")
+--                ^ diag: generic-constraint-mismatch
+
+-- Before the check, a slot is what each case gives there
+local ok3, h1, h2, h3 = rows:TryGet("value", "enabled")
+_ = h1
+--  ^ hover: (local) h1: number | string
+_ = h2
+--  ^ hover: (local) h2: boolean?
+_ = h3
+--  ^ hover: (local) h3: nil
+local ok4, noKeys = rows:TryGet()
+_ = noKeys
+--  ^ hover: (local) noKeys: string?
+
+-- The other case may be the longer one
+---@generic K: keyof T
+---@param ... K
+---@return (true, ...T[K]) | (false, string, number)
+function Rows:TryLong(...) return true, ... end
+local ok5, i1, i2, i3 = rows:TryLong("value", "enabled", "name")
+_ = i1
+--  ^ hover: (local) i1: number | string
+_ = i2
+--  ^ hover: (local) i2: number | boolean
+_ = i3
+--  ^ hover: (local) i3: string?
+if ok5 then
+    _ = i1
+    --  ^ hover: (local) i1: number
+    _ = i2
+    --  ^ hover: (local) i2: boolean
+    _ = i3
+    --  ^ hover: (local) i3: string
+else
+    _ = i2
+    --  ^ hover: (local) i2: number
+    _ = i3
+    --  ^ hover: (local) i3: nil
+end
+
+-- A fixed return taking a key first, and a slot past the last key
+---@generic K: keyof T
+---@param ... K
+---@return (true, T[K], ...T[K]) | (false, string, number)
+function Rows:TryFixed(...) return true, ... end
+local ok6, j1, j2 = rows:TryFixed("enabled")
+_ = j1
+--  ^ hover: (local) j1: string | boolean
+_ = j2
+--  ^ hover: (local) j2: number?
+if ok6 then
+    _ = j1
+    --  ^ hover: (local) j1: boolean
+    _ = j2
+    --  ^ hover: (local) j2: nil
+end
+
+-- Likewise for a plain variadic case
+---@return (true, ...number) | (false, string, string)
+local function tryNumbers() return false, "", "" end
+local ok7, l1, l2, l3 = tryNumbers()
+_ = l2
+--  ^ hover: (local) l2: number | string
+_ = l3
+--  ^ hover: (local) l3: number?
+
+-- One list per key
+---@generic K: keyof T
+---@param ... K
+---@return ...T[K][]
+function Rows:Lists(...) return ... end
+local names, values, noList = rows:Lists("name", "value")
+--    ^ hover: (local) names: string[]
+_ = values
+--  ^ hover: (local) values: number[]
+_ = noList
+--  ^ hover: (local) noList: nil
+
+-- An unannotated function returning the call's values keeps the cases
+local function tryBoth() return rows:TryGet("value", "name") end
+local ok8, m1, m2, m3 = tryBoth()
+if ok8 then
+    _ = m1
+    --  ^ hover: (local) m1: number
+    _ = m2
+    --  ^ hover: (local) m2: string
+    _ = m3
+    --  ^ hover: (local) m3: nil
+end
+
+-- A field written more than once is what any of the writes gives it
+local state = { unit = nil, level = 1 }
+state.unit = "player"
+local readUnit, unit, level = state.unit, pick(state, "unit", "level")
+--    ^ hover: (local) readUnit: string
+_ = unit
+--  ^ hover: (local) unit: string
+_ = level
+--  ^ hover: (local) level: number
+
+-- Fields the deferred writes add, whatever the order of the keys or what the
+-- others are set to, in a returned function and a class's type argument
+---@generic T
+---@param value T
+---@return T
+local function identity(value) return value end
+---@generic T, K: keyof T
+---@param obj T
+---@param ... K
+---@return fun(): ...T[K]
+local function iterate(obj, ...) return function() return obj end end
+---@generic T, K: keyof T
+---@param obj T
+---@param field K
+---@return Rows<{ inner: T[K] }>
+local function boxed(obj, field) return obj end
+---@generic T, K: keyof T
+---@param obj T
+---@param ... K
+---@return (true, ...T[K]) | (false, number)
+local function tryPick(obj, ...) return true, obj, ... end
+---@class LateFields
+local LateFields = {}
+function LateFields:Init()
+    self.part = { size = identity(5) }
+    self.part.label = "x"
+end
+function LateFields:Use()
+    local forwards = iterate(self.part, "label", "size")
+    --    ^ hover: (local) function forwards()\n  -> string, number
+    local backwards = iterate(self.part, "size", "label")
+    --    ^ hover: (local) function backwards()\n  -> number, string
+    local inner = boxed(self.part, "label"):Get("inner")
+    --    ^ hover: (local) inner: string
+    local ok9, late = tryPick(self.part, "label")
+    _ = late
+    --  ^ hover: (local) late: string | number
+    if ok9 then
+        _ = late
+        --  ^ hover: (local) late: string
+    end
+end
+
+-- A written-out key may be an alias with type parameters
+---@alias NameOr<X> "name"|X
+---@generic T
+---@param obj T
+---@return T[NameOr<"value">]
+local function nameOrValue(obj) return obj end
+local nv = nameOrValue(cfg)
+--    ^ hover: (local) nv: string | number
+
+-- A key passed to a call assigned to several variables is one reference
+---@class Columns
+---@field first number
+---@field second string
+---@type Rows<Columns>
+local columns = {}
+local p1, p2, p3 = columns:Get("first", "second", "first")
+---@type Columns
+local columnsRow
+_ = columnsRow.first
+--             ^ refs: 874:11, 878:33, 878:52, 881:16

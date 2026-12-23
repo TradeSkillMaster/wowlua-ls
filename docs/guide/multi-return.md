@@ -75,7 +75,9 @@ local uuid, a, b, c = getStuff()
 -- uuid: number, a: any, b: any, c: any
 ```
 
-`...T` also works inside tuple-union cases, as in the [mismatched arity](#mismatched-arity) example above.
+`T ...` means the same as `...T`. Both also work inside tuple-union cases, as in the [mismatched arity](#mismatched-arity) example above, and as the last return of a `fun(...)` type.
+
+A function that returns one field per key it is given can type each of them: see [variadic keys](/guide/generics#variadic-keys).
 
 ## Number-literal cases
 

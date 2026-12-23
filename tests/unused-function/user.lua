@@ -54,6 +54,7 @@ p:Execute()
 local disp = Dispatcher
 local dInstance = Dispatched
 disp:CallMethod(dInstance, "DynamicMethod")
+disp:CallMethods(dInstance, "DynamicMethod", "LaterDynamicMethod")
 
 -- Register-by-name event handler defined and registered in the SAME file: the
 -- string "OnThing" passed to a `keyof T` parameter names HandlerHost.OnThing, so

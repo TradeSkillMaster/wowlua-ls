@@ -5502,6 +5502,10 @@ impl PreResolvedGlobals {
                 return Some(ValueType::Table(Some(table_idx)));
             }
             AnnotationType::NonNil(inner) => return Self::resolve_annotation_gen(inner, generics, ctx),
+            // A bare name may be a variadic generic (`...M`).
+            AnnotationType::VarArgs(inner) if !matches!(**inner, AnnotationType::Simple(_)) => {
+                return Self::resolve_annotation_gen(inner, generics, ctx);
+            }
             AnnotationType::Union(parts) => {
                 let drop_projections = crate::annotations::union_drops_projections(parts, generics);
                 let considered: Vec<&AnnotationType> = parts.iter()

@@ -268,7 +268,9 @@ pub enum ValueType {
     Table(Option<TableIndex>),
     Union(Vec<ValueType>),
     Intersection(Vec<ValueType>),  // T & U — has all properties of every member
-    TypeVariable(String), // Generic type parameter (e.g. "T")
+    /// Generic type parameter (`T`), a variadic one (`...M`), or an indexed access
+    /// of one (`T[K]`, [`ValueType::indexed_access`]), by its spelling.
+    TypeVariable(String),
     Userdata,
     Thread,
     /// Nominally distinct alias: `@alias (opaque) PlayerID number`.
@@ -376,6 +378,20 @@ impl ElementsByKey {
         };
         held(kinds).or_else(|| (kinds == KeyKinds::LIST).then(|| held(KeyKinds::NUMBER)).flatten())
     }
+}
+
+/// The base and key of the type variable `name` when it is an indexed access
+/// (`T[K]`, [`ValueType::indexed_access`]).
+pub fn split_indexed_access(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(']')?.split_once('[')
+}
+
+/// Whether the type variable `name` is the generic `generic` or an indexed access
+/// naming it as its base or in its key.
+pub fn type_variable_mentions(name: &str, generic: &str) -> bool {
+    name == generic || split_indexed_access(name).is_some_and(|(base, key)| {
+        base == generic || key.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == generic)
+    })
 }
 
 /// Inline anonymous table type carried by [`ValueType::TableShape`]. Minimal by
@@ -1089,10 +1105,17 @@ impl ValueType {
         }
     }
 
+    /// The type of `base[key]` where `base` is a generic, until a call binds the
+    /// generics it names: a type variable of its own, spelled as the annotation, so
+    /// it is neither `base` nor bound as it.
+    pub fn indexed_access(base: &str, key: &str) -> ValueType {
+        ValueType::TypeVariable(format!("{base}[{key}]"))
+    }
+
     /// [`Self::contains_type_variable`] for the type variable `name` alone.
     pub fn mentions_type_variable(&self, name: &str) -> bool {
         match self {
-            ValueType::TypeVariable(n) => n == name,
+            ValueType::TypeVariable(n) => type_variable_mentions(n, name),
             ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(|t| t.mentions_type_variable(name)),
             ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.mentions_type_variable(name),
             _ => false,
@@ -2104,11 +2127,28 @@ pub struct InjectFieldCheck {
 
 pub type GenericBinding = (String, ValueType, Option<(u32, u32)>);
 
+/// The arguments a call passes for the generic `K` of a `---@param ... K` whose
+/// constraint is a `keyof`. Each names a field, and a variadic return over `K`
+/// (`...T[K]`) gives one value for each of them, in order.
+#[derive(Debug, Clone)]
+pub struct KeyArguments {
+    /// `K`.
+    pub generic: String,
+    /// The type of each key, with the position of the argument passing it.
+    pub keys: Vec<(usize, ValueType)>,
+    /// The last argument passes on a number of values the call doesn't show (`...`,
+    /// another call), so there may be more keys, of any type.
+    pub open: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CallResolution {
     pub func_idx: FunctionIndex,
     pub expected_args: Vec<ResolvedCallArg>,
+    /// What the call binds each generic to, and the argument binding it. A generic
+    /// `key_arguments` binds has an entry for each of its keys.
     pub generic_subs: Vec<GenericBinding>,
+    pub key_arguments: Option<KeyArguments>,
     pub projected_f_idx: Option<FunctionIndex>,
     /// For method calls on a parameterized receiver, the substitution of the
     /// receiver class's type params to concrete types (e.g. `{T: boolean}`).
@@ -2129,6 +2169,20 @@ pub struct CallResolution {
 }
 
 impl CallResolution {
+    /// What the call binds each generic to: one several arguments bind, to any of
+    /// theirs.
+    pub fn generic_bindings(&self) -> crate::collections::HashMap<String, ValueType> {
+        let mut bindings = crate::collections::HashMap::default();
+        for (name, bound, _) in &self.generic_subs {
+            let bound = match bindings.remove(name) {
+                Some(other) => ValueType::make_union(vec![other, bound.clone()]),
+                None => bound.clone(),
+            };
+            bindings.insert(name.clone(), bound);
+        }
+        bindings
+    }
+
     /// Resolve the table whose fields define the valid keys for a `keyof X`
     /// generic constraint at this call site:
     /// - `keyof self` returns `receiver_table_idx` (populated for method calls only)

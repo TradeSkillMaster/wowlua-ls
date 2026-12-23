@@ -372,132 +372,8 @@ fn resolve_expr_type_uncleared(
             if let Some(bound) = ir.bound_field_reads.get(&expr_id) {
                 return Some(bound.clone());
             }
-            let table = *table;
-            let field = field.clone();
-            let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, table, visited, depth + 1)?;
-            // A field of `any` is `any`, as in the fixpoint's `resolve_field_access`
-            // (which never caches `any`).
-            if matches!(table_type, ValueType::Any) {
-                return Some(ValueType::Any);
-            }
-            let table_type = table_type.into_strip_opaque();
-            // Inline `TableShape` members (cross-file carriers) declare fields by
-            // value, as in the fixpoint's `resolve_field_access`.
-            let mut field_types: Vec<ValueType> = Vec::new();
-            table_type.collect_shape_field_types(&field, &mut field_types);
-            // The object's own field, as in `resolve_field_of`.
-            let own_member = ir.own_instance_member(&table_type, &field);
-            let table_indices: Vec<TableIndex> = match &table_type {
-                _ if own_member.is_some() => own_member.into_iter().collect(),
-                ValueType::Table(Some(idx)) => vec![*idx],
-                ValueType::Intersection(types) => types.iter().filter_map(|t| match t {
-                    ValueType::Table(Some(idx)) => Some(*idx),
-                    _ => None,
-                }).collect(),
-                ValueType::Union(types) => types.iter().flat_map(|t| match t {
-                    ValueType::Table(Some(idx)) => vec![*idx],
-                    ValueType::Intersection(itypes) => itypes.iter().filter_map(|it| match it {
-                        ValueType::Table(Some(idx)) => Some(*idx),
-                        _ => None,
-                    }).collect(),
-                    _ => vec![],
-                }).collect(),
-                _ if !field_types.is_empty() => Vec::new(),
-                _ => return None,
-            };
-            let table_indices = ir.without_shadowed_instances(table_indices, &field, false);
-            // Try each table in the union for the field, including parent classes
-            for &idx in &table_indices {
-                if let Some(fi) = ir.get_field(idx, &field) {
-                    let primary = fi.expr;
-                    let extras: Vec<ExprId> = fi.extra_exprs.clone();
-                    let annotation = fi.annotation.clone();
-                    if matches!(annotation, Some(ValueType::Any)) {
-                        // An `Any` field annotation is a placeholder (scan-injected
-                        // existence-only self-field, or an `Any` inherited from a
-                        // parent class) — resolve the field's own assignment exprs
-                        // instead, so completion/hover match the diagnostics engine.
-                        // Shares refine_any_field_exprs (live visited/depth here) with
-                        // refine_any_field_type; see there for the exact keep-`Any` rule.
-                        refine_any_field_exprs(ir, resolved_expr_cache, fi, &mut field_types, visited, depth);
-                    } else if let Some(ann) = annotation {
-                        let chosen = enrich_class_field_from_local(
-                            ir, resolved_expr_cache, fi, &ann, visited, depth,
-                        ).unwrap_or(ann);
-                        if !field_types.contains(&chosen) {
-                            field_types.push(chosen);
-                        }
-                    } else {
-                        // Skip a primary only initializing the field (`nil`, `{}`) when
-                        // there are reassignments (`Analysis::initializer_primary`).
-                        let nil_primary = !extras.is_empty() && {
-                            let primary_ty = resolve_expr_type_impl(ir, resolved_expr_cache, primary, visited, depth + 1);
-                            matches!(primary_ty, Some(ValueType::Nil))
-                                || (ir.empty_table_initializer(primary, primary_ty.as_ref())
-                                    && extras.iter().any(|&e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1).is_some_and(|ty| ir.is_typed_table_type(&ty))))
-                        };
-                        // Its own `visited`: what choosing the writes resolves, the loop
-                        // below resolves again.
-                        let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
-                        let mut has_unresolvable = false;
-                        for eid in all_exprs {
-                            if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, eid, visited, depth + 1) {
-                                if !field_types.contains(&vt) {
-                                    field_types.push(vt);
-                                }
-                            } else {
-                                has_unresolvable = true;
-                            }
-                        }
-                        // If the primary was a nil placeholder (skipped) and
-                        // any reassignment couldn't be resolved, the field
-                        // could hold any type — widen to Any.
-                        if has_unresolvable && skip_primary
-                            && !field_types.contains(&ValueType::Any)
-                        {
-                            field_types.push(ValueType::Any);
-                        }
-                    }
-                    // If own field resolved only to Table(None) placeholders and the
-                    // table is a class, fall through to parent class check for a better type.
-                    // (Mirrors the same guard in resolve.rs FieldAccess and
-                    // queries.rs resolve_field_or_g_env.)
-                    if !field_types.is_empty()
-                        && (!field_types.iter().all(|vt| matches!(vt, ValueType::Table(None)))
-                            || ir.table(idx).class_name.is_none())
-                    {
-                        continue;
-                    }
-                }
-                // Check parent classes
-                for &parent_idx in &ir.table(idx).parent_classes {
-                    if let Some(fi) = ir.get_field(parent_idx, &field) {
-                        if let Some(ref ann) = fi.annotation {
-                            if !matches!(ann, ValueType::Any | ValueType::Table(None))
-                                && !field_types.contains(ann) {
-                                field_types.push(ann.clone());
-                            }
-                        } else {
-                            let expr = fi.expr;
-                            if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, expr, visited, depth + 1)
-                                && !matches!(vt, ValueType::Any | ValueType::Table(None))
-                                && !field_types.contains(&vt) {
-                                    field_types.push(vt);
-                                }
-                        }
-                        break;
-                    }
-                }
-            }
-            if field_types.is_empty() {
-                return ir.explicit_map_value_type(&table_indices);
-            }
-            // An intersection narrows across members, as in `resolve_field_access`.
-            if matches!(table_type, ValueType::Intersection(_)) {
-                ir.narrow_intersection_field_types(&mut field_types);
-                ir.narrow_intersection_field_classes(&mut field_types);
-            }
-            Some(ValueType::make_union(field_types))
+            let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, *table, visited, depth + 1)?;
+            resolve_field_type_of(ir, resolved_expr_cache, table_type, field, visited, depth)
         }
         Expr::FunctionCall { func, ret_index, .. } => {
             let func = *func;
@@ -626,6 +502,141 @@ fn resolve_expr_type_uncleared(
         }
         _ => None,
     }
+}
+
+/// The type a read of `field` of a value of type `table_type` has
+/// (`Analysis::resolve_field_of`).
+fn resolve_field_type_of(
+    ir: &Ir,
+    resolved_expr_cache: &[Option<ValueType>],
+    table_type: ValueType,
+    field: &str,
+    visited: &mut HashSet<ExprId>,
+    depth: usize,
+) -> Option<ValueType> {
+    // A field of `any` is `any`, as in the fixpoint's `resolve_field_access`
+    // (which never caches `any`).
+    if matches!(table_type, ValueType::Any) {
+        return Some(ValueType::Any);
+    }
+    let table_type = table_type.into_strip_opaque();
+    // Inline `TableShape` members (cross-file carriers) declare fields by
+    // value, as in the fixpoint's `resolve_field_access`.
+    let mut field_types: Vec<ValueType> = Vec::new();
+    table_type.collect_shape_field_types(field, &mut field_types);
+    // The object's own field, as in `resolve_field_of`.
+    let own_member = ir.own_instance_member(&table_type, field);
+    let table_indices: Vec<TableIndex> = match &table_type {
+        _ if own_member.is_some() => own_member.into_iter().collect(),
+        ValueType::Table(Some(idx)) => vec![*idx],
+        ValueType::Intersection(types) => types.iter().filter_map(|t| match t {
+            ValueType::Table(Some(idx)) => Some(*idx),
+            _ => None,
+        }).collect(),
+        ValueType::Union(types) => types.iter().flat_map(|t| match t {
+            ValueType::Table(Some(idx)) => vec![*idx],
+            ValueType::Intersection(itypes) => itypes.iter().filter_map(|it| match it {
+                ValueType::Table(Some(idx)) => Some(*idx),
+                _ => None,
+            }).collect(),
+            _ => vec![],
+        }).collect(),
+        _ if !field_types.is_empty() => Vec::new(),
+        _ => return None,
+    };
+    let table_indices = ir.without_shadowed_instances(table_indices, field, false);
+    // Try each table in the union for the field, including parent classes
+    for &idx in &table_indices {
+        if let Some(fi) = ir.get_field(idx, field) {
+            let primary = fi.expr;
+            let extras: Vec<ExprId> = fi.extra_exprs.clone();
+            let annotation = fi.annotation.clone();
+            if matches!(annotation, Some(ValueType::Any)) {
+                // An `Any` field annotation is a placeholder (scan-injected
+                // existence-only self-field, or an `Any` inherited from a
+                // parent class) — resolve the field's own assignment exprs
+                // instead, so completion/hover match the diagnostics engine.
+                // Shares refine_any_field_exprs (live visited/depth here) with
+                // refine_any_field_type; see there for the exact keep-`Any` rule.
+                refine_any_field_exprs(ir, resolved_expr_cache, fi, &mut field_types, visited, depth);
+            } else if let Some(ann) = annotation {
+                let chosen = enrich_class_field_from_local(
+                    ir, resolved_expr_cache, fi, &ann, visited, depth,
+                ).unwrap_or(ann);
+                if !field_types.contains(&chosen) {
+                    field_types.push(chosen);
+                }
+            } else {
+                // Skip a primary only initializing the field (`nil`, `{}`) when
+                // there are reassignments (`Analysis::initializer_primary`).
+                let nil_primary = !extras.is_empty() && {
+                    let primary_ty = resolve_expr_type_impl(ir, resolved_expr_cache, primary, visited, depth + 1);
+                    matches!(primary_ty, Some(ValueType::Nil))
+                        || (ir.empty_table_initializer(primary, primary_ty.as_ref())
+                            && extras.iter().any(|&e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1).is_some_and(|ty| ir.is_typed_table_type(&ty))))
+                };
+                // Its own `visited`: what choosing the writes resolves, the loop
+                // below resolves again.
+                let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
+                let mut has_unresolvable = false;
+                for eid in all_exprs {
+                    if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, eid, visited, depth + 1) {
+                        if !field_types.contains(&vt) {
+                            field_types.push(vt);
+                        }
+                    } else {
+                        has_unresolvable = true;
+                    }
+                }
+                // If the primary was a nil placeholder (skipped) and
+                // any reassignment couldn't be resolved, the field
+                // could hold any type — widen to Any.
+                if has_unresolvable && skip_primary
+                    && !field_types.contains(&ValueType::Any)
+                {
+                    field_types.push(ValueType::Any);
+                }
+            }
+            // If own field resolved only to Table(None) placeholders and the
+            // table is a class, fall through to parent class check for a better type.
+            // (Mirrors the same guard in resolve.rs FieldAccess and
+            // queries.rs resolve_field_or_g_env.)
+            if !field_types.is_empty()
+                && (!field_types.iter().all(|vt| matches!(vt, ValueType::Table(None)))
+                    || ir.table(idx).class_name.is_none())
+            {
+                continue;
+            }
+        }
+        // Check parent classes
+        for &parent_idx in &ir.table(idx).parent_classes {
+            if let Some(fi) = ir.get_field(parent_idx, field) {
+                if let Some(ref ann) = fi.annotation {
+                    if !matches!(ann, ValueType::Any | ValueType::Table(None))
+                        && !field_types.contains(ann) {
+                        field_types.push(ann.clone());
+                    }
+                } else {
+                    let expr = fi.expr;
+                    if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, expr, visited, depth + 1)
+                        && !matches!(vt, ValueType::Any | ValueType::Table(None))
+                        && !field_types.contains(&vt) {
+                            field_types.push(vt);
+                        }
+                }
+                break;
+            }
+        }
+    }
+    if field_types.is_empty() {
+        return ir.explicit_map_value_type(&table_indices);
+    }
+    // An intersection narrows across members, as in `resolve_field_access`.
+    if matches!(table_type, ValueType::Intersection(_)) {
+        ir.narrow_intersection_field_types(&mut field_types);
+        ir.narrow_intersection_field_classes(&mut field_types);
+    }
+    Some(ValueType::make_union(field_types))
 }
 
 /// Format a single return annotation, prefixing `...` if it's the last entry and vararg.
@@ -1153,6 +1164,11 @@ impl AnalysisResult {
     pub fn resolve_expr_type(&self, expr_id: ExprId) -> Option<ValueType> {
         let mut visited = HashSet::default();
         resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut visited, 0)
+    }
+
+    /// The type a read of `field` of a value of type `table_type` has.
+    pub(in crate::analysis) fn field_type_of(&self, table_type: ValueType, field: &str) -> Option<ValueType> {
+        resolve_field_type_of(&self.ir, &self.resolved_expr_cache, table_type, field, &mut HashSet::default(), 0)
     }
 
     /// A field whose declared type is the bare `Any` placeholder — e.g. a
@@ -2107,9 +2123,11 @@ impl AnalysisResult {
             return self.format_value_type_depth(vt, depth);
         }
         match vt {
-            ValueType::TypeVariable(name) => match subs.get(name) {
-                Some(t) => self.format_value_type_depth(t, depth),
-                None => name.clone(),
+            ValueType::TypeVariable(name) => match subs.get(name).cloned().or_else(|| self.indexed_access_type(name, subs)) {
+                Some(t) => self.format_value_type_depth(&t, depth),
+                None => split_indexed_access(name)
+                    .and_then(|(base, key)| Some(format!("{}[{key}]", self.format_value_type_depth(subs.get(base)?, depth + 1))))
+                    .unwrap_or_else(|| name.clone()),
             },
             ValueType::Function(Some(func_idx)) => {
                 self.format_function_value(*func_idx, depth, Some(subs))
@@ -2587,6 +2605,10 @@ impl AnalysisResult {
                 fields.iter().map(|(n, ft)| (n.clone(), self.substitute_annotation_type_vars(ft, subs))).collect(),
             ),
             AT::IndexedAccess(base, key) => {
+                let access = crate::annotations::format_annotation_type(ann);
+                if let Some(vt) = self.indexed_access_type(&access, subs) {
+                    return AT::Simple(self.format_value_type_depth(&vt, 1));
+                }
                 let substituted_base = subs.get(base)
                     .map(|vt| self.format_value_type_depth(vt, 1))
                     .unwrap_or_else(|| base.clone());

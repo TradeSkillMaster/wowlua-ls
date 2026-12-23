@@ -1406,6 +1406,7 @@ impl AnalysisResult {
 
         // Check if param is a keyof-constrained generic — provide field name completions
         if let Some(ann) = func.param_annotations.get(param_index)
+            .or_else(|| func.vararg_annotation.as_ref().filter(|_| param_index >= func.args.len()))
             && let crate::annotations::AnnotationType::Simple(gen_name) = ann {
                 let keyof_target = func.generic_constraints_raw.iter()
                     .find(|(n, _)| n == gen_name)

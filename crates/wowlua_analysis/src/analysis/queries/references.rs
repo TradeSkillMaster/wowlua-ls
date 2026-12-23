@@ -488,6 +488,10 @@ impl AnalysisResult {
                     }
                 }
 
+                // A call has a resolution for each variable it is assigned to.
+                results.sort_by_key(|r| (r.start(), r.end()));
+                results.dedup();
+
                 // Filter out declaration if not requested.
                 if !include_declaration {
                     let mut decl_ranges: Vec<TextRange> = Vec::new();
