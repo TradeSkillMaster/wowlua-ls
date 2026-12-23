@@ -322,6 +322,21 @@ impl AnalysisResult {
     /// Find a field by name across multiple tables and their parent classes.
     /// Returns the owning table index and the field's expr id.
     pub(super) fn find_field_in_tables(&self, table_indices: &[TableIndex], field_name: &str) -> Option<(TableIndex, ExprId)> {
+        let (owner, expr) = self.first_field_in_tables(table_indices, field_name)?;
+        // A function this file defines on the global (on its view of the class the call
+        // returns, `Frame`) is the global's, as every other file reads it, unless the
+        // class declares it.
+        let global = || table_indices.iter().copied().find(|&t| self.ir.is_named_call_global_instance(t)
+            && self.table(t).fields.get(field_name).is_some_and(|fi| matches!(self.ir.expr(fi.expr), Expr::FunctionDef(_))));
+        if !expr.is_external() && !self.ir.declares_beside_instance(table_indices, field_name)
+            && let Some(global) = global()
+        {
+            return Some((global, expr));
+        }
+        Some((owner, expr))
+    }
+
+    fn first_field_in_tables(&self, table_indices: &[TableIndex], field_name: &str) -> Option<(TableIndex, ExprId)> {
         // A member the call's class declares is its own, not what files write on the
         // global. A method this file defines there shows as its definition, and in
         // the file making the creating call, a member it writes shows as its writes

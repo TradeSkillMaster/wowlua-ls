@@ -695,6 +695,18 @@ fn join_union(members: &[String]) -> String {
         .join(" | ")
 }
 
+/// Join the members of an intersection, showing members that read the same once: two
+/// unnamed tables are `table`, not `table & table`.
+fn join_intersection(members: impl IntoIterator<Item = String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for member in members {
+        if !parts.contains(&member) {
+            parts.push(member);
+        }
+    }
+    parts.join(" & ")
+}
+
 /// Whether `s` contains, outside any bracket pair (`()`, `<>`, `[]`, `{}`) or
 /// string literal, a comma / a function return clause.  A top-level comma marks
 /// a rendered type that is itself a comma-separated tuple (a multi-return
@@ -1533,7 +1545,7 @@ impl AnalysisResult {
                     })
                     .map(|t| self.format_value_type_depth(t, 1))
                     .collect();
-                let header = header_parts.join(" & ");
+                let header = join_intersection(header_parts);
 
                 // If all members were filtered from the header, fall back to compact format.
                 if header.is_empty() {
@@ -2022,13 +2034,14 @@ impl AnalysisResult {
             ValueType::Intersection(types) => {
                 // The table holding what files define or write through a call's
                 // object (`keep_call_field_methods`), or on a global a call creates
-                // (`deferred::with_instance_table`), shows as the object.
+                // (`deferred::with_instance_table`), shows as the object, unless the
+                // global's own definitions name it.
                 let call_object = |t: &&ValueType| matches!(t, ValueType::Table(Some(idx))
-                    if self.ir.is_call_object_members(*idx) || self.ir.ext.is_call_global_instance(*idx));
+                    if self.ir.is_call_object_members(*idx)
+                        || (self.ir.ext.is_call_global_instance(*idx) && !self.ir.is_named_call_global_instance(*idx)));
                 let shown: Vec<&ValueType> = types.iter().filter(|t| !call_object(t)).collect();
                 let shown = if shown.is_empty() { types.iter().collect() } else { shown };
-                let parts: Vec<String> = shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)).collect();
-                parts.join(" & ")
+                join_intersection(shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)))
             }
             ValueType::TableShape(shape) => {
                 // Inline anonymous shape (cross-file overlay carrier). Format
@@ -2148,10 +2161,7 @@ impl AnalysisResult {
                 join_union(&parts)
             }
             ValueType::Intersection(types) => {
-                let parts: Vec<String> = types.iter()
-                    .map(|t| self.format_type_subst(t, depth + 1, subs))
-                    .collect();
-                parts.join(" & ")
+                join_intersection(types.iter().map(|t| self.format_type_subst(t, depth + 1, subs)))
             }
             // OpaqueAlias always displays its alias name; the inner type is
             // not shown, so no substitution is needed. Explicit arm avoids

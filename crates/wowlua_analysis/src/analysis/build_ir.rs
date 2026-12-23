@@ -2864,6 +2864,28 @@ impl<'a> Analysis<'a> {
     }
 
 
+    /// Give the call `value` is (the last operand of an `or`/`and` chain, `X = X or
+    /// F()`), assigned to the global `name`, the table of what files write on that
+    /// global (`Ir::created_global_instances`).
+    fn record_assigned_global_instance(&mut self, name: &str, value: ExprId) {
+        let ext = &self.ir.ext;
+        let Some(&instance) = ext.scope0_symbols.get(&SymbolIdentifier::Name(name.to_string()))
+            .and_then(|sym| ext.call_global_instances.get(sym))
+        else { return };
+        let mut value = value;
+        loop {
+            match self.ir.expr(value) {
+                Expr::Grouped(inner) => value = *inner,
+                Expr::BinaryOp { op: Operator::Or | Operator::And, rhs, .. } => value = *rhs,
+                Expr::FunctionCall { ret_index: 0, .. } => {
+                    self.ir.created_global_instances.insert(value, instance);
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// Handle a simple single-name assignment (`x = expr`): creates/versions the
     /// symbol, applies @class / CreateFromMixins re-anchoring, and tracks
     /// multi-return sibling groups.
@@ -3016,6 +3038,11 @@ impl<'a> Analysis<'a> {
                         // (`if type(DB) ~= "table" then DB = {} end`).
                         self.ir.exported_tables.entry(local).or_insert(scan_table);
                     }
+                }
+                // A call assigned to a global other files define members on
+                // (`MyFrame = CreateFrame("Frame")`) is that global's object.
+                if !self.ir.local_decl_symbols.contains(&symbol_idx) {
+                    self.record_assigned_global_instance(root_name, expr_id);
                 }
                 if self.ir.symbol_type_annotations.contains_key(&symbol_idx) {
                     // Reassignment path for @type-annotated variables:

@@ -3532,7 +3532,9 @@ impl<'a> Analysis<'a> {
         // `NPCData | {npcID: number}`).
         let tbl_indices: Vec<TableIndex> = match &tbl_type {
             Some(ValueType::Table(Some(idx))) => vec![*idx],
-            Some(ValueType::Union(members)) => {
+            // An intersection's are one object's: a created frame, and what files
+            // define on its global (`deferred::with_instance_table`).
+            Some(ValueType::Union(members) | ValueType::Intersection(members)) => {
                 members.iter().filter_map(|m| match m {
                     ValueType::Table(Some(idx)) => Some(*idx),
                     _ => None,

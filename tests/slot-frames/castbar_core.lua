@@ -13,7 +13,7 @@ end
 
 function Castbars:OnCastStart(unit)
     self:DisplayCastbar(unit)
---       ^ hover: (field) DisplayCastbar: fun(self: Frame & { GetUnitKind: fun(self: Frame, unit: any): any, OnCastStart: fun(self: Frame, unit: any): number }, unit: string): string
+--       ^ hover: (method) function LedgerCastbars:DisplayCastbar(unit: string)\n  -> string  def: external
     Castbars:HideCastbar(unit)
     local width = self.barWidth
 --        ^ hover: (local) width: number

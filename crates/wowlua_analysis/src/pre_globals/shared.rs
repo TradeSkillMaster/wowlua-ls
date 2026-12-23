@@ -1403,21 +1403,44 @@ pub fn foreign_class_table(
     tables[idx.ext_offset()].class_name.is_some().then_some(idx)
 }
 
+/// The workspace globals a file assigns a table.
+pub fn table_global_names(globals: &[crate::annotations::ExternalGlobal]) -> HashSet<&str> {
+    globals.iter()
+        .filter(|g| matches!(g.kind, crate::annotations::ExternalGlobalKind::Table))
+        .map(|g| g.name.as_str())
+        .collect()
+}
+
 /// The workspace globals a call creates or is assigned (`CreateFrame("Frame",
 /// "MyFrame")`, `MyFrame = CreateFrame(...)`) that no write makes a table: the
 /// fields other files write on them live on a table of their own
 /// (`PreResolvedGlobals::call_global_instances`).
 pub fn call_global_names(globals: &[crate::annotations::ExternalGlobal]) -> HashSet<&str> {
     use crate::annotations::{ExternalGlobalKind, FieldValueKind};
-    let tables: HashSet<&str> = globals.iter()
-        .filter(|g| matches!(g.kind, ExternalGlobalKind::Table))
-        .map(|g| g.name.as_str())
-        .collect();
+    let tables = table_global_names(globals);
     globals.iter()
         .filter(|g| matches!(g.kind, ExternalGlobalKind::Variable(FieldValueKind::FunctionCall { .. })) && g.returns.is_empty())
         .map(|g| g.name.as_str())
         .filter(|name| !tables.contains(name))
         .collect()
+}
+
+/// The [`call_global_names`] whose call a harvest types: what files define or write
+/// on one by name at file level (`function MyFrame:Refresh()`, `MyFrame.x = v`) is on
+/// its call's object. A `CreateFromMixins` global is a class of its own instead,
+/// inheriting the mixins (`apply_mixin_parent_inheritance`).
+pub fn call_object_globals(globals: &[crate::annotations::ExternalGlobal]) -> HashSet<&str> {
+    let mut names = call_global_names(globals);
+    let harvested: HashSet<&str> = globals.iter()
+        .filter(|g| matches!(g.kind, crate::annotations::ExternalGlobalKind::Variable(_)))
+        .filter(|g| g.source_path.is_some() && (g.deferred_call_type || g.assigned_call_offset.is_some()))
+        .map(|g| g.name.as_str())
+        .collect();
+    for g in globals.iter().filter(|g| !g.mixin_parents.is_empty()) {
+        names.remove(g.name.as_str());
+    }
+    names.retain(|name| harvested.contains(name));
+    names
 }
 
 /// The table holding the fields written on the call global `name` (see

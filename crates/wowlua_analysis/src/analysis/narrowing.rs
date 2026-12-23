@@ -417,11 +417,12 @@ impl<'a> Analysis<'a> {
     pub(super) fn find_table_for_symbol_phase1(&self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) -> Option<TableIndex> {
         let ver_idx = self.ir.version_for_scope(sym_idx, scope_idx);
         if sym_idx.is_external() {
-            let rt = self.sym(sym_idx).versions.get(ver_idx)?.resolved_type.as_ref()?;
-            if let ValueType::Table(Some(idx)) = rt {
-                return Some(*idx);
-            }
-            return None;
+            // A global a call creates has the call's type only after this phase; what
+            // files define on it is known.
+            return match self.sym(sym_idx).versions.get(ver_idx)?.resolved_type {
+                Some(ValueType::Table(Some(idx))) => Some(idx),
+                _ => self.ir.ext.call_global_instances.get(&sym_idx).copied(),
+            };
         }
         let type_source = self.sym(sym_idx).versions.get(ver_idx)?.type_source?;
         self.ir.find_table_index(type_source)
@@ -3628,7 +3629,7 @@ impl<'a> Analysis<'a> {
                         // in `resolved_type`; only local symbols have a source expr.
                         None => return match ver_data.resolved_type {
                             Some(ValueType::Table(Some(ti))) => Some(ti),
-                            _ => None,
+                            _ => self.ir.ext.call_global_instances.get(sym_idx).copied(),
                         },
                     }
                 }
@@ -3854,6 +3855,12 @@ impl<'a> Analysis<'a> {
         let class_table = self.ir.classes.get(&names[0]).or_else(|| self.ir.ext.classes.get(&names[0]));
         if let Some(&table_idx) = class_table
             && let Some(result) = self.walk_table_fields_to_func(table_idx, &names[1..]) {
+            return Some(result);
+        }
+        // A global a call creates, in the file assigning it (`MyFrame = CreateFrame(…)`).
+        let global = self.ir.ext.scope0_symbols.get(&SymbolIdentifier::Name(names[0].clone()));
+        if let Some(&instance) = global.and_then(|sym| self.ir.ext.call_global_instances.get(sym))
+            && let Some(result) = self.walk_table_fields_to_func(instance, &names[1..]) {
             return Some(result);
         }
         // Fallback: check addon namespace sub-tables

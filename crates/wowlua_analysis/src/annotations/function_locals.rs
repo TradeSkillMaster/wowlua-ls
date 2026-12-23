@@ -51,7 +51,8 @@ pub(crate) fn call_local_name(key: &str) -> &str {
 
 /// A step of the walk in [`FunctionLocals::collect`].
 enum Step<'a> {
-    /// A node, and whether it is in a function body.
+    /// A node, and whether its locals are tracked: in a function body, or anywhere
+    /// ([`FunctionLocals::collect_with_file_locals`]).
     Visit(SyntaxNode<'a>, bool),
     Declare(&'a str, FunctionBinding),
     OpenScope,
@@ -103,6 +104,15 @@ impl<'a> FunctionLocals<'a> {
     /// after its values, a `local function`'s before its body, a function's
     /// parameters (and a method's `self`) and a loop's variables in their bodies.
     pub fn collect(root: SyntaxNode<'a>) -> Self {
+        Self::walk(root, false)
+    }
+
+    /// The file's own locals too, scoped as its function bodies' are.
+    pub fn collect_with_file_locals(root: SyntaxNode<'a>) -> Self {
+        Self::walk(root, true)
+    }
+
+    fn walk(root: SyntaxNode<'a>, file_locals: bool) -> Self {
         let mut call_locals: Vec<CallLocal<'a>> = Vec::new();
         let mut bindings: HashMap<u32, FunctionBinding> = HashMap::default();
         let mut ordinals: HashMap<&'a str, usize> = HashMap::default();
@@ -110,7 +120,7 @@ impl<'a> FunctionLocals<'a> {
         // each open scope declares.
         let mut visible: HashMap<&'a str, Vec<FunctionBinding>> = HashMap::default();
         let mut scopes: Vec<Vec<&'a str>> = Vec::new();
-        let mut stack = vec![Step::Visit(root, false)];
+        let mut stack = vec![Step::Visit(root, file_locals)];
         while let Some(step) = stack.pop() {
             let (node, in_fn) = match step {
                 Step::Visit(node, in_fn) => (node, in_fn),
@@ -142,7 +152,8 @@ impl<'a> FunctionLocals<'a> {
                     stack.push(Step::OpenScope);
                 }
                 SyntaxKind::LocalAssignStatement => {
-                    // File locals aren't tracked: a function's own names shadow them.
+                    // File locals aren't tracked unless asked for: a function's own
+                    // names shadow them.
                     if in_fn {
                         let names: Vec<&'a str> = child_nodes(node, SyntaxKind::NameList).into_iter()
                             .flat_map(|list| child_tokens(list, SyntaxKind::Name))

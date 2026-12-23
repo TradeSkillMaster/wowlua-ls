@@ -952,6 +952,9 @@ pub struct Ir {
     /// object is the global's, so a local it initializes reads those members as
     /// the global does (`deferred::with_instance_table`).
     pub created_global_instances: HashMap<ExprId, TableIndex>,
+    /// What the call creating a global says of its object, by the table of what files
+    /// write on it, for each one this file reads a field of ([`Self::note_instance_call`]).
+    pub instance_calls: HashMap<TableIndex, deferred::InstanceCall>,
     /// What a read of a generic class's field binds the class's params to, by the
     /// read (`box.value` with `---@type Box<number>` and `---@field value T`:
     /// `number`; `bind_field_class_params`). The query-side resolver reads it,
@@ -3034,6 +3037,19 @@ impl Ir {
         idx.is_external() && self.table(idx).placeholder
     }
 
+    /// Whether `idx` is the table of what files write on a global a call creates
+    /// (`PreResolvedGlobals::call_global_instances`) that the global's own
+    /// definitions by name (`function MyFrame:Refresh()`) made, and so named.
+    pub fn is_named_call_global_instance(&self, idx: TableIndex) -> bool {
+        self.ext.is_call_global_instance(idx) && self.table(idx).class_name.is_some()
+    }
+
+    /// Whether this file makes the call creating the global whose object `instance` is
+    /// part of ([`Self::created_global_instances`]).
+    pub fn creates_instance(&self, instance: TableIndex) -> bool {
+        self.created_global_instances.values().any(|&t| t == instance)
+    }
+
     /// Whether `ty` says no more than "a table" (`table`, an empty shape, or another
     /// file's table with nothing in it here), which a read of a field through an
     /// intersection drops beside a member's specific table: the dual of
@@ -3113,6 +3129,16 @@ impl Ir {
         }
     }
 
+    /// Whether the author declares `field` (an `@field` or `---@type`) on one of `tables`
+    /// other than the table of what files write on a global a call creates, or on an
+    /// ancestor.
+    pub fn declares_beside_instance(&self, tables: &[TableIndex], field: &str) -> bool {
+        let declared_on = |t: TableIndex| self.table(t).fields.get(field)
+            .is_some_and(|fi| fi.annotation.is_some() && !fi.scan_inferred());
+        tables.iter().filter(|&&t| !self.ext.is_call_global_instance(t))
+            .any(|&t| declared_on(t) || self.table(t).parent_classes.iter().any(|&p| declared_on(p)))
+    }
+
     /// `tables`, the members a read of `field` looks in, without the table of what
     /// files write on a global a call creates (`deferred::with_instance_table`)
     /// where another member types the field: an author's `@field` or `---@type` on
@@ -3127,9 +3153,18 @@ impl Ir {
             return tables;
         }
         let others = || tables.iter().copied().filter(|&t| !self.ext.is_call_global_instance(t));
-        let declared_on = |t: TableIndex| self.table(t).fields.get(field)
-            .is_some_and(|fi| fi.annotation.is_some() && !fi.scan_inferred());
-        let declared = others().any(|t| declared_on(t) || self.table(t).parent_classes.iter().any(|&p| declared_on(p)));
+        let declared = self.declares_beside_instance(&tables, field);
+        // A function defined on the global replaces the one its call's class has, for
+        // every reader; in a file defining it, it is on that file's view of the class.
+        let is_function = |fi: &FieldInfo| matches!(self.expr(fi.expr), Expr::FunctionDef(_));
+        let defines = |t: TableIndex| if self.ext.is_call_global_instance(t) {
+            self.table(t).fields.get(field).is_some_and(is_function)
+        } else {
+            self.get_field_direct(t, field).is_some_and(|fi| !fi.expr.is_external() && is_function(fi))
+        };
+        if !declared && tables.iter().any(|&t| self.ext.is_call_global_instance(t) && defines(t)) {
+            return tables.iter().copied().filter(|&t| self.ext.is_call_global_instance(t) || defines(t)).collect();
+        }
         let held = declared || pending || others().any(|t| self.get_field(t, field).is_some());
         if !held {
             return tables;
@@ -5534,6 +5569,7 @@ impl<'a> Analysis<'a> {
                 field_write_targets: Vec::new(),
                 call_objects: HashMap::default(),
                 created_global_instances: HashMap::default(),
+                instance_calls: HashMap::default(),
                 bound_field_reads: HashMap::default(),
                 bound_field_type_args: HashMap::default(),
                 narrowed_calls: HashMap::default(),

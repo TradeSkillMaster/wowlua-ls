@@ -96,6 +96,10 @@ impl AnalysisResult {
                             .filter_map(|&t| self.get_field(t, &field_name).map(|fi| (t, fi.expr)));
                         for (alt_table_idx, alt_expr_id) in all_fields {
                             if alt_table_idx == table_idx { continue; }
+                            // The class of a global's call and what files define on
+                            // that global are one object, already shown.
+                            if self.ir.ext.is_call_global_instance(alt_table_idx)
+                                && !self.ir.ext.is_call_global_instance(table_idx) { continue; }
                             let Some(ValueType::Function(Some(alt_func_idx))) = self.resolve_expr_type(alt_expr_id) else { continue };
                             if !seen_funcs.insert(alt_func_idx) { continue; }
                             let alt_name = self.table(alt_table_idx).class_name.as_ref()

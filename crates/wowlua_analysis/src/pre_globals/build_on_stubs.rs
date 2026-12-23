@@ -624,6 +624,8 @@ impl<'a> BuildOnStubsContext<'a> {
         }
 
         // Auto-create tables for workspace method/field targets
+        let call_objects = super::shared::call_object_globals(ws_globals);
+        let table_globals = super::shared::table_global_names(ws_globals);
         for g in ws_globals {
             let target_name = match &g.kind {
                 ExternalGlobalKind::Method(_, _, _) | ExternalGlobalKind::TableField(_, _, _) => &g.name,
@@ -641,9 +643,26 @@ impl<'a> BuildOnStubsContext<'a> {
                 self.non_class_tables.insert(target_name.clone(), stub_idx);
                 continue;
             }
+            // The object of the call assigned to it holds them, its type the call's
+            // (`PreResolvedGlobals::call_global_instances`); named after the global,
+            // which it is alone where the call says no more than "a table".
+            if call_objects.contains(target_name.as_str()) && !self.is_stub_global(target_name) {
+                let idx = super::shared::call_instance_table(&mut self.call_instances, &mut self.tables, target_name);
+                self.tables[idx.ext_offset()].class_name = Some(target_name.clone());
+                self.non_class_tables.insert(target_name.clone(), idx);
+                continue;
+            }
+            // One no file assigns a table (another addon's, `X = ns`, `_G["Lib"] = lib`)
+            // has more than what these files define on it by its name, and keeps the type
+            // of its value where they only define it through a local holding the global.
+            let is_table = table_globals.contains(target_name.as_str());
+            if g.through_alias && !is_table {
+                continue;
+            }
             let table_idx = TableIndex(EXT_BASE + self.tables.len());
             self.tables.push(TableInfo {
                 class_name: Some(target_name.clone()),
+                open_mixin: !is_table,
                 ..Default::default()
             });
             self.classes.insert(target_name.clone(), table_idx);
@@ -926,11 +945,17 @@ impl<'a> BuildOnStubsContext<'a> {
                 record_field_location(&mut self.field_locations, leaf_idx, field_name, g);
             }
         }
-        // Fields written through another file's table global (`ForeignField`): their
-        // existence, `any` until what their files write types them.
+        // Fields written through another file's table global (`ForeignField`), and
+        // functions defined through a local holding a global that is no table of its own
+        // here: their existence, `any` until what their files write types them.
         let call_globals = super::shared::call_global_names(ws_globals);
         for g in ws_globals {
-            let ExternalGlobalKind::ForeignField(path, field_name) = &g.kind else { continue };
+            let (path, field_name) = match &g.kind {
+                ExternalGlobalKind::ForeignField(path, field_name) => (path, field_name),
+                ExternalGlobalKind::Method(path, name, _)
+                    if g.through_alias && !self.classes.contains_key(&g.name) && !self.non_class_tables.contains_key(&g.name) => (path, name),
+                _ => continue,
+            };
             if self.is_stub_global(&g.name) { continue; }
             // A field of a global holding a workspace class is the class's.
             let class = super::shared::foreign_class_table(&self.class_globals, &self.classes, &self.tables, &g.name)
@@ -1078,9 +1103,11 @@ impl<'a> BuildOnStubsContext<'a> {
                             super::shared::register_deferred_sig(g, func_idx, &mut self.deferred_returns, &mut self.deferred_params);
                             // A method of a call's object has the receiver the call gives in
                             // its file (see the cold build): its file's harvest types it.
-                            if *is_colon && through_call {
+                            // So does one of a global a call creates, named after it here.
+                            if *is_colon && (through_call || (path.is_empty() && self.call_instances.contains_key(&g.name))) {
                                 self.deferred_params.insert(func_idx);
-                            } else if *is_colon
+                            }
+                            if *is_colon && !through_call
                                 && super::shared::type_method_receiver(&mut self.fn_build_ctx(), func_idx, target_idx)
                                 && is_addon_ns
                             {
@@ -1276,8 +1303,10 @@ impl<'a> BuildOnStubsContext<'a> {
                 if let Some(call_offset) = call_offset
                     && let Some(path) = &g.source_path
                 {
+                    let assigned = !g.deferred_call_type
+                        || self.deferred_call_globals.get(&sym_idx).is_some_and(|earlier| earlier.assigned);
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset, global: g.name.clone(), created: g.deferred_call_type,
+                        path: path.clone(), call_offset, global: g.name.clone(), created: g.deferred_call_type, assigned,
                         local: g.assigned_call_local.clone(),
                     });
                 }
@@ -1306,7 +1335,9 @@ impl<'a> BuildOnStubsContext<'a> {
             // A reused stub namespace table already owns its scope-0 symbol (from the
             // stubs); re-registering would push a fresh symbol and orphan the stub's
             // location and flavor data. Only genuinely new workspace tables need one.
-            if self.scope0_resolves_to(&name, table_idx) {
+            // Nor does one of a call's object (`call_object_globals`): the global is
+            // that object, registered above with its call.
+            if self.scope0_resolves_to(&name, table_idx) || self.call_instances.get(&name) == Some(&table_idx) {
                 continue;
             }
             let annotated = self.annotated_table_global_type(&name, table_idx);
@@ -1748,6 +1779,12 @@ impl<'a> BuildOnStubsContext<'a> {
                         .cloned()
                 {
                     self.deferred_call_globals.insert(sym_idx, dcg);
+                    // It is the same object, with what files write on that global.
+                    if let Some(&instance) = self.call_instances.get(name)
+                        && let SymbolIdentifier::Name(own) = &self.symbols[sym_idx.ext_offset()].id
+                    {
+                        self.call_instances.entry(own.clone()).or_insert(instance);
+                    }
                     progressed = true;
                     return false;
                 }

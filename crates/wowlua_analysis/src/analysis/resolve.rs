@@ -5528,6 +5528,7 @@ impl<'a> Analysis<'a> {
         if !instances.is_empty() {
             // What files write on a created global is read typed before it yields.
             for idx in instances {
+                self.ir.note_instance_call(idx);
                 self.fetch_cross_file_field(idx, field);
             }
             // This file's writes through a frame local land after the fixpoint, on

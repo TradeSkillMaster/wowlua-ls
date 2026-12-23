@@ -706,9 +706,17 @@ Open, by cause:
 - A global named like the `@class` its local declares (`---@class X` on `local f =
   CreateFrame("Frame", "X")`) is that class's: what other files write there exists on the
   class untyped, as on main.
-- Writes another file makes by name at file level (`Name.x = v`, `function Name:m()` in a
-  file other than the creating one) make the global a table of its own, losing the call's
-  type, as on main (none in the corpus outside a test mock).
+- Resolved (2026-12-23): functions and fields files define on the global by name (`Name.x =
+  v`, `function Name:m()`), in the creating file or another, made it a table of its own,
+  losing the call's type. They are now the instance's, named after the global. A function
+  defined through a file-level alias (`function X:m()`) is a `Method` with its annotations
+  rather than a `ForeignField`, so other files check calls to it, and so is one defined
+  through the local the creating call initializes (`push_created_global_functions`).
+- Still a table of its own, as on main: a global assigned the call in a function body or
+  with other targets (`function Init() X = CreateFrame("Frame") end`, `A, B = F(), G()`)
+  and given functions by name at file level. It is open, so nothing is misreported. In the
+  file creating a global by a `@defclass` call naming another class (`MyAddon =
+  …:NewAddon("My_Addon")`), what other files define on the global is unknown.
 
 ## Slice 5 status (2026-12-17, sixth round)
 

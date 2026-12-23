@@ -15,7 +15,7 @@ function EmbedTimers:ScheduleFixed(func, delay)
 end
 local timer = EmbedTimers
 EmbedTimers:ScheduleFixed(function() end, 1)
---          ^ hover: (method) function ScheduleFixed(func: keyof self | function, delay: number)
+--          ^ hover: (method) function EmbedTimers:ScheduleFixed(func: keyof self | function, delay: number)
 ns.timer = timer
 EmbedTimers:CancelAllTimers()
 

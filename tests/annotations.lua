@@ -584,6 +584,11 @@ local _iHoverEmpty = {}
 local _iHoverDedup = {}
 --    ^ hover: (local) _iHoverDedup: IHoverChild {\n  childField: string,\n  parentField: number\n}
 
+-- Intersection hover: members that read the same show once
+---@type IHoverEmpty1 & table & table
+local _iHoverRepeat = {}
+--    ^ hover: (local) _iHoverRepeat: IHoverEmpty1 & table
+
 -- A field read through an intersection whose members type it as a class and as a
 -- subclass of it (or the class itself) joined with more is the subclass with the
 -- rest, not a union of the two

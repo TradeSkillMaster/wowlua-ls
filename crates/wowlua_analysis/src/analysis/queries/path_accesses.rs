@@ -874,7 +874,8 @@ impl AnalysisResult {
     }
 
     fn table_path(&self, idx: TableIndex, paths: &Paths) -> Option<FieldPath> {
-        if let Some(name) = &self.table(idx).class_name {
+        // What files define on a global a call creates is that global's, whose name it has.
+        if let Some(name) = self.table(idx).class_name.as_ref().filter(|_| !self.ir.ext.is_call_global_instance(idx)) {
             return class_root(&self.ir.ext, name).map(FieldPath::root);
         }
         if idx.is_external() { paths.ext.get(&idx).cloned() } else { paths.local.get(&idx).cloned() }

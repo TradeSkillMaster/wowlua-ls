@@ -474,12 +474,12 @@ pub(super) fn local_bindings(node: SyntaxNode<'_>) -> Vec<String> {
     }
 }
 
-/// A local aliasing a field path (`local Foo = ns.Foo`): the path, root first,
+/// A local aliasing a field path (`local Foo = ns.Foo`) or its root: the path, root first,
 /// and the offset of the declaration.
 type FieldAliases = HashMap<String, (Vec<String>, u32)>;
 
-/// Locals bound to a field path under the addon namespace or a `@class` table
-/// (`local Foo = ns.Foo`, `local Sub = Foo.Sub`), once in the whole file and
+/// Locals bound to the addon namespace, a `@class` table or a field path under one
+/// (`local N = ns`, `local Foo = ns.Foo`, `local Sub = Foo.Sub`), once in the whole file and
 /// never reassigned, so a method defined or a field written through one belongs
 /// to that path (see [`expand_field_alias`]). So is a local declared without a
 /// value and assigned the path in one branch, whatever else it is assigned in
@@ -499,7 +499,7 @@ fn collect_field_aliases(
         {
             return None;
         }
-        Some(ident.names()).filter(|path| path.len() >= 2)
+        Some(ident.names()).filter(|path| !path.is_empty())
     };
     let declared_empty: HashSet<String> = stmts.iter().filter_map(|stmt| {
         let Statement::LocalAssign(assign) = stmt else { return None };
@@ -588,8 +588,9 @@ fn expand_field_alias(names: &mut Vec<String>, aliases: &FieldAliases, offset: u
 
 /// Locals bound once in the whole file, at file level, to a global (`local MT =
 /// MyAddon`, `local MT = _G.MyAddon`), never reassigned: the global, and the
-/// offset of the declaration. A field written or a function defined through one
-/// is the global's (`ExternalGlobalKind::ForeignField`).
+/// offset of the declaration. A function defined through one is the global's, as
+/// one defined by its name is (`Method`), and so is a field written
+/// (`ExternalGlobalKind::ForeignField`).
 type GlobalAliases = HashMap<String, (String, u32)>;
 
 fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals: &HashSet<String>) -> GlobalAliases {
@@ -602,6 +603,8 @@ fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals
             return None;
         }
         let global = match ident.names().as_slice() {
+            // `local _G = _G`: its fields are the globals.
+            [g] if g == "_G" => return None,
             [global] if global == name || !locals.contains(global) => global.clone(),
             // `_G.X` / `_G["X"]` is the global whatever the file's locals are.
             [g, global] if g == "_G" && !locals.contains(g) => global.clone(),
@@ -615,17 +618,27 @@ fn collect_global_aliases(stmts: &[Statement<'_>], root: &SyntaxNode<'_>, locals
     }
     let bindings = name_bindings(root);
     for (name, global, offset) in candidates {
-        if bindings.get(&name) == Some(&1) {
+        // An assignment above the declaration is the global's (`X = {}`, `local X = X`).
+        let bound = bindings.get(&name).is_some_and(|b| b.declarations == 1 && b.assignments.iter().all(|&at| at < offset));
+        if bound {
             aliases.insert(name, (global, offset));
         }
     }
     aliases
 }
 
-/// How many times the file binds each name, anywhere: a `local`, a parameter or
-/// loop variable, a `local function`, or an assignment of the bare name.
-fn name_bindings(root: &SyntaxNode<'_>) -> HashMap<String, usize> {
-    let mut bindings: HashMap<String, usize> = HashMap::default();
+/// Where a file binds a name ([`name_bindings`]).
+#[derive(Default)]
+struct NameBindings {
+    /// How many `local`s, parameters, loop variables and `local function`s declare it.
+    declarations: usize,
+    /// The offsets of the assignments of the bare name.
+    assignments: Vec<u32>,
+}
+
+/// The bindings of each name anywhere in the file.
+fn name_bindings(root: &SyntaxNode<'_>) -> HashMap<String, NameBindings> {
+    let mut bindings: HashMap<String, NameBindings> = HashMap::default();
     for node in root.descendants() {
         let reassigned: Vec<String> = Assign::cast(node).and_then(|assign| assign.variable_list())
             .map(|vl| vl.identifiers().iter()
@@ -633,8 +646,11 @@ fn name_bindings(root: &SyntaxNode<'_>) -> HashMap<String, usize> {
                 .map(|ident| ident.names())
                 .filter(|names| names.len() == 1).flatten().collect())
             .unwrap_or_default();
-        for name in local_bindings(node).into_iter().chain(reassigned) {
-            *bindings.entry(name).or_default() += 1;
+        for name in local_bindings(node) {
+            bindings.entry(name).or_default().declarations += 1;
+        }
+        for name in reassigned {
+            bindings.entry(name).or_default().assignments.push(u32::from(node.text_range().start()));
         }
     }
     bindings
@@ -1013,6 +1029,28 @@ fn push_method_global(
     }
 }
 
+/// The signature of the function `assign` writes, its value `value` a literal or the
+/// name of a local one with a captured signature (`sigs`): that function's, under the
+/// assignment's own doc comment, `@flavor` guard and `@deprecated`.
+fn assigned_function(
+    assign: &Assign<'_>,
+    value: Expression<'_>,
+    sigs: &HashMap<String, ExternalGlobal>,
+    path: Option<&std::path::Path>,
+) -> Option<ExternalGlobal> {
+    if let Expression::Function(func) = &value {
+        return Some(build_func_external(func, assign.syntax(), false, path));
+    }
+    let names = named_value(&value)?.names();
+    let [name] = names.as_slice() else { return None };
+    let mut sig = sigs.get(name)?.clone();
+    let annotations = extract_annotations(assign.syntax());
+    if annotations.doc.is_some() { sig.doc = annotations.doc; }
+    if annotations.flavor_guard != 0 { sig.flavor_guard = annotations.flavor_guard; }
+    sig.deprecated |= annotations.deprecated;
+    Some(sig)
+}
+
 /// What a file's locals tell the scan about the value a name holds, for typing
 /// a field assigned it (`ns.f = name`) in other files.
 struct LocalValues<'a> {
@@ -1306,6 +1344,7 @@ impl CtorEntryScan<'_> {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            through_alias: false,
             moved_from_local: false,
             enum_members: false,
             inferred_type: None,
@@ -1510,6 +1549,7 @@ fn build_func_external(
         assigned_call_local: None,
         through_local: None,
         through_callee: None,
+        through_alias: false,
         moved_from_local: false,
         enum_members: false,
         inferred_type: None,
@@ -2303,15 +2343,18 @@ pub fn scan_file_globals_with_synth(
                         let intermediates: Vec<String> = names[1..names.len()-1].to_vec();
                         let func_offset: u32 = func.syntax().text_range().start().into();
                         // Through a local bound to a global (`local MT = _G.MyAddon`):
-                        // the global's field, typed by the file's analysis (a slot).
+                        // the global's method.
                         if let Some(global) = aliased_global(&global_alias_roots, root_name, func_offset)
                             && !renamed_local(root_name)
                             && !loop_bound(root_name, func_offset)
                         {
-                            if let Some(ident) = func.identifier().filter(|ident| !ident.has_non_string_bracket_in_chain()) {
-                                let mut names = names.clone();
-                                names[0] = global.to_string();
-                                globals.push(foreign_field_global(&names, func.syntax(), &ident, false, false, owned_path.clone()));
+                            if func.identifier().is_some_and(|ident| !ident.has_non_string_bracket_in_chain()) {
+                                globals.push(ExternalGlobal {
+                                    name: global.to_string(),
+                                    kind: ExternalGlobalKind::Method(intermediates, method_name.clone(), is_colon),
+                                    through_alias: true,
+                                    ..base
+                                });
                             }
                             continue;
                         }
@@ -2567,6 +2610,7 @@ pub fn scan_file_globals_with_synth(
                                 assigned_call_local,
                                 through_local: None,
                                 through_callee: None,
+                                through_alias: false,
                                 moved_from_local: false,
                                 enum_members: false,
                                 inferred_type: None,
@@ -2616,7 +2660,15 @@ pub fn scan_file_globals_with_synth(
                                 }
                                 let mut names = names.clone();
                                 names[0] = global.to_string();
-                                globals.push(foreign_field_global(&names, assign.syntax(), &idents[0], false, target_annotated(assign, 0, exprs.first()), owned_path.clone()));
+                                match assigned_function(assign, unwrap_logical_chain(exprs[0]), &local_function_sigs, owned_path.as_deref()) {
+                                    // A function is the global's method, with its signature.
+                                    Some(base) => {
+                                        let intermediates = names[1..names.len() - 1].to_vec();
+                                        let base = ExternalGlobal { through_alias: true, ..base };
+                                        push_method_global(&mut globals, names[0].clone(), base, &names[names.len() - 1], intermediates, implicit_protected_prefix, None);
+                                    }
+                                    None => globals.push(foreign_field_global(&names, assign.syntax(), &idents[0], false, target_annotated(assign, 0, exprs.first()), owned_path.clone())),
+                                }
                                 continue;
                             }
                             if unrouted_local(root_name, assign_offset) {
@@ -2736,42 +2788,11 @@ pub fn scan_file_globals_with_synth(
                             // exports carry (`ns.M = M`): a function written to it is a
                             // method of the table, as one defined `function M.f()` is.
                             let local_table_root = plain_local_table(root_name, assign_offset);
-                            // When the RHS is a single local function with a captured
-                            // signature, emit a method on the namespace/class so the full
-                            // signature (params/returns/etc.) is preserved cross-file,
-                            // matching `function ns.field(...)`. Otherwise the field would
-                            // degrade to a bare `function` type.
-                            if let Some(rhs_ident) = assigned_ident {
-                                let rhs_names = rhs_ident.names();
-                                if rhs_names.len() == 1
-                                    && let Some(base) = local_function_sigs.get(&rhs_names[0]) {
-                                        // Merge assignment-level annotations (doc comment,
-                                        // @flavor guard) that override the function-level
-                                        // ones, so `--- @flavor retail\nns.f = impl` works.
-                                        let mut merged = base.clone();
-                                        if annotations.doc.is_some() { merged.doc = annotations.doc; }
-                                        if annotations.flavor_guard != 0 { merged.flavor_guard = annotations.flavor_guard; }
-                                        if annotations.deprecated { merged.deprecated = true; }
-                                        let track = if is_addon_root && names.len() == 2 {
-                                            Some(&mut addon_assigned_fields)
-                                        } else { None };
-                                        let methods = if local_table_root {
-                                            local_table_methods.entry(root_name.clone()).or_default()
-                                        } else { &mut globals };
-                                        push_method_global(
-                                            methods, canonical_name, merged,
-                                            &field_name, intermediates, implicit_protected_prefix, track,
-                                        );
-                                        continue;
-                                    }
-                            }
-                            // When the RHS is a function literal, build its full signature
-                            // directly so params/returns survive cross-file (same as when a
-                            // local function is assigned by name above).
-                            if let Expression::Function(func_lit) = &effective {
-                                let base = build_func_external(
-                                    func_lit, assign.syntax(), false, owned_path.as_deref(),
-                                );
+                            // A function (a literal, or a local one by name) is a method on
+                            // the namespace/class, so its full signature (params/returns/etc.)
+                            // is preserved cross-file, matching `function ns.field(...)`.
+                            // Otherwise the field would degrade to a bare `function` type.
+                            if let Some(base) = assigned_function(assign, effective, &local_function_sigs, owned_path.as_deref()) {
                                 let track = if is_addon_root && names.len() == 2 {
                                     Some(&mut addon_assigned_fields)
                                 } else { None };
@@ -2845,6 +2866,7 @@ pub fn scan_file_globals_with_synth(
                                 assigned_call_local,
                                 through_local: None,
                                 through_callee: None,
+                                through_alias: false,
                                 moved_from_local: false,
                                 enum_members: false,
                                 inferred_type,
@@ -3169,6 +3191,7 @@ pub fn scan_file_globals_with_synth(
                     assigned_call_local: None,
                     through_local: None,
                     through_callee: None,
+                    through_alias: false,
                     moved_from_local: false,
                     enum_members: false,
                     inferred_type: None,
@@ -3397,6 +3420,7 @@ pub fn scan_file_globals_with_synth(
                 assigned_call_local,
                 through_local,
                 through_callee: None,
+                through_alias: false,
                 moved_from_local: false,
                 enum_members: false,
                 inferred_type,
@@ -3888,6 +3912,7 @@ pub fn scan_created_globals(
                 assigned_call_local: None,
                 through_local: None,
                 through_callee: None,
+                through_alias: false,
                 moved_from_local: false,
                 enum_members: false,
                 inferred_type: None,
@@ -3909,7 +3934,59 @@ pub fn scan_created_globals(
             });
         }
     }
+    if !out.is_empty() {
+        push_created_global_functions(root, specs, source_path, &mut out);
+    }
     out
+}
+
+/// Push the functions the file defines on the globals its calls create, through the
+/// local such a call initializes (`local f = CreateFrame("Frame", "MyFrame")`, then
+/// `function f:Refresh()` or `f.Refresh = function`), as if defined by the global's
+/// name. The fields written through the local aren't: the file's harvest carries them
+/// on the call's type (`PreResolvedGlobals::deferred_call_globals`).
+fn push_created_global_functions(
+    root: SyntaxNode<'_>,
+    specs: &CreatesGlobalMap,
+    source_path: Option<&Path>,
+    out: &mut Vec<ExternalGlobal>,
+) {
+    let locals = FunctionLocals::collect_with_file_locals(root);
+    let created: Vec<Option<String>> = locals.call_locals.iter()
+        .map(|local| extract_created_global(&local.call, specs))
+        .collect();
+    if created.iter().all(Option::is_none) {
+        return;
+    }
+    // The global and the member `ident` (`f.Refresh`) names on it.
+    let member = |ident: &crate::ast::Identifier<'_>| {
+        let global = created[locals.call_local_root(ident.syntax())?].clone()?;
+        let [_, name]: [String; 2] = ident.names().try_into().ok()?;
+        (!ident.has_non_string_bracket_in_chain()).then_some((global, name))
+    };
+    for node in root.descendants() {
+        let (ident, func, statement) = if let Some(func) = FunctionDefinition::cast(node) {
+            let Some(ident) = func.identifier() else { continue };
+            (ident, func, node)
+        } else if let Some(assign) = Assign::cast(node)
+            && let (Some(targets), Some(values)) = (assign.variable_list(), assign.expression_list())
+            && let [ident] = targets.identifiers().as_slice()
+            && let [Expression::Function(func)] = values.expressions().as_slice()
+            && !ident.has_prefix_expr_base()
+        {
+            (*ident, *func, node)
+        } else {
+            continue;
+        };
+        if let Some((name, method)) = member(&ident) {
+            let is_colon = ident.is_call_to_self();
+            out.push(ExternalGlobal {
+                name,
+                kind: ExternalGlobalKind::Method(Vec::new(), method, is_colon),
+                ..build_func_external(&func, statement, is_colon, source_path)
+            });
+        }
+    }
 }
 
 /// The statement `call` is the only value of: its right-hand side, or the effective
@@ -3989,7 +4066,9 @@ pub(crate) fn call_initializes_local(call: &FunctionCall<'_>, name: &str) -> boo
 /// If `call` invokes a `@creates-global` function (per `specs`) with a
 /// string-literal at the name parameter, return the created global's name (e.g.
 /// `CreateFrame("Button", "X")` → `Some("X")`). The global's *type* is not
-/// derived here — it is harvested from the call's resolved return type.
+/// derived here — it is harvested from the call's resolved return type. A name with
+/// `$parent` in it is no global's: the game puts the parent frame's name there, so
+/// frames of one literal name are different globals.
 pub(crate) fn extract_created_global(call: &FunctionCall<'_>, specs: &CreatesGlobalMap) -> Option<String> {
     let ident = call.identifier()?;
     if ident.is_call_to_self() { return None; }
@@ -3999,6 +4078,7 @@ pub(crate) fn extract_created_global(call: &FunctionCall<'_>, specs: &CreatesGlo
     let args = call.arguments()?.expressions();
     // 1-based index into the argument list.
     string_literal_value(args.get(spec.name_param.checked_sub(1)?)?)
+        .filter(|name| !name.to_ascii_lowercase().contains("$parent"))
 }
 
 /// Extract named fields from a table constructor as a `TableLiteral` annotation.

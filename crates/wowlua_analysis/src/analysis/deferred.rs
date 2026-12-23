@@ -118,6 +118,9 @@ pub struct DeferredCallGlobal {
     /// A `@creates-global` creating call, rather than an `X = <call>` right-hand
     /// side.
     pub created: bool,
+    /// Whether a file assigns the global a call by name, whatever `created` says of
+    /// the call harvested: `X = CreateFrame("Frame", "X")` is both.
+    pub assigned: bool,
     /// For `X = w`, the local `w` the call initializes.
     pub local: Option<String>,
 }
@@ -913,13 +916,15 @@ impl Ir {
         }
         let ty = if let Some(dcg) = self.ext.deferred_call_globals.get(&sym_idx) {
             let path = dcg.path.clone();
-            let Some(ty) = resolve_deferred_call_global_type(&self.ext, sym_idx) else { return };
-            self.deferred_dep_files.insert(path);
+            let ty = resolve_deferred_call_global_type(&self.ext, sym_idx);
             // The fields files write on it (`MyFrame.x = v`) are slots of their own.
-            match self.ext.call_global_instances.get(&sym_idx) {
-                Some(&instance) => with_instance_table(ty, instance),
+            let ty = match self.ext.call_global_instances.get(&sym_idx) {
+                Some(&instance) => self.call_object_with_instance(ty, instance),
                 None => ty,
-            }
+            };
+            let Some(ty) = ty else { return };
+            self.deferred_dep_files.insert(path);
+            ty
         } else if let Some(spec) = self.ext.deferred_slot_globals.get(&sym_idx) {
             // A harvest reads a global the workspace build gives a table as that
             // table: what other values files write it matter where it is read,
@@ -947,6 +952,54 @@ impl Ir {
             ver.resolved_type = Some(ty);
         }
         self.symbol_overlay.insert(sym_idx, precise);
+    }
+
+    /// Note what the call creating the global whose object `instance` is part of says of
+    /// it, for `undefined-field` ([`Self::instance_calls`]).
+    pub(crate) fn note_instance_call(&mut self, instance: TableIndex) {
+        if self.instance_calls.contains_key(&instance) || !self.is_named_call_global_instance(instance) {
+            return;
+        }
+        let ext = Arc::clone(&self.ext);
+        let mut said = InstanceCall::Unknown;
+        for (&sym, _) in ext.call_global_instances.iter().filter(|&(_, &t)| t == instance) {
+            let Some(call) = ext.deferred_call_globals.get(&sym) else { continue };
+            self.deferred_dep_files.insert(call.path.clone());
+            if !call.assigned { continue; }
+            match resolve_deferred_call_global_type(&ext, sym) {
+                None | Some(ValueType::Any | ValueType::Nil) => continue,
+                ty => said = match self.call_object_with_instance(ty, instance) {
+                    Some(ValueType::Table(_)) => InstanceCall::Table,
+                    _ => InstanceCall::Object,
+                },
+            }
+        }
+        self.instance_calls.insert(instance, said);
+    }
+
+    /// The type of a global a call creates, `ty` (`None` where the call's file can't
+    /// type it), whose `instance` holds what files write on it: both, or the instance
+    /// alone where the call adds nothing to what the global's own definitions, which
+    /// name it, say (`X = Lib:New("X")` returning a `table`, `X = setmetatable({}, mt)`).
+    fn call_object_with_instance(&self, ty: Option<ValueType>, instance: TableIndex) -> Option<ValueType> {
+        if self.table(instance).class_name.is_none() {
+            return ty.map(|ty| with_instance_table(ty, instance));
+        }
+        let ty = ty.and_then(|ty| {
+            let mut members = match ty {
+                ValueType::Intersection(members) => members,
+                other => vec![other],
+            };
+            drop_defined_members(&mut members, instance, &self.ext);
+            match members.len() {
+                0 | 1 => members.pop(),
+                _ => Some(ValueType::Intersection(members)),
+            }
+        }).filter(|ty| match ty.strip_nil() {
+            ValueType::Any | ValueType::Nil => false,
+            other => !self.is_generic_table(&other),
+        });
+        Some(ty.map_or(ValueType::Table(Some(instance)), |ty| with_instance_table(ty, instance)))
     }
 
     /// Ensure the per-file `overlay_fields` holds a precise `FieldInfo` for a
@@ -1996,6 +2049,35 @@ fn without_instance_tables(ty: ValueType, ext: &PreResolvedGlobals) -> ValueType
         }
         other => other,
     }
+}
+
+/// What the call creating a global says of its object ([`Ir::instance_calls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceCall {
+    /// Nothing: its value is unknown, or only the frame's name ties what files define
+    /// on it to the global, so it may have members no file is seen to write.
+    Unknown,
+    /// That it is a table: what files write on it is all there is.
+    Table,
+    /// A type of its own (`Frame`), beside what files write.
+    Object,
+}
+
+/// Take out of `members`, what a file types a global a call creates as, the functions
+/// it carries that `instance`, the global's own table, holds with their declarations
+/// (`function MyFrame:Refresh()`), and the members then saying no more than "a table".
+fn drop_defined_members(members: &mut Vec<ValueType>, instance: TableIndex, ext: &PreResolvedGlobals) {
+    let defined = |name: &str| ext.table(instance).fields.get(name)
+        .is_some_and(|fi| matches!(ext.expr(fi.expr), Expr::FunctionDef(_)));
+    members.retain_mut(|member| {
+        if let ValueType::TableShape(shape) = member {
+            shape.fields.retain(|(name, _)| !defined(name));
+            shape.field_defs.retain(|(name, _)| !defined(name));
+            !shape.fields.is_empty() || shape.value_type.is_some()
+        } else {
+            *member != ValueType::Table(None)
+        }
+    });
 }
 
 /// `ty`, a call's value, with the table of the fields files write on it
@@ -3276,7 +3358,13 @@ fn harvest_params(
         }
         let ty = ir.param_decl_type(local, i)?;
         let lifted = lift_signature_type(ty, ir, ext, Some(result), Some(path), globals, generics);
-        (!lifted.contains_any()).then_some(lifted)
+        if lifted.contains_any() {
+            return None;
+        }
+        match call_object_receiver(ext, coarse, i) {
+            Some(object) => more_than_object(ir, lifted, object),
+            None => Some(lifted),
+        }
     }).collect()
 }
 
@@ -3331,10 +3419,33 @@ fn mentions_type_variable(ty: &ValueType, name: &str) -> bool {
 /// Whether the build left parameter `pos` of the workspace function `coarse` untyped
 /// (no `@param`, nor a type it gave, as a `:` method's receiver): the parameters
 /// whose type the defining file's analysis supplies ([`harvest_params`],
-/// `Analysis::overlay_own_functions`).
+/// `Analysis::overlay_own_functions`). So is the receiver of a method of a global a
+/// call creates, which the file knows the call's type of.
 fn untyped_param(ext: &PreResolvedGlobals, coarse: &crate::types::Function, pos: usize) -> bool {
     coarse.param_annotations.get(pos).is_some_and(crate::annotations::annotation_type_is_empty)
-        && ext.sym(coarse.args[pos]).versions.get(coarse.param_version(pos)).is_some_and(|v| v.resolved_type.is_none())
+        && (ext.sym(coarse.args[pos]).versions.get(coarse.param_version(pos)).is_some_and(|v| v.resolved_type.is_none())
+            || call_object_receiver(ext, coarse, pos).is_some())
+}
+
+/// The table of what files write on a global a call creates
+/// (`PreResolvedGlobals::call_global_instances`) that the build typed parameter `pos`
+/// of `coarse` as, the receiver of a method defined on that global.
+fn call_object_receiver(ext: &PreResolvedGlobals, coarse: &crate::types::Function, pos: usize) -> Option<TableIndex> {
+    match ext.sym(*coarse.args.get(pos)?).versions.get(coarse.param_version(pos))?.resolved_type {
+        Some(ValueType::Table(Some(idx))) if ext.is_call_global_instance(idx) => Some(idx),
+        _ => None,
+    }
+}
+
+/// `ty`, what a file types the object of the global holding `object` as, where it says
+/// more than `object` and "a table" do.
+fn more_than_object(ir: &Ir, ty: ValueType, object: TableIndex) -> Option<ValueType> {
+    let ValueType::Intersection(mut members) = ty else {
+        return (!ir.is_generic_table(&ty)).then_some(ty);
+    };
+    members.retain(|m| !ir.is_generic_table(m));
+    let more = members.iter().any(|m| *m != ValueType::Table(Some(object)));
+    more.then_some(ValueType::Intersection(members))
 }
 
 /// The resolved type of every call-typed global defined in `path` (`None` when
@@ -4876,6 +4987,16 @@ fn lift_local_type_to_ext_depth(
                 }
             }
             lifted.extend(own);
+            let instance = lifted.iter().find_map(|m| match m {
+                ValueType::Table(Some(idx)) if ext.is_call_global_instance(*idx) => Some(*idx),
+                _ => None,
+            });
+            if let Some(instance) = instance {
+                drop_defined_members(&mut lifted, instance, ext);
+            }
+            if lifted.len() == 1 {
+                return lifted.remove(0);
+            }
             ValueType::Intersection(lifted)
         }
         ValueType::OpaqueAlias(name, inner) => {

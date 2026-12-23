@@ -2840,6 +2840,109 @@ fn slot_frames_crossfile() {
         .expect("run crossfile-types");
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(report.contains(", 0 of which disagree"), "{report}");
+    // A method of the frame's declared class that a file defines through the global
+    // is one definition, not one of the class and another of the global.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wowlua_ls"))
+        .args(["dump-types", "tests/slot-frames", "--with-stubs"])
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run dump-types");
+    let hovers = String::from_utf8_lossy(&output.stdout);
+    let hover = hovers.lines().find(|l| l.starts_with("options_main.lua:2:16 ")).unwrap_or_default();
+    assert_eq!(hover.matches("LoadAndShow(").count(), 1, "{hover}");
+}
+
+// Functions defined through a file-level local alias of a global table, of the addon
+// namespace or of a class keep their annotations in other files (issue #70). Needs
+// the stubs for the `@secret-guard` case.
+#[test]
+fn global_alias_methods_crossfile() {
+    for lua_file in [
+        "tests/global-alias-methods/other_name.lua",
+        "tests/global-alias-methods/user.lua",
+        "tests/global-alias-methods/value_user.lua",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: true,
+            scan_dir: Some("tests/global-alias-methods"),
+        });
+    }
+}
+
+// A global a call creates keeps the call's type beside the methods and fields files
+// give it by name (issue #71), and the functions given it through the local holding
+// it (`local f = CreateFrame("Frame", "Name")`) keep their annotations in other files.
+// Needs the stubs' `CreateFrame`.
+#[test]
+fn call_global_methods_crossfile() {
+    for lua_file in [
+        "tests/call-global-methods/frame.lua",
+        "tests/call-global-methods/library.lua",
+        "tests/call-global-methods/extra.lua",
+        "tests/call-global-methods/local_frame.lua",
+        "tests/call-global-methods/user.lua",
+        "tests/call-global-methods/open.lua",
+        "tests/call-global-methods/open_alias.lua",
+        "tests/call-global-methods/open_user.lua",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: true,
+            scan_dir: Some("tests/call-global-methods"),
+        });
+    }
+}
+
+// Find References and Rename reach every use of a method of a global a call creates,
+// from its definition and from any use, in every file, and no same-named method of
+// another such global.
+#[test]
+fn call_global_methods_references() {
+    let dir = std::path::Path::new("tests/call-global-methods");
+    let pg = fresh_workspace_globals(dir);
+    let files: Vec<(&str, String, wowlua_ls::syntax::tree::SyntaxTree, AnalysisResult)> =
+        ["frame.lua", "extra.lua", "local_frame.lua", "user.lua", "open.lua", "open_user.lua"].into_iter().map(|file| {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            let tree = wowlua_ls::syntax::parser::parse(&text);
+            let mut a = Analysis::new_with_tree(&tree, Arc::clone(&pg), AnalysisConfig::default());
+            a.resolve_types();
+            let result = a.into_result();
+            (file, text, tree, result)
+        }).collect();
+    // Each method's uses, written with the receiver they have there.
+    let methods: [(&str, &[(&str, &str)]); 5] = [
+        ("Refresh", &[
+            ("frame.lua", "CallFrame:Refresh("), ("extra.lua", "self:Refresh(true"), ("extra.lua", "self:Refresh(count"),
+            ("user.lua", "\nCallFrame:Refresh("), ("user.lua", "CallFrameAlias:Refresh("),
+        ]),
+        ("Extra", &[
+            ("frame.lua", "self:Extra("), ("frame.lua", "\nCallFrame:Extra("), ("extra.lua", "CallFrame:Extra("),
+            ("user.lua", "CallFrame:Extra("),
+        ]),
+        ("Refresh", &[("local_frame.lua", "F:Refresh("), ("user.lua", "\nCallLocalFrame:Refresh(")]),
+        ("Set", &[("local_frame.lua", "block:Set(n"), ("user.lua", "CallBlockOne:Set(")]),
+        // One replacing the frame's own.
+        ("Hide", &[("open.lua", "CallOverride:Hide(extra"), ("open.lua", "\nCallOverride:Hide("), ("open_user.lua", "\nCallOverride:Hide(")]),
+    ];
+    for (method, uses) in methods {
+        let mut expected: Vec<(&str, u32)> = uses.iter().map(|(file, use_)| {
+            let (_, text, ..) = files.iter().find(|(f, ..)| f == file).unwrap();
+            let at = text.find(use_).unwrap_or_else(|| panic!("{use_:?} in {file}"));
+            (*file, (at + use_.find(method).unwrap()) as u32)
+        }).collect();
+        expected.sort_unstable();
+        for &(from, offset) in &expected {
+            let (_, _, tree, result) = files.iter().find(|(f, ..)| *f == from).unwrap();
+            let target = result.reference_target_at(tree, offset).expect("a reference target");
+            let target = result.promote_to_cross_file(&target).unwrap_or(target);
+            let mut found: Vec<(&str, u32)> = files.iter().flat_map(|(file, _, tree, result)| {
+                result.references_for_target(tree, &target, true, true).into_iter().map(|r| (*file, u32::from(r.start())))
+            }).collect();
+            found.sort_unstable();
+            assert_eq!(found, expected, "{method} from {from}:{offset}: {target:?}");
+        }
+    }
 }
 
 // A frame a function body creates by name, which writes a member through its

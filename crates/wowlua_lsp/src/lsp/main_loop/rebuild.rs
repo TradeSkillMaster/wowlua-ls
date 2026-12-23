@@ -64,6 +64,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.assigned_call_local == y.assigned_call_local
         && x.through_local == y.through_local
         && x.through_callee == y.through_callee
+        && x.through_alias == y.through_alias
         && x.in_function == y.in_function
         // Constructor entries, ignoring their positional key ranges.
         && x.ctor_fields.len() == y.ctor_fields.len()

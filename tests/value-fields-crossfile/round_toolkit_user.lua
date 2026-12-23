@@ -45,7 +45,7 @@ for name, mod in RoundSub:IterateModules() do
 end
 
 Addon.ToggleButton:UpdateTip()
---                 ^ hover: (method) function Button:UpdateTip()
+--                 ^ hover: (method) function RoundToggleButton:UpdateTip()
 
 local iconLib = LibStub("RoundIconLib-1.0")
 --    ^ hover: (local) iconLib: RoundIconLib-1.0 {\n  Debug: fun(self: RoundIconLib-1.0, ...)\n}

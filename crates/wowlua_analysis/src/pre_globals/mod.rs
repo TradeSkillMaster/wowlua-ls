@@ -1570,7 +1570,8 @@ fn settle_instance_tables(
 /// is skipped too: it would put a guessed type on the class's sub-table.
 ///
 /// A deep *method definition* (`function C.sub.f()`) walks into a field the class
-/// has, or one the workspace assigns a table constructor (`table_writes`); any
+/// has, or one the workspace assigns a table constructor or writes through a local
+/// holding the class's global (`table_writes`); any
 /// other first segment is taken for an `@accessor` (see [`Self::enter_field_path`]).
 ///
 /// `walked_ctor_tables` holds the constructor entries such a write or definition
@@ -1636,6 +1637,11 @@ impl<'a> ClassFieldPaths<'a> {
                     {
                         walkable.insert(key);
                     }
+                }
+                // Written through a local holding the global (`A.Sub = {}`): the scan
+                // doesn't say what, but a function defined in it says it is a table.
+                ExternalGlobalKind::ForeignField(path, field) if path.is_empty() => {
+                    table_writes.insert((g.name.as_str(), field.as_str()));
                 }
                 ExternalGlobalKind::Table if g.declares_class => {
                     let Some(AnnotationType::Simple(class)) = g.returns.first() else { continue };
@@ -3305,7 +3311,7 @@ impl BuildContext {
                     && let Some(path) = &g.source_path
                 {
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, local: None,
+                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, assigned: false, local: None,
                     });
                 }
                 if g.flavor_guard != 0 {

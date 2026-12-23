@@ -483,6 +483,11 @@ pub struct ExternalGlobal {
     /// class (`settle_call_classes`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub through_callee: Option<String>,
+    /// A function defined through a local holding the global (`local A = _G.X`,
+    /// `function A:m()`): says the global has it, not what the global is, where a
+    /// file assigns that another value (`X = ns`). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub through_alias: bool,
     /// An entry the build moved from the local it was written through to a field
     /// the local is assigned to (`settle_call_classes`: `w.x = 1` with `t.f = w`
     /// as `t.f.x = 1`). No harvest keys a write through the local at the field's
@@ -638,6 +643,7 @@ impl ExternalGlobal {
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            through_alias: false,
             moved_from_local: false,
             enum_members: false,
             inferred_type: None,
@@ -1754,6 +1760,7 @@ pub fn scan_method_funcall_self_fields(
             assigned_call_local: None,
             through_local: None,
             through_callee: None,
+            through_alias: false,
             moved_from_local: false,
             enum_members: false,
             inferred_type: None,
