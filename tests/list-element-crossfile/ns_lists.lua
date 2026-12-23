@@ -37,6 +37,15 @@ function ns.NextPending()
     return pending
 end
 
+-- A list and a map another file clears.
+ns.recent = {}
+ns.sizes = {}
+---@param item CrossItem
+function ns.Touch(item)
+    tinsert(ns.recent, item)
+    ns.sizes[item.name] = #item.name
+end
+
 -- A map built in a field keeps the scan's type: reading it back through a key
 -- isn't the union of every entry's type.
 ---@param enabled boolean?

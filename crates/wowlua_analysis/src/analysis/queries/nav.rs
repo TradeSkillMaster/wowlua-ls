@@ -1068,7 +1068,7 @@ impl AnalysisResult {
         let table_idx = if let Some(child) = child_ident {
             if has_bracket {
                 // Bracket index: the receiver's element type
-                let value_type = self.bracket_receiver_element_type(&child, scope_offset)?;
+                let value_type = self.bracket_receiver_element_type(&child, self.bracket_key_kinds(node, scope_offset), scope_offset)?;
                 let bracket_idx = Self::extract_table_idx(&value_type)?;
                 // Chain any remaining direct Name tokens as field accesses
                 let mut idx = bracket_idx;
@@ -1128,17 +1128,30 @@ impl AnalysisResult {
         }
     }
 
-    /// The element type `t[k]` reads off the bracket receiver `node`: its
-    /// table's `value_type`, or the element type of a list or map carried
-    /// across files inline (`TableShape`).
-    fn bracket_receiver_element_type(&self, node: &SyntaxNode, scope_offset: TextSize) -> Option<ValueType> {
+    /// The kinds of key the bracket access `node` reads its table with.
+    fn bracket_key_kinds(&self, node: &SyntaxNode, scope_offset: TextSize) -> KeyKinds {
+        let Some(key) = node.children().nth(1) else { return KeyKinds::ANY };
+        match key.kind() {
+            SyntaxKind::Literal => match key.first_token().map(|t| t.kind()) {
+                Some(SyntaxKind::Number) => KeyKinds::LIST,
+                Some(SyntaxKind::String) => KeyKinds::STRING,
+                _ => KeyKinds::ANY,
+            },
+            _ => self.resolve_identifier_to_type(&key, scope_offset).map_or(KeyKinds::ANY, |ty| self.ir.key_kinds(&ty)),
+        }
+    }
+
+    /// The element type `t[k]` reads off the bracket receiver `node` with a key of
+    /// `kinds`: its table's, or that of a list or map carried across files inline
+    /// (`TableShape`).
+    fn bracket_receiver_element_type(&self, node: &SyntaxNode, kinds: KeyKinds, scope_offset: TextSize) -> Option<ValueType> {
         if let Some(idx) = self.resolve_identifier_to_table(node, scope_offset) {
-            return self.table(idx).value_type.clone();
+            return self.ir.element_under(idx, kinds);
         }
         let ty = self.resolve_identifier_to_type(node, scope_offset)?;
         let mut shapes = Vec::new();
         ty.collect_shape_containers(&mut shapes);
-        shapes.first().and_then(|s| s.value_type.as_deref().cloned())
+        shapes.first().and_then(|s| s.element_under(kinds))
     }
 
     /// Resolve an identifier node to its full resolved type (intersection-aware).

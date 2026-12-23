@@ -1,0 +1,5 @@
+{
+  "diagnostics": {
+    "enable": ["redundant-or", "redundant-and", "redundant-condition", "need-check-nil", "nil-index"]
+  }
+}

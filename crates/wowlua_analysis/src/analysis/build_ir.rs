@@ -1957,22 +1957,30 @@ impl<'a> Analysis<'a> {
         if node.kind() != SyntaxKind::BracketAccess {
             return;
         }
-        // The key was lowered with the rest of the target's keys.
-        let Some(key_node) = node.children().nth(1) else { return };
-        let r = key_node.text_range();
-        let (start, end) = (u32::from(r.start()), u32::from(r.end()));
-        let Some(&(key, _, _)) = self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == (start, end)) else {
-            return;
-        };
+        let Some(key) = self.target_key(node) else { return };
         let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, scope_idx)) else {
             return;
         };
         self.ir.deferred_element_writes.push((table, key, value));
     }
 
-    /// The read of a plain `a.b.c` chain, built without recording a field access
-    /// site.
+    /// The key of the bracket access `node` in a write's target, which was lowered with
+    /// the rest of the target's keys.
+    fn target_key(&self, node: SyntaxNode<'a>) -> Option<ExprId> {
+        let r = node.children().nth(1)?.text_range();
+        let range = (u32::from(r.start()), u32::from(r.end()));
+        self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == range).map(|&(key, _, _)| key)
+    }
+
+    /// The read of a write target's `a.b.c` or `a.b[k]` chain, built without recording a
+    /// field access site.
     fn field_chain_expr(&mut self, node: SyntaxNode<'a>, scope_idx: ScopeIndex) -> Option<ExprId> {
+        if node.kind() == SyntaxKind::BracketAccess {
+            let key = self.target_key(node)?;
+            let table = ensure_sufficient_stack(|| self.field_chain_expr(node.children().next()?, scope_idx))?;
+            let literal_key = crate::ast::extract_bracket_literal_key(node);
+            return Some(self.ir.push_expr(Expr::BracketIndex { table, key, literal_key }));
+        }
         let name = node.children_with_tokens()
             .filter_map(|c| c.into_token())
             .filter(|t| t.kind() == SyntaxKind::Name)
@@ -2833,6 +2841,10 @@ impl<'a> Analysis<'a> {
                             }
                         }
                     }
+                // An element of an element (`name[a][b] = value`).
+                if !base_is_root_name {
+                    self.record_field_element_write(ident, scope_idx, expr_id);
+                }
             }
         }
     }
@@ -3848,9 +3860,11 @@ impl<'a> Analysis<'a> {
             event_params: None,
             narrows_arg: None,
             stores_into: None,
+            element_returns: Vec::new(),
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: super::guard_functions::infer_guard(func, inject_self),
+            filled_params: super::element_writes::infer_filled_params(func, inject_self),
         };
         if inject_self {
             function.args.push(self.ir.insert_symbol(SymbolIdentifier::Name("self".to_string()), new_scope_idx, node));

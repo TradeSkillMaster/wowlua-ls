@@ -347,10 +347,14 @@ impl AnalysisResult {
         let mut overlays: Vec<(TableIndex, &String, &FieldInfo)> = self.ir.overlay_fields.iter()
             .flat_map(|(&table, fields)| fields.iter().map(move |(name, fi)| (table, name, fi)))
             .filter(|(_, _, fi)| self.ir.is_slot_primary(fi.expr))
+            // ... and the ones this file fills, which its own writes alone type.
+            .chain(self.ir.scan_field_takeovers.iter()
+                .filter(|(scanned, (table, _))| table.is_external() && self.ir.is_slot_primary(**scanned))
+                .filter_map(|(_, (table, name))| Some((*table, name, self.ir.overlay_fields.get(table)?.get(name)?))))
             .collect();
         overlays.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         for (table, name, fi) in overlays {
-            for &value in fi.extra_exprs.iter().filter(|e| !e.is_external() && !written.contains(e)) {
+            for &value in std::iter::once(&fi.expr).chain(&fi.extra_exprs).filter(|e| !e.is_external() && !written.contains(e)) {
                 if emitted.insert(value) {
                     out.push((WrittenSlot::Field(table, name.clone()), SlotWrite::Value(value), true));
                 }

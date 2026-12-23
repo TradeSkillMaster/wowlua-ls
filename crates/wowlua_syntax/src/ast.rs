@@ -296,23 +296,26 @@ impl<'a> Identifier<'a> {
             }
         ) || matches!(self.node.kind(), SyntaxKind::MethodCall)
     }
+    /// Returns true when the chain goes through a call (`f().c`, `a:M()[k]`). One in
+    /// a key (`t[f(x)]`) only picks the element.
     pub fn contains_call(&self) -> bool {
-        Self::has_call_descendant(self.node)
-    }
-
-    fn has_call_descendant(node: SyntaxNode<'a>) -> bool {
-        for child in node.children() {
-            match child.kind() {
+        let mut node = self.node;
+        loop {
+            match node.kind() {
                 SyntaxKind::MethodCall | SyntaxKind::FunctionCall => return true,
                 SyntaxKind::NameRef | SyntaxKind::DotAccess | SyntaxKind::BracketAccess => {
-                    if ensure_sufficient_stack(|| Self::has_call_descendant(child)) {
-                        return true;
-                    }
+                    let Some(base) = node.children().next() else { return false };
+                    node = base;
                 }
-                _ => {}
+                _ => return false,
             }
         }
-        false
+    }
+
+    /// Whether the chain or a key in it (`t[f(x)]`) calls something: reading it isn't
+    /// free of what a call does.
+    pub fn calls_anything(&self) -> bool {
+        self.node.descendants().any(|n| matches!(n.kind(), SyntaxKind::MethodCall | SyntaxKind::FunctionCall))
     }
 
     pub fn is_indexed_expression(&self) -> bool {

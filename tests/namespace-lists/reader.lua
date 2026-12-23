@@ -37,7 +37,7 @@ local shared = addonTable.Shared[1]
 local draft = addonTable.Draft
 --    ^ hover: (local) draft: string[]?
 local flagged = addonTable.Flagged
---    ^ hover: (local) flagged: table
+--    ^ hover: (local) flagged: string[] | boolean
 
 ---@param enabled boolean?
 local function setEnabled(enabled) end

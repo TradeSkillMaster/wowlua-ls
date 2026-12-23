@@ -84,8 +84,8 @@ tinsert(codes, 5)
 local codesRef = codes
 --    ^ hover: (local) codesRef: (string | number)[]
 
--- An appended nil-able value stores only its non-nil part, for an insert and a
--- `t[#t + 1]` write alike; a write to any other key can leave a nil in its slot.
+-- A nil-able value stores only its non-nil part, for an insert, a `t[#t + 1]` write
+-- and one to any other key alike: storing nil leaves the slot empty.
 local function collect()
     local list = {}
     tinsert(list, findItem())
@@ -106,7 +106,7 @@ local function byIndex(n)
     local results = {}
     for i = 1, n do results[i] = findItem() end
     local result = results[1]
-    --    ^ hover: (local) result: ListItem?
+    --    ^ hover: (local) result: ListItem {
 end
 
 -- Table-constructor values and nested lists.
@@ -346,9 +346,8 @@ local typedState = {
 tinsert(typedState.names, 5)
 --                        ^ diag: type-mismatch
 
--- A table written other keys through a field is a map — often scratch state
--- reused for unrelated contents — which what's added through the field doesn't
--- type: its elements read `any`, and passing it on isn't checked against an insert.
+-- A table written both ways — often scratch state reused for unrelated contents — reads
+-- its list elements under a number, and passes for one holding either.
 ---@param result table<number, string>
 local function fillNames(result) end
 
@@ -358,7 +357,9 @@ local function reuseScratch(slot)
     scratch.temp["_" .. slot] = "name"
     fillNames(scratch.temp)
     local reused = scratch.temp[1]
-    --    ^ hover: (local) reused: any
+    --    ^ hover: (local) reused: number
+    local named = scratch.temp["_" .. slot]
+    --    ^ hover: (local) named: string
 end
 
 -- A generic call with no `T`-typed argument stores nothing.

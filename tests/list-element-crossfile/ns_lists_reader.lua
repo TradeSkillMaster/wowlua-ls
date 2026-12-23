@@ -19,3 +19,15 @@ local function setEnabled(enabled) end
 local function readDefault(name)
     setEnabled(ns.Config.Defaults[name])
 end
+
+-- A file clearing a table another fills reads what that one puts there.
+function ns.ClearRecent()
+    ns.recent = nil
+    ns.sizes = nil
+end
+function ns.ReadRecent()
+    local recent = ns.recent
+    --    ^ hover: (local) recent: CrossItem[]?
+    local sizes = ns.sizes
+    --    ^ hover: (local) sizes: table<string, number>?
+end

@@ -1322,6 +1322,7 @@ impl CtorEntryScan<'_> {
             returns_enum: false,
             secret: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         }
     }
 }
@@ -1526,6 +1527,7 @@ fn build_func_external(
         returns_enum: annotations.returns_enum,
         secret,
         inferred_guard: crate::analysis::guard_functions::infer_guard(func, is_colon),
+        filled_params: crate::analysis::element_writes::infer_filled_params(func, is_colon),
     }
 }
 
@@ -2581,6 +2583,7 @@ pub fn scan_file_globals_with_synth(
                                 returns_enum: false,
                                 secret: None,
                                 inferred_guard: None,
+                                filled_params: Vec::new(),
                             });
                             // A constructor's entries: a class's methods, or the global's own
                             // table's entries.
@@ -2859,6 +2862,7 @@ pub fn scan_file_globals_with_synth(
                                 returns_enum: false,
                                 secret: None,
                                 inferred_guard: None,
+                                filled_params: Vec::new(),
                             });
                             match (ctor, &annotations.class) {
                                 (Some(tc), Some(class_name)) => ctor_entries.push(&mut globals, CtorEntries::Methods, class_name, &[], &tc),
@@ -3182,6 +3186,7 @@ pub fn scan_file_globals_with_synth(
                     returns_enum: false,
                     secret: None,
                     inferred_guard: None,
+                    filled_params: Vec::new(),
                 });
                 continue;
             }
@@ -3409,6 +3414,7 @@ pub fn scan_file_globals_with_synth(
                 returns_enum: false,
                 secret: None,
                 inferred_guard: None,
+                filled_params: Vec::new(),
             });
         }
     }
@@ -3899,6 +3905,7 @@ pub fn scan_created_globals(
                 returns_enum: false,
                 secret: None,
                 inferred_guard: None,
+                filled_params: Vec::new(),
             });
         }
     }

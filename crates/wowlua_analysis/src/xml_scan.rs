@@ -1285,6 +1285,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             returns_enum: false,
             secret: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         });
     }
 
@@ -1355,6 +1356,7 @@ fn finalize_frame(mut ctx: FrameContext, path: &Path, scan: &mut ScanContext) {
             returns_enum: false,
             secret: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         });
     }
 }

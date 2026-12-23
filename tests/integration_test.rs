@@ -1169,6 +1169,51 @@ fn list_element_inference() {
 }
 
 #[test]
+fn keyed_element_inference() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/keyed-element-inference.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn keyed_element_checks() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/keyed-element-checks/checks.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/keyed-element-checks"),
+    });
+}
+
+// Tables filled by `t[key] = value` read alike in the file filling them and in others.
+#[test]
+fn keyed_element_crossfile() {
+    for lua_file in [
+        "tests/keyed-element-crossfile/defs.lua",
+        "tests/keyed-element-crossfile/early.lua",
+        "tests/keyed-element-crossfile/reader.lua",
+    ] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: true,
+            scan_dir: Some("tests/keyed-element-crossfile"),
+        });
+    }
+}
+
+#[test]
+fn keyed_elements_agree_across_files() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wowlua_ls"))
+        .args(["crossfile-types", "tests/keyed-element-crossfile"])
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run crossfile-types");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains(", 0 of which disagree"), "{report}");
+}
+
+#[test]
 fn list_element_crossfile() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/list-element-crossfile/user.lua",
@@ -1333,11 +1378,11 @@ fn ace_addon_scan_classes() {
     let (pg, configs) = scan_with_stub_decls(&dir);
     let analyze = |file: &str, locals: &[&str]| scan_hovers_and_warnings(&pg, &configs, &dir.join(file), locals);
 
-    // A global addon: its `self.items` list is typed by the file's inserts;
-    // `self.counts`, written keys, reads `any`.
+    // A global addon: its `self.items` list is typed by the file's inserts,
+    // and `self.counts` by its keyed writes.
     let (hovers, _) = analyze("global_addon.lua", &["first", "count"]);
     assert!(hovers[0].starts_with("(local) first: AceGlobalItem"), "{}", hovers[0]);
-    assert_eq!(hovers[1], "(local) count: any");
+    assert_eq!(hovers[1], "(local) count: number");
 
     // An addon named by the file's `...` is its folder's class in every file: the
     // fields its methods write are read in `module.lua` with their types, and

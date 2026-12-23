@@ -120,7 +120,7 @@ impl<'a> Analysis<'a> {
         // are ever stored, so None always means "no cached result" — never "resolved to nothing".
         self.resolved_expr_cache.resize(self.ir.exprs.len(), None);
         self.resolving_exprs.resize(self.ir.exprs.len(), false);
-        self.type_overlay_list_fields();
+        self.type_overlay_element_fields();
         let field_maps = self.collect_deferred_element_writes();
         self.collect_table_call_args(&field_maps);
 
@@ -440,8 +440,10 @@ impl<'a> Analysis<'a> {
                 if !new_resolution {
                     // Last, reads waiting on element types that never resolved
                     // settle; only those still pending need another pass.
-                    if !self.elements_settled && !pending.is_empty() {
+                    if !self.elements_settled && (!pending.is_empty() || self.has_untyped_elements()) {
                         self.elements_settled = true;
+                        // Before the reads waiting on them are tried again.
+                        self.infer_bracket_field_types();
                         continue;
                     }
                     // Then the parameters nothing typed that a returned call's
@@ -1000,6 +1002,8 @@ impl<'a> Analysis<'a> {
         let mut table_indices: Vec<TableIndex> = self.ir.bracket_key_fields.keys().copied().collect();
         table_indices.extend(self.table_call_args.keys().copied()
             .filter(|idx| !self.ir.bracket_key_fields.contains_key(idx)));
+        table_indices.extend(self.table_fill_calls.keys().copied()
+            .filter(|idx| !self.ir.bracket_key_fields.contains_key(idx) && !self.table_call_args.contains_key(idx)));
         let mut made_progress = false;
         for table_idx in table_indices {
             // A map written over the scan's type for a field (`Ir::scanned_field_maps`)
@@ -1015,7 +1019,8 @@ impl<'a> Analysis<'a> {
                         t.value_type = None;
                         continue;
                     }
-                    None => continue,
+                    None if !self.elements_settled => continue,
+                    None => {}
                 }
             }
             let already_resolved = self.ir.tables[table_idx.val()].key_type.is_some();
@@ -1025,6 +1030,10 @@ impl<'a> Analysis<'a> {
             if already_resolved && self.ir.tables[table_idx.val()].value_type_annotated {
                 continue;
             }
+            if self.ir.tables[table_idx.val()].array_fields.is_empty() {
+                made_progress |= self.infer_written_elements(table_idx);
+                continue;
+            }
 
             // If key_type/value_type were already set (Phase 1 literals or earlier
             // fixpoint iteration), update value_type from bracket assignment types.
@@ -1032,22 +1041,22 @@ impl<'a> Analysis<'a> {
             // replaces the original element type (e.g. `parts[i] = parseInt(parts[i])`
             // changes a string[] to number[]).
             // Nil assignments are excluded — writing nil clears a slot, it does not
-            // change the element type of the list (`bracket_written_element`).
+            // change the element type of the list (`written_element`).
             if already_resolved {
                 let bracket_fields = self.ir.bracket_key_fields.get(&table_idx).cloned().unwrap_or_default();
                 let call_writes = self.call_element_writes(table_idx);
                 let mut new_types: Vec<ValueType> = Vec::new();
                 let mut all_resolved = true;
-                for (key_expr, val_expr) in &bracket_fields {
+                for (_, val_expr) in &bracket_fields {
                     if let Some(vt) = self.resolve_expr_to_broad_type(*val_expr) {
-                        if let Some(vt) = self.bracket_written_element(table_idx, *key_expr, vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
+                        if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
                     } else {
                         all_resolved = false;
                     }
                 }
                 for val_expr in call_writes {
                     if let Some(vt) = self.resolve_expr_to_broad_type(val_expr) {
-                        if let Some(vt) = Self::appended_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
+                        if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
                     } else {
                         all_resolved = false;
                     }
@@ -1103,7 +1112,7 @@ impl<'a> Analysis<'a> {
                 keyed_by_writes |= i >= constructor_bracket_count && !self.is_append_key(table_idx, *key_expr);
                 if let Some(vt) = self.resolve_expr_to_broad_type(*val_expr) {
                     // Nil assignments clear a slot — don't include nil in the inferred element type
-                    if let Some(vt) = self.bracket_written_element(table_idx, *key_expr, vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
+                    if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                 } else {
                     all_resolved = false;
                 }
@@ -1116,7 +1125,7 @@ impl<'a> Analysis<'a> {
             }
             for val_expr in call_writes {
                 if let Some(vt) = self.resolve_expr_to_broad_type(val_expr) {
-                    if let Some(vt) = Self::appended_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
+                    if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                 } else {
                     all_resolved = false;
                 }
@@ -1186,7 +1195,7 @@ impl<'a> Analysis<'a> {
     /// give its elements types of one kind (`map_entries_differ`). `None` while one
     /// doesn't resolve.
     fn field_map_entries_agree(&mut self, table_idx: TableIndex) -> Option<bool> {
-        let mut types = self.written_element_types(table_idx, false)?;
+        let mut types = self.written_value_types(table_idx)?;
         for value in self.ir.tables[table_idx.val()].array_fields.clone() {
             let vt = self.resolve_expr_to_broad_type(value)?;
             if !self.is_structurally_duplicate_type(&types, &vt) {
@@ -1211,161 +1220,16 @@ impl<'a> Analysis<'a> {
         Some(Self::broaden_type(resolved))
     }
 
-    /// The element a write appending a `vt` value stores (`table.insert(t, v)`,
-    /// `t[#t + 1] = v`): appending nil stores nothing, so a `T?` appends a `T`.
-    pub(super) fn appended_element(vt: ValueType) -> Option<ValueType> {
-        let vt = vt.strip_nil();
-        (!matches!(&vt, ValueType::Union(members) if members.is_empty())).then_some(vt)
-    }
-
-    /// The element type a bracket write `t[key] = vt` adds to table `table_idx`:
-    /// an append's is `appended_element`, any other key's keeps the nil a `T?`
-    /// may leave in its slot, and a plain `nil` only clears the slot.
-    pub(super) fn bracket_written_element(&self, table_idx: TableIndex, key: ExprId, vt: ValueType) -> Option<ValueType> {
-        if self.is_append_key(table_idx, key) {
-            Self::appended_element(vt)
-        } else {
-            (vt != ValueType::Nil).then_some(vt)
-        }
-    }
-
-    /// Whether elements are written into table `table_idx`: bracket assignments
-    /// (and constructor elements `infer_bracket_field_types` defers) or values
-    /// calls store.
-    fn has_element_writes(&mut self, table_idx: TableIndex) -> bool {
-        self.ir.bracket_key_fields.contains_key(&table_idx) || !self.call_element_writes(table_idx).is_empty()
-    }
-
-    /// The element types the writes into table `table_idx` give it before
-    /// `infer_bracket_field_types` folds them into `value_type`: each bracket
-    /// write's (`bracket_written_element`) and stored value's
-    /// (`appended_element`). `None` while one is unresolved — as in
-    /// `infer_bracket_field_types`, a write of unknown type leaves the element
-    /// type unknown rather than the other writes' union. Bracket values keep
-    /// their exact type when `exact`; stored values are broadened like the
-    /// element type they become.
-    pub(super) fn written_element_types(&mut self, table_idx: TableIndex, exact: bool) -> Option<Vec<ValueType>> {
-        let bracket_fields = self.ir.bracket_key_fields.get(&table_idx).cloned().unwrap_or_default();
-        let mut val_types: Vec<ValueType> = Vec::new();
-        for (key_expr, val_expr) in bracket_fields {
-            let vt = if exact { self.resolve_expr(val_expr)? } else { self.resolve_expr_to_broad_type(val_expr)? };
-            if let Some(vt) = self.bracket_written_element(table_idx, key_expr, vt)
-                && !self.is_structurally_duplicate_type(&val_types, &vt)
-            {
-                val_types.push(vt);
-            }
-        }
-        for val_expr in self.call_element_writes(table_idx) {
-            let vt = self.resolve_expr_to_broad_type(val_expr)?;
-            if let Some(vt) = Self::appended_element(vt)
-                && !self.is_structurally_duplicate_type(&val_types, &vt)
-            {
-                val_types.push(vt);
-            }
-        }
-        Some(val_types)
-    }
-
-    /// Whether `key` is `#t + 1` for table `table_idx`.
-    fn is_append_key(&self, table_idx: TableIndex, key: ExprId) -> bool {
-        let Expr::BinaryOp { op: Operator::Add, lhs, rhs } = self.expr(key) else { return false };
-        matches!(self.expr(*lhs), Expr::UnaryOp { op: Operator::ArrayLength, operand }
-            if self.ir.element_write_tables(*operand).contains(&table_idx))
-            && self.ir.number_literals.get(rhs).and_then(|n| n.parse::<f64>().ok()) == Some(1.0)
-    }
-
-    /// A field of a table defined elsewhere keeps the type the workspace scan
-    /// gave it — copied onto this file's overlay of the field — unless this
-    /// file builds a list in it: stores (`@stores-into`) or appends
-    /// (`t[#t + 1] = v`) into it and writes it no other key, over a scan type
-    /// that says no more than "a table" (`Ir::is_shapeless_scan_table`), having
-    /// written it a table it builds (`Ir::writes_built_table`). The list the
-    /// file builds then types the field, so its elements are tracked
-    /// (`self.list` on an AceAddon object).
-    fn type_overlay_list_fields(&mut self) {
-        let mut listed: HashSet<(TableIndex, String)> = HashSet::default();
-        let mut keyed: HashSet<(TableIndex, String)> = HashSet::default();
-        for (_, expr) in self.ir.local_exprs() {
-            let Expr::FunctionCall { func, args, .. } = expr else { continue };
-            let Some(list_pos) = self.ir.named_function(*func, 0)
-                .and_then(|f| self.func(f).stores_into)
-                .and_then(|n| n.checked_sub(1))
-            else {
-                continue;
-            };
-            if let Some(target) = args.get(list_pos).and_then(|&arg| self.ir.field_read_target(arg)) {
-                listed.insert(target);
-            }
-        }
-        for &(table, key, value) in &self.ir.deferred_element_writes {
-            let Some(target) = self.ir.field_read_target(table) else { continue };
-            if self.ir.appends_to(key, &target) {
-                listed.insert(target);
-            } else if !matches!(self.expr(value), Expr::Literal(ValueType::Nil)) {
-                keyed.insert(target);
-            }
-        }
-        for (base, field) in listed {
-            if !base.is_external() || keyed.contains(&(base, field.clone())) {
-                continue;
-            }
-            // Only the scan's type gives way: an external field's annotation text
-            // isn't kept, so `from_scan` tells it from an authored `@field items table`.
-            let scanned = self.ir.table(base).fields.get(&field).is_some_and(|fi| fi.from_scan);
-            let takes_over = scanned && self.ir.overlay_fields.get(&base).and_then(|fields| fields.get(&field))
-                .is_some_and(|fi| {
-                    fi.annotation_text.is_none()
-                        && fi.annotation.as_ref().is_some_and(|a| self.ir.is_shapeless_scan_table(a))
-                        && std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied())
-                            .any(|write| self.ir.writes_built_table(write, base, &field))
-                });
-            if takes_over && let Some(fi) = self.ir.get_overlay_field_mut(base, &field) {
-                fi.annotation = None;
-                fi.annotation_type_raw = None;
-                let writes: Vec<ExprId> = std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied()).collect();
-                self.ir.mark_unknown_element_tables(writes);
-            }
-        }
-    }
-
-    /// Add the bracket writes into tables a field holds (`deferred_element_writes`)
-    /// to `bracket_key_fields`, now that the file's field writes are all known.
-    /// Only a list's appends (`t[#t + 1] = v`) count: a table written other keys
-    /// through a field is a map, often scratch state reused for unrelated
-    /// contents, which its writes don't type — returned so that no call types it
-    /// either (`collect_table_call_args`).
-    fn collect_deferred_element_writes(&mut self) -> HashSet<TableIndex> {
-        let mut appends = Vec::new();
-        let mut field_maps: HashSet<TableIndex> = HashSet::default();
-        for (table, key, value) in self.ir.deferred_element_writes.clone() {
-            // Clearing a slot writes no element.
-            if matches!(self.expr(value), Expr::Literal(ValueType::Nil)) {
-                continue;
-            }
-            for table_idx in self.ir.element_write_tables(table) {
-                if self.is_append_key(table_idx, key) {
-                    appends.push((table_idx, key, value));
-                } else {
-                    field_maps.insert(table_idx);
-                }
-            }
-        }
-        for (table_idx, key, value) in appends {
-            if !field_maps.contains(&table_idx) {
-                self.ir.bracket_key_fields.entry(table_idx).or_default().push((key, value));
-            }
-        }
-        self.ir.unknown_element_tables.extend(field_maps.iter().copied());
-        field_maps
-    }
-
     /// Strip specific literal values from a type, keeping only the broad category.
     fn broaden_type(vt: ValueType) -> ValueType {
         match vt {
             ValueType::String(_) | ValueType::CaseInsensitive(_) => ValueType::String(None),
             ValueType::Boolean(_) => ValueType::Boolean(None),
+            // The `false` of `f(x) or false` marks a value known to be missing.
             ValueType::Union(types) => {
-                let broad: Vec<ValueType> = types.into_iter().map(Self::broaden_type).collect();
+                let broad: Vec<ValueType> = types.into_iter()
+                    .map(|ty| if ty == ValueType::Boolean(Some(false)) { ty } else { Self::broaden_type(ty) })
+                    .collect();
                 ValueType::make_union(broad)
             }
             other => other,
@@ -3456,7 +3320,9 @@ impl<'a> Analysis<'a> {
             };
             if !table_idx.is_external() {
                 if let Some(fi) = self.ir.tables[table_idx.val()].fields.get_mut(&assign.field_name) {
-                    fi.extra_exprs.push(assign.expr_id);
+                    if !fi.extra_exprs.contains(&assign.expr_id) {
+                        fi.extra_exprs.push(assign.expr_id);
+                    }
                     // Propagate inline annotation if the existing field has none
                     if fi.annotation.is_none() {
                         if let Some(ref ann) = assign.inline_annotation {
@@ -4974,6 +4840,11 @@ impl<'a> Analysis<'a> {
                     && self.is_lateinit_field_expr(lhs)
                 {
                     lhs_type.map(|t| ValueType::union(t, ValueType::Nil))
+                } else if op == Operator::Or
+                    && lhs_type.as_ref().is_some_and(|t| t.is_guaranteed_truthy())
+                    && self.guards_missing_element(lhs)
+                {
+                    lhs_type.map(|t| ValueType::union(t, ValueType::Nil))
                 } else {
                     lhs_type
                 };
@@ -5084,6 +4955,45 @@ impl<'a> Analysis<'a> {
             Expr::ForInVar { iterator_call, var_index, state_expr } => self.resolve_forin_var(*iterator_call, *var_index, *state_expr),
 
             _ => None,
+        }
+    }
+
+    /// Whether `expr` is `t[k] and x`, of an element that may be missing though its type
+    /// doesn't say so: `t[k] and x or y` is `y` then (`t[k] and true or false`).
+    fn guards_missing_element(&mut self, expr: ExprId) -> bool {
+        let Expr::BinaryOp { op: Operator::And, lhs, .. } = *self.expr(self.ir.ungrouped(expr)) else { return false };
+        self.may_miss_element(lhs)
+    }
+
+    /// Whether the condition `expr` may be falsy for a missing element
+    /// ([`Self::guards_missing_element`]): either side of an `and`, both of an `or`.
+    fn may_miss_element(&mut self, expr: ExprId) -> bool {
+        let mut element = self.ir.ungrouped(expr);
+        match *self.expr(element) {
+            Expr::BinaryOp { op: Operator::And, lhs, rhs } => {
+                return ensure_sufficient_stack(|| self.may_miss_element(rhs))
+                    || ensure_sufficient_stack(|| self.may_miss_element(lhs));
+            }
+            Expr::BinaryOp { op: Operator::Or, lhs, rhs } => {
+                return ensure_sufficient_stack(|| self.may_miss_element(lhs))
+                    && (ensure_sufficient_stack(|| self.may_miss_element(rhs))
+                        || self.resolve_expr(rhs).is_some_and(|ty| !ty.is_guaranteed_truthy()));
+            }
+            Expr::SymbolRef(sym, ver) => {
+                let Some(source) = self.sym(sym).versions[ver].type_source else { return false };
+                element = self.ir.ungrouped(source);
+            }
+            _ => {}
+        }
+        let Expr::BracketIndex { table, literal_key, .. } = self.expr(element).clone() else { return false };
+        match self.resolve_expr(table).map(|ty| ty.strip_nil().into_strip_opaque()) {
+            Some(ValueType::Table(Some(idx))) => {
+                self.table(idx).value_type.is_some() && literal_key.is_none_or(|key| !self.ir.has_field(idx, &key))
+            }
+            Some(ValueType::TableShape(shape)) => {
+                shape.value_type.is_some() && literal_key.is_none_or(|key| shape.field(&key).is_none())
+            }
+            _ => false,
         }
     }
 
@@ -5343,6 +5253,68 @@ impl<'a> Analysis<'a> {
             .collect();
         for (primary, extras) in written {
             self.ensure_slot_others(primary, &extras);
+        }
+        self.read_cleared_slots();
+        // One this file types by its own writes (`Ir::scan_field_takeovers`) but only
+        // builds empty (`ns.timers = ns.timers or {}`) holds what the files filling it
+        // put there.
+        let taken: Vec<(ExprId, TableIndex, String)> = self.ir.scan_field_takeovers.iter()
+            .filter(|&(primary, (table, _))| !table.is_external() && self.ir.is_slot_primary(*primary))
+            .map(|(&primary, (table, name))| (primary, *table, name.clone()))
+            .collect();
+        if taken.is_empty() {
+            return;
+        }
+        let filled = self.filled_fields();
+        for (primary, table, name) in taken {
+            if filled.contains(&(table, name.clone())) {
+                continue;
+            }
+            let Some(fi) = self.ir.tables[table.val()].fields.get(&name) else { continue };
+            let writes: Vec<ExprId> = std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied()).collect();
+            let empty = writes.iter().all(|&write| {
+                let tables = self.ir.element_write_tables(write);
+                matches!(self.ir.expr(write), Expr::Literal(ValueType::Nil))
+                    || (!tables.is_empty() && tables.iter().all(|&idx| self.ir.table(idx).is_shapeless() && self.ir.table(idx).array_fields.is_empty()))
+            });
+            if !empty {
+                continue;
+            }
+            let Some(others) = self.ir.slot_field_other_writes(primary).filter(super::deferred::holds_elements) else { continue };
+            let others = self.ir.push_expr(Expr::Literal(others));
+            if let Some(fi) = self.ir.tables[table.val()].fields.get_mut(&name) {
+                fi.expr = others;
+                fi.extra_exprs.clear();
+            }
+        }
+    }
+
+    /// Have the slot fields this file only clears (`ns.cache = nil`) read what the files
+    /// filling them put there, over the scan's bare table.
+    fn read_cleared_slots(&mut self) {
+        let is_nil = |ir: &super::Ir, e: ExprId| matches!(ir.expr(e), Expr::Literal(ValueType::Nil));
+        let cleared = |ir: &super::Ir, fi: &FieldInfo| fi.annotation_text.is_none()
+            && !fi.extra_exprs.is_empty()
+            && fi.extra_exprs.iter().all(|&e| is_nil(ir, e))
+            && fi.annotation.as_ref().is_some_and(|ty| ir.is_shapeless_scan_table(ty))
+            && ir.slot_others.get(&fi.expr).copied().flatten()
+                .is_some_and(|others| matches!(ir.expr(others), Expr::Literal(ty) if super::deferred::holds_elements(ty)));
+        let fields: Vec<(TableIndex, String)> = self.ir.local_tables().map(|(idx, t)| (idx, &t.fields))
+            .chain(self.ir.overlay_fields.iter().map(|(&idx, fields)| (idx, fields)))
+            .flat_map(|(idx, fields)| fields.iter().map(move |(name, fi)| (idx, name, fi)))
+            .filter(|(_, _, fi)| cleared(&self.ir, fi))
+            .map(|(idx, name, _)| (idx, name.clone()))
+            .collect();
+        for (table, name) in fields {
+            let fi = if table.is_external() {
+                self.ir.get_overlay_field_mut(table, &name)
+            } else {
+                self.ir.tables[table.val()].fields.get_mut(&name)
+            };
+            if let Some(fi) = fi {
+                fi.annotation = None;
+                fi.annotation_type_raw = None;
+            }
         }
     }
 
@@ -5857,7 +5829,10 @@ impl<'a> Analysis<'a> {
                             return Some(vt);
                         }
                     }
-                let vt = self.table(*idx).value_type.clone();
+                if self.table(*idx).elements_by_key.is_some() && self.awaits_key(key) {
+                    return None;
+                }
+                let vt = self.element_read(*idx, key);
                 if let Some(ref val) = vt
                     && val.contains_type_variable() {
                         let type_args = self.get_expr_type_args(table_expr);
@@ -5935,7 +5910,11 @@ impl<'a> Analysis<'a> {
                             if !keys.into_iter().all(|key| self.resolve_expr(key).is_some()) {
                                 return None;
                             }
-                            if let Some(vt) = Self::union_of(self.written_element_types(*idx, false)?) {
+                            if self.awaits_key(key) {
+                                return None;
+                            }
+                            let kinds = self.key_kinds_read(key);
+                            if let Some(vt) = self.written_element_type(*idx, false, kinds)? {
                                 return Some(vt);
                             }
                         }
@@ -5978,17 +5957,33 @@ impl<'a> Analysis<'a> {
                 if types.iter().any(|t| matches!(t, ValueType::Table(None))) {
                     return Some(ValueType::Any);
                 }
+                let by_key = |t: &ValueType| match t {
+                    ValueType::Table(Some(idx)) => self.table(*idx).elements_by_key.is_some(),
+                    ValueType::TableShape(shape) => shape.elements_by_key.is_some(),
+                    _ => false,
+                };
+                if types.iter().any(by_key) && self.awaits_key(key) {
+                    return None;
+                }
                 let mut value_types: Vec<ValueType> = Vec::new();
-                let key_type_resolved = self.resolve_expr(key);
+                // A key that may be anything rules no member out, nor one only known to
+                // be `nil` here (a local assigned elsewhere).
+                let key_type_resolved = self.resolve_expr(key)
+                    .and_then(Self::written_element)
+                    .filter(|ty| !ty.contains_any());
                 for t in types {
                     if let ValueType::TableShape(shape) = t {
-                        if let Some(vt) = self.shape_bracket_read(shape, literal_key.as_deref(), key_type_resolved.as_ref())
+                        if let Some(vt) = self.shape_bracket_read(shape, literal_key.as_deref(), key, key_type_resolved.as_ref())
                             && !value_types.iter().any(|existing| self.types_equivalent(existing, &vt)) {
                                 value_types.push(vt);
                             }
                         continue;
                     }
                     if let ValueType::Table(Some(idx)) = t {
+                        // One whose elements aren't typed yet would leave them out.
+                        if self.awaits_elements(*idx) {
+                            return None;
+                        }
                         // Literal key → try named field lookup first
                         if let Some(ref lk) = literal_key
                             && let Some(fi) = self.get_field(*idx, lk).cloned() {
@@ -6005,13 +6000,12 @@ impl<'a> Analysis<'a> {
                         // or table<K,V>|T[] with K — only yield V)
                         if let Some(ref kt) = key_type_resolved
                             && let Some(ref table_kt) = self.table(*idx).key_type
-                            && !kt.is_assignable_to(table_kt)
-                            && !self.is_table_subtype(kt, table_kt) {
+                            && !self.key_may_be(kt, table_kt) {
                                 continue;
                             }
-                        if let Some(vt) = &self.table(*idx).value_type
-                            && !value_types.iter().any(|existing| self.types_equivalent(existing, vt)) {
-                                value_types.push(vt.clone());
+                        if let Some(vt) = self.element_read(*idx, key)
+                            && !value_types.iter().any(|existing| self.types_equivalent(existing, &vt)) {
+                                value_types.push(vt);
                             }
                     }
                 }
@@ -6023,7 +6017,8 @@ impl<'a> Analysis<'a> {
             // Plain `table` (no type params) is the most generic dictionary —
             // bracket access yields any.
             ValueType::Table(None) => Some(ValueType::Any),
-            ValueType::TableShape(shape) => match self.shape_bracket_read(shape, literal_key.as_deref(), None) {
+            ValueType::TableShape(shape) if shape.elements_by_key.is_some() && self.awaits_key(key) => None,
+            ValueType::TableShape(shape) => match self.shape_bracket_read(shape, literal_key.as_deref(), key, None) {
                 None if shape.closed => self.shape_record_read(shape, key),
                 read => read,
             },
@@ -6060,21 +6055,29 @@ impl<'a> Analysis<'a> {
         Some(ValueType::make_union(types))
     }
 
+    /// Whether a key of type `key` may be one a table keyed by `table_key` has: one of
+    /// the types it may be fits.
+    fn key_may_be(&self, key: &ValueType, table_key: &ValueType) -> bool {
+        let fits = |key: &ValueType| key.is_assignable_to(table_key) || self.is_table_subtype(key, table_key);
+        match key {
+            ValueType::Union(members) => fits(key) || members.iter().any(fits),
+            key => fits(key),
+        }
+    }
+
     /// What `t[key]` reads from a table carried across files inline
     /// (`TableShape`): the field a literal key names, else a container's
     /// element type — unless `key` doesn't fit the container's key type.
-    fn shape_bracket_read(&self, shape: &crate::types::TableShape, literal_key: Option<&str>, key: Option<&ValueType>) -> Option<ValueType> {
+    fn shape_bracket_read(&mut self, shape: &crate::types::TableShape, literal_key: Option<&str>, key_expr: ExprId, key: Option<&ValueType>) -> Option<ValueType> {
         if let Some(vt) = literal_key.and_then(|lk| shape.field(lk)) {
             return Some(vt.clone());
         }
-        let (shape_key, vt) = shape.container_types()?;
-        if let Some(kt) = key
-            && !kt.is_assignable_to(&shape_key)
-            && !self.is_table_subtype(kt, &shape_key)
-        {
+        let (shape_key, _) = shape.container_types()?;
+        if key.is_some_and(|kt| !self.key_may_be(kt, &shape_key)) {
             return None;
         }
-        Some(vt.clone())
+        let kinds = if shape.elements_by_key.is_some() { self.key_kinds_read(key_expr) } else { KeyKinds::ANY };
+        shape.element_under(kinds)
     }
 
     /// Resolve `Expr::ForInVar`: type of a for-in loop variable from the iterator function's returns / table key/value types.
@@ -6121,7 +6124,7 @@ impl<'a> Analysis<'a> {
                             match var_idx {
                                 0 => {
                                     let key_types: Vec<ValueType> = table_indices.iter()
-                                        .filter_map(|&ti| self.table(ti).key_type.clone())
+                                        .filter_map(|&ti| self.iterated_types(ti).0)
                                         .collect();
                                     if !key_types.is_empty() {
                                         // Control variable is never nil inside the loop body
@@ -6130,7 +6133,7 @@ impl<'a> Analysis<'a> {
                                 }
                                 1 => {
                                     let val_types: Vec<ValueType> = table_indices.iter()
-                                        .filter_map(|&ti| self.table(ti).value_type.clone())
+                                        .filter_map(|&ti| self.iterated_types(ti).1)
                                         .collect();
                                     if !val_types.is_empty() {
                                         // Lua tables cannot store nil values, so iteration
@@ -6211,13 +6214,14 @@ impl<'a> Analysis<'a> {
             && let Some(arg_type) = self.resolve_expr(table_arg) {
                 let table_indices = super::table_indices_from_type(&arg_type);
                 if !table_indices.is_empty() {
+                    let list_only = self.iterates_list(iter_call);
                     match var_idx {
                         // Lua tables cannot store nil keys or nil values — strip nil
                         // so that iterating a `(T|nil)[]` or `table<K|nil, V|nil>`
                         // gives T/K/V instead of T?/K?/V? in the loop variables.
                         0 => {
                             let key_types: Vec<ValueType> = table_indices.iter()
-                                .filter_map(|&ti| self.table(ti).key_type.clone())
+                                .filter_map(|&ti| self.settled_loop_types(ti, list_only).0)
                                 .collect();
                             if !key_types.is_empty() {
                                 return Some(self.ir.dedupe_union_tables(ValueType::make_union(key_types)).strip_nil());
@@ -6225,7 +6229,7 @@ impl<'a> Analysis<'a> {
                         }
                         1 => {
                             let val_types: Vec<ValueType> = table_indices.iter()
-                                .filter_map(|&ti| self.table(ti).value_type.clone())
+                                .filter_map(|&ti| self.settled_loop_types(ti, list_only).1)
                                 .collect();
                             if !val_types.is_empty() {
                                 return Some(self.ir.dedupe_union_tables(ValueType::make_union(val_types)).strip_nil());
@@ -6236,6 +6240,14 @@ impl<'a> Analysis<'a> {
                 }
             }
         None
+    }
+
+    /// Whether a loop's iterator call takes a list (`ipairs(t)`), meeting none of its
+    /// argument's named fields.
+    fn iterates_list(&mut self, iter_call: ExprId) -> bool {
+        let Expr::FunctionCall { func, .. } = self.expr(iter_call).clone() else { return false };
+        let Some(ValueType::Function(Some(func_idx))) = self.resolve_expr(func) else { return false };
+        matches!(self.func(func_idx).param_annotations.first(), Some(crate::annotations::AnnotationType::Array(_)))
     }
 
     /// Bind a generic iterator function's type variables from the state expression

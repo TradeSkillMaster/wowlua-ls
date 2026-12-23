@@ -497,7 +497,9 @@ impl<'a> Analysis<'a> {
         // arg checks, leaving the binding itself (used for `ipairs` reads etc.)
         // at its precise intersection.
         let mut array_bound_generics: HashSet<String> = HashSet::default();
+        let outer_awaits = std::mem::replace(&mut self.binding_awaits_elements, false);
         let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
+        let awaits_elements = std::mem::replace(&mut self.binding_awaits_elements, outer_awaits);
 
         // Type event-callback params from a literal event name. For:
         //   ---@generic E: FrameEvent
@@ -611,6 +613,10 @@ impl<'a> Analysis<'a> {
         // has one, or after the deferred writes (`variadic_waiting_calls`).
         if waits_on_variadic {
             self.variadic_waiting_calls.insert(expr_id);
+            return None;
+        }
+        // Resolved again once the writes into its table argument type it.
+        if awaits_elements {
             return None;
         }
 
@@ -3166,6 +3172,7 @@ impl<'a> Analysis<'a> {
                 table_arg_calls.insert(arg, (call, pos));
             }
         }
+        self.table_fill_calls = table_call_args.clone();
         self.table_call_args = table_call_args;
         self.table_arg_calls = table_arg_calls;
     }
@@ -4533,9 +4540,11 @@ impl<'a> Analysis<'a> {
                     event_params: None,
                     narrows_arg: None,
                     stores_into: None,
+                    element_returns: Vec::new(),
                     requires_constraints: Vec::new(),
                     returns_self_type_args: None,
                     inferred_guard: None,
+                    filled_params: Vec::new(),
                 });
                 in_progress.pop();
                 ValueType::Function(Some(new_func_idx))

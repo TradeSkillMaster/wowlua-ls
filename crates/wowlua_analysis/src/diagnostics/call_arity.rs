@@ -39,6 +39,13 @@ impl DiagnosticPass for CallArity {
             let func_idx = match callee_type {
                 Some(ValueType::Function(Some(idx))) => idx,
                 Some(ValueType::Table(Some(table_idx))) => {
+                    // A class kept in a table (`classes[name] = class`) as the base they
+                    // share may be any of its subclasses, each constructed its own way.
+                    if super::reads_written_element(analysis, *callee)
+                        && analysis.table(table_idx).constructors.iter().any(|name| analysis.ir.subclass_has_field(table_idx, name))
+                    {
+                        continue;
+                    }
                     if let Some(fi) = analysis.table(table_idx).call_func {
                         is_call_func = true;
                         call_func_is_metamethod = analysis.table(table_idx).call_func_is_metamethod;

@@ -502,7 +502,7 @@ fn mark_membership(expr: &Expression<'_>, suppress: &mut HashSet<u32>, out_guard
 
 fn mark_membership_ident(ident: &Identifier<'_>, suppress: &mut HashSet<u32>, out_guards: &mut Vec<Vec<String>>) {
     // A chain containing a call isn't a pure field-read probe.
-    if ident.contains_call() {
+    if ident.calls_anything() {
         return;
     }
     let path = ident.names();
@@ -573,7 +573,7 @@ fn negation_guard_path(expr: &Expression<'_>) -> Option<Vec<String>> {
         && un.kind() == Operator::Not
         && let Some(inner) = un.get_terms().first()
         && let Expression::Identifier(ident) = unwrap_grouped(inner)
-        && !ident.contains_call()
+        && !ident.calls_anything()
     {
         let path = ident.names();
         if path.len() >= 2 {
@@ -703,6 +703,15 @@ impl DiagnosticPass for UndefinedField {
             // has a fully-known field set that can't grow at runtime, so an unknown
             // field there is always a typo, even inside a condition.
             if membership_suppressed.contains(start) { continue; }
+            // An object kept in a table (`bars[unit] = bar`) is typed by what was stored:
+            // a frame commonly has members this file can't see, as an inferred
+            // intersection does, and one stored as a base class may be of a subclass
+            // that has this member.
+            if super::reads_written_element(analysis, *table)
+                && (analysis.ir.is_stub_object_class(named_idx) || analysis.ir.subclass_has_field(named_idx, field))
+            {
+                continue;
+            }
             // Name the primitive `string` type rather than the internal `stringlib`
             // class for a string-*value* receiver: a `String` type, or a `string`-bearing
             // union that resolved to the library table. A direct read on the `string`

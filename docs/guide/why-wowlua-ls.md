@@ -188,7 +188,36 @@ end
 
 Inserting values of different types gives a union element type. A list annotated with `---@type Item[]`, or created with initial elements (`{ a, b }`), keeps that element type, and inserts are checked against it.
 
-A list held in a field (`self.items = {}`, `ns.queue = {}`) is typed the same way by what's inserted or appended (`t[#t + 1] = v`) through the field. A table that's also written with other keys through the field is used as a map rather than a list, and keeps no element type. Other files see these element types too: through a function returning the list, or through the field itself (`holder.items[1]`, `ns.queue[1]`).
+A list held in a field (`self.items = {}`, `ns.queue = {}`) is typed the same way by what's inserted or appended (`t[#t + 1] = v`) through the field. Other files see these element types too: through a function returning the list, or through the field itself (`holder.items[1]`, `ns.queue[1]`).
+
+### Map inference
+
+A table created as `{}` and filled with `t[key] = value` takes its key and value types from what's written into it, whether it's a local or a field:
+
+```lua
+local private = { counts = {} } -- counts: table<string, number>
+
+---@param name string
+local function add(name)
+    private.counts[name] = (private.counts[name] or 0) + 1
+end
+
+---@class Cache
+local Cache = {}
+function Cache:Init()
+    self._items = {} -- table<number, Item>, shown as Item[]
+end
+---@param id number
+---@param item Item
+function Cache:Set(id, item)
+    self._items[id] = item
+end
+```
+
+- Values of different types give a union. One value of unknown type makes the values `any`; give the parameter it comes from a type to fix that.
+- `t[key] = nil` removes an entry and says nothing about the type. A read isn't marked as possibly nil, but a check for a missing key (`t[key] or 0`) is never reported as redundant.
+- A table used both as a list and as a lookup (`tinsert(names, name)`, `names[name] = true`) reads strings from `names[1]` and `ipairs(names)`, and booleans from `names[name]`.
+- `---@type table<K, V>` on the table always wins, and is worth writing when the file filling the table isn't the one that creates it: only the creating file's writes count.
 
 A field written a table of `[k] = v` entries (`Data.Names = { [101] = "first", [102] = "second" }`) is typed by its entries in every file when they share one type (`string[]` here) or are all tables (the union of their shapes).
 

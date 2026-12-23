@@ -1863,6 +1863,8 @@ pub struct FnMeta<'a> {
     pub flavors_mask: u8,
     pub flavor_guard_mask: u8,
     pub inferred_guard: Option<Box<crate::types::InferredGuard>>,
+    /// `Function::filled_params`.
+    pub filled_params: Vec<usize>,
     pub dummy_node: DefNode,
 }
 
@@ -1909,6 +1911,7 @@ impl<'a> FnMeta<'a> {
             flavors_mask: 0,
             flavor_guard_mask: 0,
             inferred_guard: None,
+            filled_params: Vec::new(),
             dummy_node,
         }
     }
@@ -1955,6 +1958,7 @@ impl<'a> FnMeta<'a> {
             flavors_mask: g.flavors,
             flavor_guard_mask: g.flavor_guard,
             inferred_guard: g.inferred_guard.clone(),
+            filled_params: g.filled_params.clone(),
             dummy_node,
         }
     }
@@ -5736,9 +5740,11 @@ impl PreResolvedGlobals {
             vararg_projection: vararg_proj, event_params: event_params_info,
             narrows_arg: None,
             stores_into: None,
+            element_returns: Vec::new(),
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         });
         ValueType::Function(Some(func_idx))
     }
@@ -5783,6 +5789,7 @@ impl PreResolvedGlobals {
             flavors_mask,
             flavor_guard_mask,
             inferred_guard,
+            filled_params,
             dummy_node,
         } = meta;
         let func_scope_local = ctx.scopes.len();
@@ -6149,9 +6156,11 @@ impl PreResolvedGlobals {
             event_params: None,
             narrows_arg: narrows_arg_raw,
             stores_into: stores_into_raw,
+            element_returns: Vec::new(),
             requires_constraints: requires_raw,
             returns_self_type_args,
             inferred_guard,
+            filled_params,
         });
 
         func_idx

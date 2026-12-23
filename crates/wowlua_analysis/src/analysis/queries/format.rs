@@ -128,6 +128,13 @@ pub(crate) fn render_array_or_map(
     }
 }
 
+/// The elements of a table that has named fields too, as a member of its shape:
+/// `[string]: number`.
+fn render_elements(key: &ValueType, val: &ValueType, mut fmt: impl FnMut(&ValueType) -> String) -> String {
+    let key = fmt(key);
+    format!("[{key}]: {}", fmt(val))
+}
+
 /// Whether an array's element type is parenthesized before `[]`: a union or
 /// intersection, and a signature, so `(fun(): string)[]` doesn't read as a
 /// function returning `string[]`.
@@ -522,12 +529,19 @@ fn resolve_expr_type_uncleared(
                     }
             query_return_type_at_slot(ir, &func_info.rets, ret_index)
         }
-        Expr::BracketIndex { table, .. } => {
-            let table = *table;
+        Expr::BracketIndex { table, key, .. } => {
+            let (table, key) = (*table, *key);
             let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, table, visited, depth + 1)?;
             let table_type = table_type.into_strip_opaque();
+            let mut element = |idx: TableIndex| {
+                let kinds = match ir.table(idx).elements_by_key {
+                    Some(_) => ir.read_key_kinds(key, resolve_expr_type_impl(ir, resolved_expr_cache, key, visited, depth + 1).as_ref()),
+                    None => KeyKinds::ANY,
+                };
+                ir.element_under(idx, kinds)
+            };
             match &table_type {
-                ValueType::Table(Some(idx)) => ir.table(*idx).value_type.clone(),
+                ValueType::Table(Some(idx)) => element(*idx),
                 ValueType::Union(types) => {
                     if types.iter().any(|t| matches!(t, ValueType::Table(None))) {
                         return Some(ValueType::Any);
@@ -535,8 +549,8 @@ fn resolve_expr_type_uncleared(
                     let mut vts: Vec<ValueType> = Vec::new();
                     for t in types {
                         if let ValueType::Table(Some(idx)) = t
-                            && let Some(vt) = &ir.table(*idx).value_type
-                                && !vts.contains(vt) { vts.push(vt.clone()); }
+                            && let Some(vt) = element(*idx)
+                                && !vts.contains(&vt) { vts.push(vt); }
                     }
                     if vts.is_empty() { None } else { Some(ValueType::make_union(vts)) }
                 }
@@ -657,6 +671,17 @@ pub fn join_returns(rets: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Join the members of a union, parenthesizing a function that returns something with
+/// another member after it: `fun(): number | string` returns either.
+fn join_union(members: &[String]) -> String {
+    let last = members.len().saturating_sub(1);
+    members.iter()
+        .enumerate()
+        .map(|(i, m)| if i < last && top_level_separators(m).1 { format!("({m})") } else { m.clone() })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Whether `s` contains, outside any bracket pair (`()`, `<>`, `[]`, `{}`) or
@@ -1602,7 +1627,7 @@ impl AnalysisResult {
                 let other = collapsed.iter().find(|s| s.as_str() != "nil").unwrap();
                 return format!("{}?", other);
             }
-            return collapsed.join(" | ");
+            return join_union(&collapsed);
         }
         self.format_type_depth(vt, 1)
     }
@@ -1874,7 +1899,10 @@ impl AnalysisResult {
                     return class_name.clone();
                 }
                 // Array/map types: table has value_type and no class_name
+                let elements = self.ir.holds_fields_and_elements(*table_idx)
+                    .then_some(table.key_type.as_ref().zip(table.value_type.as_ref())).flatten();
                 if table.class_name.is_none()
+                    && elements.is_none()
                     && let Some(ref val_vt) = table.value_type {
                         // Tighter limit than the outer depth > 8 guard: recursive
                         // functions (e.g. deep-copy) commonly produce tables whose
@@ -1922,6 +1950,7 @@ impl AnalysisResult {
                         format!("{}: {}", name, type_str)
                     }).collect();
                     fields.sort();
+                    fields.extend(elements.map(|(k, v)| render_elements(k, v, |t| self.format_value_type_depth(t, depth + 1))));
                     format!("{{{}}}", fields.join(", "))
                 } else {
                     let indent = "  ".repeat(depth + 1);
@@ -1943,6 +1972,7 @@ impl AnalysisResult {
                         }
                     }
                     fields.sort();
+                    fields.extend(elements.map(|(k, v)| format!("{indent}{}", render_elements(k, v, |t| self.format_value_type_depth(t, depth + 1)))));
                     format!("{{\n{}\n}}", fields.join(",\n"))
                 }
             }
@@ -1986,14 +2016,14 @@ impl AnalysisResult {
                     if remaining > 0 {
                         parts.push(format!("({} more)", remaining));
                     }
-                    parts.join(" | ")
+                    join_union(&parts)
                 } else {
                     let mut parts: Vec<String> = Vec::new();
                     for t in types {
                         let s = self.format_value_type_depth(t, depth + 1);
                         if !parts.contains(&s) { parts.push(s); }
                     }
-                    parts.join(" | ")
+                    join_union(&parts)
                 }
             }
             ValueType::Intersection(types) => {
@@ -2045,9 +2075,10 @@ impl AnalysisResult {
                 if depth >= 1 && ((has_methods && field_count > 2) || field_count > 4) {
                     return format!("{{... {} fields}}", field_count);
                 }
-                let fields: Vec<String> = shape.fields.iter()
+                let mut fields: Vec<String> = shape.fields.iter()
                     .map(|(n, t)| format!("{}: {}", n, self.format_value_type_depth(t, depth + 1)))
                     .collect();
+                fields.extend(shape.container_types().map(|(k, v)| render_elements(&k, v, |t| self.format_value_type_depth(t, depth + 1))));
                 format!("{{ {} }}", fields.join(", "))
             }
             ValueType::TypeVariable(name) => name.clone(),
@@ -2119,7 +2150,7 @@ impl AnalysisResult {
                 let parts: Vec<String> = types.iter()
                     .map(|t| self.format_type_subst(t, depth + 1, subs))
                     .collect();
-                parts.join(" | ")
+                join_union(&parts)
             }
             ValueType::Intersection(types) => {
                 let parts: Vec<String> = types.iter()
@@ -3178,5 +3209,25 @@ mod container_shape_tests {
             TableShape::new_container(vec![], None, ValueType::Number),
             TableShape::new_container(vec![], Some(ValueType::String(None)), ValueType::Number)
         );
+    }
+}
+
+#[cfg(test)]
+mod join_union_tests {
+    use super::join_union;
+
+    fn join(members: &[&str]) -> String {
+        join_union(&members.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_function_returning_something_is_grouped_before_another_member() {
+        assert_eq!(join(&["fun(): string", "number"]), "(fun(): string) | number");
+        assert_eq!(join(&["fun(a: number): string, number", "fun()"]), "(fun(a: number): string, number) | fun()");
+        // Nothing runs into one that is last or returns nothing.
+        assert_eq!(join(&["number", "fun(): string"]), "number | fun(): string");
+        assert_eq!(join(&["fun(a: number)", "fun(b)", "nil"]), "fun(a: number) | fun(b) | nil");
+        assert_eq!(join(&["{ f: fun(): number }", "string"]), "{ f: fun(): number } | string");
+        assert_eq!(join(&["fun(): string"]), "fun(): string");
     }
 }

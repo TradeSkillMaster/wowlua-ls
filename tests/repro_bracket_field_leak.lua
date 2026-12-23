@@ -109,7 +109,7 @@ end
 -- so the value written into the inner list must not pollute `t`'s value_type.
 ---@alias MapID number
 local continentMaps = {}
---    ^ hover: (local) continentMaps: table[]
+--    ^ hover: (local) continentMaps: number[][]
 
 ---@param a MapID
 ---@param b MapID

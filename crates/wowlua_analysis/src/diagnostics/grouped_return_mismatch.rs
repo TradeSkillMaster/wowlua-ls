@@ -1,6 +1,6 @@
 use crate::collections::{HashMap, HashSet};
 use crate::analysis::AnalysisResult;
-use crate::ast::{AstNode, Return};
+use crate::ast::{Assign, AstNode, Return};
 use crate::syntax::SyntaxNode;
 use crate::syntax::tree::SyntaxTree;
 use crate::types::*;
@@ -104,6 +104,7 @@ impl DiagnosticPass for GroupedReturnMismatch {
                         // produce BranchMerge type_sources that still trace back to
                         // correlated multi-return calls.
                         detect_correlated_through_branches(&return_exprs, analysis)
+                            || assigned_together(&return_exprs, analysis, tree)
                     }
                 };
 
@@ -278,6 +279,52 @@ fn all_union_expansions_match(
         if carry { break; }
     }
     true
+}
+
+/// Whether the returned values that may be nil are locals always assigned side by side
+/// (`local best, name = nil, nil`, then `best = v; name = k` in one block), each a value
+/// that isn't nil or all `nil`: they are nil together or not at all, which their types
+/// alone don't say.
+fn assigned_together(return_exprs: &[ExprId], analysis: &AnalysisResult, tree: &SyntaxTree) -> bool {
+    let mut blocks: Option<Vec<(u32, u32, bool)>> = None;
+    let mut nilable = 0;
+    for &expr in return_exprs {
+        if !analysis.resolve_expr_type(expr).is_some_and(|ty| ty.contains_nil()) {
+            continue;
+        }
+        nilable += 1;
+        let Expr::SymbolRef(sym, _) = analysis.expr(super::unwrap_to_inner_expr(&analysis.ir, expr)) else { return false };
+        if sym.is_external() {
+            return false;
+        }
+        let mut assigned: Vec<(u32, u32, bool)> = Vec::new();
+        // Past the versions merging what branches assigned, which no statement writes.
+        let merges = |source: ExprId| match analysis.expr(source) {
+            Expr::BranchMerge(_) => true,
+            Expr::SymbolRef(merged, _) => merged == sym,
+            _ => false,
+        };
+        for ver in analysis.sym(*sym).versions.iter().filter(|ver| !ver.type_source.is_some_and(merges)) {
+            let Some(block) = ver.def_node.node_id
+                .and_then(|id| Assign::cast(SyntaxNode { tree, id }))
+                .and_then(|assign| assign.syntax().parent())
+            else {
+                continue;
+            };
+            let value = ver.type_source.and_then(|source| analysis.resolve_expr_type(source));
+            let clears = matches!(value, Some(ValueType::Nil));
+            if !clears && value.is_some_and(|ty| ty.contains_nil()) {
+                return false;
+            }
+            assigned.push((u32::from(block.text_range().start()), u32::from(block.text_range().end()), clears));
+        }
+        assigned.sort_unstable();
+        assigned.dedup();
+        if assigned.is_empty() || *blocks.get_or_insert_with(|| assigned.clone()) != assigned {
+            return false;
+        }
+    }
+    nilable > 1
 }
 
 /// Detect correlated multi-return forwarding through BranchMerge expressions.

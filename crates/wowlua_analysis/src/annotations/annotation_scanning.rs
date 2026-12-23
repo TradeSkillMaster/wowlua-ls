@@ -577,6 +577,9 @@ pub struct ExternalGlobal {
     /// functions have no bodies), no BLOB_VERSION bump.
     #[serde(skip)]
     pub inferred_guard: Option<Box<crate::types::InferredGuard>>,
+    /// `Function::filled_params`.
+    #[serde(skip)]
+    pub filled_params: Vec<usize>,
 }
 
 impl ExternalGlobal {
@@ -652,6 +655,7 @@ impl ExternalGlobal {
             returns_enum: false,
             secret: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         }
     }
 
@@ -1334,7 +1338,7 @@ fn declared_class(stmt: SyntaxNode<'_>, value: &Expression<'_>, known_classes: &
 /// The lone name `expr` is (`h`, not `a.b` or a call).
 fn single_name(expr: &Expression<'_>) -> Option<String> {
     let Expression::Identifier(ident) = expr else { return None };
-    if ident.contains_call() { return None; }
+    if ident.contains_call() || ident.is_indexed_expression() { return None; }
     let [name]: [String; 1] = ident.names().try_into().ok()?;
     Some(name)
 }
@@ -1767,6 +1771,7 @@ pub fn scan_method_funcall_self_fields(
             returns_enum: false,
             secret: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         });
     }
     results

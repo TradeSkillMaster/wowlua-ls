@@ -30,7 +30,7 @@ local function Constructor()
     end
     -- The registered table is both what the constructor built and a widget.
     local registered = AceGUI:RegisterAsWidget(widget)
-    --    ^ hover: (local) registered: table<string, fun(self) | fun(self, title)> & AceGUIWidget {
+    --    ^ hover: (local) registered: {frame: Button, title: FontString, type: string, [string]: fun(self) | fun(self, title)} & AceGUIWidget {
     registered:SetUserData("key", 1)
     registered.title:SetText("Title")
     -- Its frame is still the constructor's button, not the base widget's `Frame`.

@@ -327,6 +327,57 @@ pub enum ValueType {
     TableShape(Box<TableShape>),
 }
 
+/// The kinds of key a table's elements are written and read under, as a bitmask.
+/// `LIST` is a position in the table's list part: an append, a stored value
+/// (`table.insert`), what `ipairs` or `unpack` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyKinds(u8);
+
+impl KeyKinds {
+    pub const NONE: KeyKinds = KeyKinds(0);
+    pub const LIST: KeyKinds = KeyKinds(1);
+    pub const NUMBER: KeyKinds = KeyKinds(1 << 1);
+    pub const STRING: KeyKinds = KeyKinds(1 << 2);
+    pub const BOOLEAN: KeyKinds = KeyKinds(1 << 3);
+    /// A table, function, userdata or thread.
+    pub const OBJECT: KeyKinds = KeyKinds(1 << 4);
+    pub const ANY: KeyKinds = KeyKinds((1 << 5) - 1);
+
+    pub fn and(self, other: KeyKinds) -> KeyKinds {
+        KeyKinds(self.0 | other.0)
+    }
+
+    pub fn without(self, other: KeyKinds) -> KeyKinds {
+        KeyKinds(self.0 & !other.0)
+    }
+
+    pub fn meets(self, other: KeyKinds) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+/// What a table whose element type is inferred holds under each kind of key, for one
+/// holding different values under different ones: a list that is also a lookup
+/// (`tinsert(names, name)`, `names[name] = true`) lists strings and maps them to
+/// booleans. Its `value_type` is the union of them all.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElementsByKey(pub Vec<(KeyKinds, ValueType)>);
+
+impl ElementsByKey {
+    /// The elements a key of `kinds` reads: `None` when nothing is written under
+    /// one. A list read of a table nothing appends to takes what number keys hold.
+    pub fn under(&self, kinds: KeyKinds) -> Option<ValueType> {
+        let held = |kinds: KeyKinds| {
+            let held: Vec<ValueType> = self.0.iter()
+                .filter(|(k, _)| k.meets(kinds))
+                .map(|(_, ty)| ty.clone())
+                .collect();
+            (!held.is_empty()).then(|| ValueType::make_union(held))
+        };
+        held(kinds).or_else(|| (kinds == KeyKinds::LIST).then(|| held(KeyKinds::NUMBER)).flatten())
+    }
+}
+
 /// Inline anonymous table type carried by [`ValueType::TableShape`]. Minimal by
 /// design: an ordered (sorted-by-name, for deterministic output) list of
 /// `field → type` pairs, where each type is already in ext-index space.
@@ -369,6 +420,13 @@ pub struct TableShape {
     /// run-time keys — read so in other files too. Runtime-only, like `value_type`.
     #[serde(skip)]
     pub closed: bool,
+    /// The container's elements are typed by what its file writes there under various
+    /// keys, not by an author. Runtime-only, like `value_type`.
+    #[serde(skip)]
+    pub filled: bool,
+    /// See [`TableInfo::elements_by_key`]. Runtime-only, like `value_type`.
+    #[serde(skip)]
+    pub elements_by_key: Option<Box<ElementsByKey>>,
 }
 
 // Locations are navigation metadata, not part of the type's structural identity.
@@ -378,6 +436,7 @@ impl PartialEq for TableShape {
         self.fields == other.fields
             && self.value_type == other.value_type
             && self.key_type == other.key_type
+            && self.elements_by_key == other.elements_by_key
     }
 }
 
@@ -395,7 +454,7 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None }
     }
 
     /// Build a container shape carrying an array/map element type (and optionally
@@ -417,6 +476,13 @@ impl TableShape {
     pub fn container_types(&self) -> Option<(ValueType, &ValueType)> {
         let value = self.value_type.as_deref()?;
         Some((self.key_type.as_deref().cloned().unwrap_or(ValueType::Number), value))
+    }
+
+    /// What a key of `kinds` reads from a container shape.
+    pub fn element_under(&self, kinds: KeyKinds) -> Option<ValueType> {
+        self.elements_by_key.as_ref()
+            .and_then(|elements| elements.under(kinds))
+            .or_else(|| self.value_type.as_deref().cloned())
     }
 
     /// Whether this is a map container (`table<K, V>`) rather than an array.
@@ -1565,6 +1631,11 @@ pub struct Function {
     /// element type from those values.
     #[serde(default)]
     pub stores_into: Option<usize>,
+    /// The return slots nothing annotates that give a table's element (`return
+    /// self.cache[k]`), which may be missing though the type doesn't say so. Only on a
+    /// workspace function another file's analysis read (`Ir::ensure_overlay`).
+    #[serde(skip)]
+    pub element_returns: Vec<usize>,
     /// `@requires T: Constraint` — the method may only be called when the
     /// receiver's class type parameter `T` is bound to a type assignable to
     /// `Constraint`. Stored as (param_name, constraint_type_string); the
@@ -1604,6 +1675,10 @@ pub struct Function {
     /// `return <condition>`. Workspace-only: stub functions have no bodies.
     #[serde(skip)]
     pub inferred_guard: Option<Box<InferredGuard>>,
+    /// The parameters (`self` of a `:` method included) the body writes elements into
+    /// (`function M.Collect(out) out[k] = v end`): a call fills the table it passes there.
+    #[serde(skip)]
+    pub filled_params: Vec<usize>,
 }
 
 /// What a call to a guard function — one whose body is a single
@@ -1789,6 +1864,10 @@ pub struct TableInfo {
     pub array_fields: Vec<ExprId>,
     pub key_type: Option<ValueType>,
     pub value_type: Option<ValueType>,
+    /// What the table holds under each kind of key, when the writes typing its
+    /// elements put different values under different ones.
+    #[serde(skip)]
+    pub elements_by_key: Option<Box<ElementsByKey>>,
     /// A generic class's key and value types in terms of its type params
     /// (`ClassDecl::map_signature`), which an instantiation `Class<A, B>`
     /// substitutes its arguments into.
@@ -2203,6 +2282,26 @@ mod tests {
             }
         }
         deduped
+    }
+
+    /// A list that is also a lookup gives each kind of key its own elements.
+    #[test]
+    fn elements_by_key_reads_its_kind_of_key() {
+        let names = ElementsByKey(vec![
+            (KeyKinds::LIST, ValueType::String(None)),
+            (KeyKinds::STRING, ValueType::Boolean(None)),
+        ]);
+        assert_eq!(names.under(KeyKinds::LIST), Some(ValueType::String(None)));
+        assert_eq!(names.under(KeyKinds::STRING), Some(ValueType::Boolean(None)));
+        assert_eq!(names.under(KeyKinds::OBJECT), None);
+        assert_eq!(names.under(KeyKinds::ANY), Some(ValueType::make_union(vec![ValueType::String(None), ValueType::Boolean(None)])));
+
+        // With nothing appended, its list holds what number keys do.
+        let seen = ElementsByKey(vec![
+            (KeyKinds::NUMBER, ValueType::Number),
+            (KeyKinds::STRING, ValueType::Boolean(None)),
+        ]);
+        assert_eq!(seen.under(KeyKinds::LIST), Some(ValueType::Number));
     }
 
     #[test]

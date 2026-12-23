@@ -218,6 +218,8 @@ pub struct DeferredSig {
     /// Precise correlated return-only "case" overloads (and any other inferred
     /// overloads), with their types lifted into ext space; likewise.
     pub overloads: Vec<ResolvedOverload>,
+    /// `Function::element_returns`.
+    pub element_returns: Vec<usize>,
     /// The type the defining file's analysis gives each parameter no `@param`
     /// types, by position (`None`: annotated, a receiver the build typed, or no more
     /// than `any`; a call object's method's receiver is harvested).
@@ -828,6 +830,7 @@ impl Ir {
             if returns {
                 precise.return_annotations = sig.returns;
                 precise.overloads = sig.overloads;
+                precise.element_returns = sig.element_returns;
             }
             for name in sig.generics {
                 precise.generic_constraints_raw.push((name.clone(), None));
@@ -1879,10 +1882,11 @@ fn harvest_slots(
             // (`App = { Store = {} }`, `App.Store = CreateStore()` elsewhere) says
             // nothing of what the slot holds.
             Some(ValueType::Table(Some(idx))) if ctor_entry && !idx.is_external() && ir.table(idx).is_shapeless() => {}
-            // A map whose elements the file reads as unknown (its keyed writes fill
-            // it) is a plain `table` there; a list's constructor types its elements.
+            // A map whose elements the file reads as unknown (nothing types them) is
+            // a plain `table` there; a list's constructor types its elements.
             Some(ValueType::Table(Some(idx)))
                 if ir.unknown_element_tables.contains(&idx)
+                    && ir.table(idx).value_type.is_none()
                     && ir.table(idx).fields.is_empty()
                     && (ir.scanned_field_maps.contains(&idx) || ir.table(idx).array_fields.is_empty()) =>
             {
@@ -2151,7 +2155,8 @@ pub fn resolve_deferred_class_field_others(
             .filter(|(path, _)| path != writer)
             .filter_map(|(_, ty)| ty.clone())
             .collect();
-        Some((!others.is_empty()).then(|| ValueType::make_union(others)))
+        // A bare `table` says nothing besides the writer's own writes, as to readers.
+        Some((!others.is_empty()).then(|| ValueType::make_union(others)).filter(|ty| *ty != ValueType::Table(None)))
     })
 }
 
@@ -2744,7 +2749,8 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                 ClassField { ty: contribution(&all), writers, ..ClassField::default() }
             }
         };
-        // A record files write elements into under run-time keys holds those too.
+        // A record files write elements into under run-time keys holds those too. (A map
+        // its own file types by its writes stays as that file reads it.)
         let field = if element_writes {
             let mut elements: Vec<ValueType> = Vec::new();
             for (_, f) in &files {
@@ -2817,7 +2823,7 @@ fn with_record_fields(ty: ValueType, fields: &[(String, ValueType)]) -> ValueTyp
         return ty;
     }
     match ty {
-        ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none() => {
+        ValueType::TableShape(shape) if shape.filled || (shape.value_type.is_none() && shape.key_type.is_none()) => {
             let mut shape = *shape;
             for (name, field_ty) in fields {
                 if shape.field(name).is_none() {
@@ -2829,6 +2835,15 @@ fn with_record_fields(ty: ValueType, fields: &[(String, ValueType)]) -> ValueTyp
         }
         ValueType::Union(members) => ValueType::make_union(members.into_iter().map(|m| with_record_fields(m, fields)).collect()),
         other => other,
+    }
+}
+
+/// Whether `ty` is, or may be, a list or map other files build.
+pub(crate) fn holds_elements(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::TableShape(shape) => shape.value_type.is_some(),
+        ValueType::Union(members) => members.iter().any(holds_elements),
+        _ => false,
     }
 }
 
@@ -3160,7 +3175,7 @@ fn harvest_sigs(
                     // return types — this harvest is the single source of truth.
                     // Each slot is lifted into ext space; a slot that lifts to bare
                     // `any` (anonymous table decay) stays `Any`.
-                    let returns = result
+                    let returns: Vec<ValueType> = result
                         .inferred_return_types(local)
                         .into_iter()
                         .enumerate()
@@ -3183,7 +3198,10 @@ fn harvest_sigs(
                         .iter()
                         .map(|o| lift_overload_to_ext(o, ir, ext, globals, &type_vars))
                         .collect();
-                    DeferredSig { returns, overloads, params, generics }
+                    let element_returns = (0..returns.len())
+                        .filter(|&slot| crate::diagnostics::returns_element(result, local_idx, slot, 0))
+                        .collect();
+                    DeferredSig { returns, overloads, element_returns, params, generics }
                 }
                 // No matching function in the re-analyzed file (shouldn't happen, but
                 // be safe): keep the coarse values so we don't re-analyze repeatedly.
@@ -3931,7 +3949,11 @@ impl CarriedFields {
         // the members written onto it as fields of its own.
         let record = match &ty {
             ValueType::Table(None) => Some(None),
-            ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none() => Some(Some(&**shape)),
+            ValueType::TableShape(shape)
+                if (shape.value_type.is_none() && shape.key_type.is_none()) || (shape.filled && !shape.fields.is_empty()) =>
+            {
+                Some(Some(&**shape))
+            }
             _ => None,
         };
         if let Some(record) = record {
@@ -3950,7 +3972,14 @@ impl CarriedFields {
             if !added {
                 return ty;
             }
-            return ValueType::TableShape(Box::new(crate::types::TableShape::new_with_defs(fields, field_defs)));
+            let mut shape = crate::types::TableShape::new_with_defs(fields, field_defs);
+            if let Some(record) = record {
+                shape.key_type = record.key_type.clone();
+                shape.value_type = record.value_type.clone();
+                shape.filled = record.filled;
+                shape.elements_by_key = record.elements_by_key.clone();
+            }
+            return ValueType::TableShape(Box::new(shape));
         }
         let members: &[ValueType] = match &ty {
             ValueType::Table(Some(_)) => std::slice::from_ref(&ty),
@@ -4667,10 +4696,15 @@ fn lift_local_type_to_ext_depth(
                 // types live on the arena `TableInfo` (`value_type` / `key_type`
                 // / `is_explicit_map`), so no resolved-expr cache is needed here.
                 // Bounded by the same guards as the function-signature lift.
-                if depth >= LIFT_MAX_DEPTH || guard.tables_on_path.contains(idx) || !guard.reserve(1) {
+                let mut names: Vec<&String> = if ir.holds_fields_and_elements(*idx) { info.fields.keys().collect() } else { Vec::new() };
+                if depth >= LIFT_MAX_DEPTH || guard.tables_on_path.contains(idx) || !guard.reserve(1 + names.len()) {
                     return ValueType::Table(None);
                 }
                 guard.tables_on_path.push(*idx);
+                names.sort_unstable();
+                let fields: Vec<(String, ValueType)> = names.iter()
+                    .map(|&name| (name.clone(), lift_field_type(&info.fields[name], ir, ext, depth, res, guard)))
+                    .collect();
                 let lowered_val = lift_local_type_to_ext_depth(vt, ir, ext, depth + 1, res, guard);
                 // Carry the key only for a genuine map — an explicit `table<K,V>`
                 // OR an *inferred* non-`Number` key (resolve.rs sets key_type on
@@ -4686,12 +4720,15 @@ fn lift_local_type_to_ext_depth(
                 } else {
                     None
                 };
+                let elements_by_key = info.elements_by_key.as_ref().map(|elements| Box::new(crate::types::ElementsByKey(
+                    elements.0.iter().map(|(kinds, ty)| (*kinds, lift_local_type_to_ext_depth(ty, ir, ext, depth + 1, res, guard))).collect(),
+                )));
                 guard.tables_on_path.pop();
-                ValueType::TableShape(Box::new(crate::types::TableShape::new_container(
-                    Vec::new(),
-                    lowered_key,
-                    lowered_val,
-                )))
+                let mut shape = crate::types::TableShape::new_container(fields, lowered_key, lowered_val);
+                shape.field_defs = local_field_defs(ir, *idx, &names, guard.path);
+                shape.elements_by_key = elements_by_key;
+                shape.filled = ir.write_keyed_tables.contains(idx);
+                ValueType::TableShape(Box::new(shape))
             } else if !info.fields.is_empty() && info.array_fields.is_empty() {
                 // Anonymous record (named fields, no class name, no container
                 // element type): carry each field's resolved type inline as a

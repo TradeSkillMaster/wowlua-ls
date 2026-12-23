@@ -1,6 +1,6 @@
 use crate::collections::HashSet;
 use crate::analysis::{AnalysisResult, NilGuard};
-use crate::types::{ExprId, ValueType};
+use crate::types::{Expr, ExprId, ValueType};
 use super::{DiagnosticPass, WowDiagnostic};
 
 fn is_nullable(vt: &ValueType) -> bool {
@@ -33,6 +33,13 @@ impl DiagnosticPass for NilIndex {
             // from `next(bare_table)`). These leak from the query-time resolver's
             // FunctionRet fallback when phase-2 couldn't bind the generics.
             if vt.contains_type_variable() { continue; }
+            // So does a key of a table filled under unknown keys (`next(t)`: `any?`), also
+            // through a local.
+            let source = match analysis.expr(super::unwrap_to_inner_expr(&analysis.ir, key_expr)) {
+                Expr::SymbolRef(sym, ver) => analysis.sym(*sym).versions.get(*ver).and_then(|v| v.type_source).unwrap_or(key_expr),
+                _ => key_expr,
+            };
+            if matches!(vt.strip_nil(), ValueType::Any) && super::returns_generic(analysis, source) { continue; }
             if key_nil_suppressed(analysis, key_expr, start) { continue; }
             let type_str = analysis.format_value_type_depth(&vt, 0);
             super::NIL_INDEX.emit(

@@ -443,7 +443,7 @@ local function testAliasImplicitElsePartial(sectionName)
         ng = function() return "x" end
     end
     local out = ng
-    --    ^ hover: (local) out: fun(): string | number
+    --    ^ hover: (local) out: (fun(): string) | number
 end
 _consume(testAliasImplicitElsePartial)
 
@@ -472,7 +472,7 @@ local function testAliasElseifChain(sectionName)
         _consume(ng)
     end
     local out = ng
-    --    ^ hover: (local) out: fun(): string | number
+    --    ^ hover: (local) out: (fun(): string) | number
 end
 _consume(testAliasElseifChain)
 
@@ -487,7 +487,7 @@ local function testAliasDeadAfterReassign(sectionName, other)
         ng = function() return "x" end
     end
     local out = ng
-    --    ^ hover: (local) out: fun(): string | string
+    --    ^ hover: (local) out: (fun(): string) | string
 end
 _consume(testAliasDeadAfterReassign)
 

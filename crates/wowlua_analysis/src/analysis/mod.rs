@@ -11,6 +11,7 @@ pub mod checks;
 pub mod queries;
 pub mod semantic_tokens;
 pub mod deferred;
+pub mod element_writes;
 pub mod layered_map;
 pub mod upvalues;
 
@@ -1107,6 +1108,14 @@ pub struct Ir {
     /// resolved when the fixpoint starts (`collect_deferred_element_writes`) and
     /// kept for the class harvest (`deferred::accumulate_class_fields_in_file`).
     pub deferred_element_writes: Vec<(ExprId, ExprId, ExprId)>,
+    /// The tables of this file each of its tables holds as elements, for the ones
+    /// holding no other table: what a write through an element lands on (`t[k][j] = v`,
+    /// `local e = t[k]; e.f[j] = v`). Found with the element writes
+    /// (`collect_deferred_element_writes`).
+    pub element_tables: HashMap<TableIndex, element_writes::ElementTables>,
+    /// The tables this file builds empty as another's element (`t[k] = {}`), whose
+    /// fields it may not all know.
+    pub open_records: HashSet<TableIndex>,
     /// Per-file overlay of precise `Function`s for deferred (body-derived)
     /// external functions this file references. Populated lazily by the
     /// cross-file harvester (`ensure_overlay`): the value is the coarse external
@@ -2514,6 +2523,14 @@ impl Ir {
         }
     }
 
+    /// `expr` without the parentheses around it.
+    pub(super) fn ungrouped(&self, mut expr: ExprId) -> ExprId {
+        while let Expr::Grouped(inner) = self.expr(expr) {
+            expr = *inner;
+        }
+        expr
+    }
+
     /// Whether table `idx` takes its element type from the elements written into
     /// it: it isn't annotated, a `@class`, or built with positional elements.
     pub(super) fn element_type_from_writes(&self, idx: TableIndex) -> bool {
@@ -2538,7 +2555,9 @@ impl Ir {
         let next = match self.expr(expr) {
             Expr::Literal(ValueType::Nil) => return true,
             Expr::FieldAccess { table, field, .. } => {
-                let Some(base) = self.find_receiver_table_index(*table, true, depth + 1) else { return false };
+                let Some(base) = self.find_receiver_table_index(*table, true, depth + 1) else {
+                    return self.collect_element_field_tables(*table, field, depth, tables, fields, merges);
+                };
                 let Some(fi) = self.get_field(base, field).filter(|fi| fi.annotation.is_none()) else {
                     return false;
                 };
@@ -2582,6 +2601,13 @@ impl Ir {
             | Expr::StripNil(inner)
             | Expr::StripFalsy(inner)
             | Expr::AssignNarrow { inner, .. } => Some(*inner),
+            // An element holds a table written into its table.
+            Expr::BracketIndex { table, literal_key, .. } => {
+                let mut held = Vec::new();
+                return self.collect_element_write_tables(*table, depth + 1, &mut held, fields, merges)
+                    && !held.is_empty()
+                    && held.iter().all(|idx| self.collect_tables_under(*idx, literal_key.as_deref(), depth + 1, tables, fields, merges));
+            }
             _ => None,
         };
         if let Some(next) = next {
@@ -2596,12 +2622,95 @@ impl Ir {
         true
     }
 
+    /// [`Self::collect_element_write_tables`] for the field `field` of an element of a
+    /// table (`t[k].f`): what the tables written into it hold there.
+    fn collect_element_field_tables(
+        &self,
+        element: ExprId,
+        field: &str,
+        depth: usize,
+        tables: &mut Vec<TableIndex>,
+        fields: &mut Vec<(TableIndex, String)>,
+        merges: &mut Vec<ExprId>,
+    ) -> bool {
+        let mut records = Vec::new();
+        if self.element_tables.is_empty()
+            || !self.collect_element_write_tables(element, depth + 1, &mut records, fields, merges)
+        {
+            return false;
+        }
+        !records.is_empty() && records.iter().all(|&record| {
+            let key = (record, field.to_string());
+            if fields.contains(&key) {
+                return true;
+            }
+            let Some(fi) = self.table(record).fields.get(field).filter(|fi| fi.annotation.is_none()) else { return false };
+            fields.push(key);
+            let all = std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied())
+                .all(|write| self.collect_element_write_tables(write, depth + 1, tables, fields, merges));
+            fields.pop();
+            all
+        })
+    }
+
+    /// [`Self::collect_element_write_tables`] for the elements of table `idx` — with
+    /// `name`, for its field of that name (`t["name"]`).
+    fn collect_tables_under(
+        &self,
+        idx: TableIndex,
+        name: Option<&str>,
+        depth: usize,
+        tables: &mut Vec<TableIndex>,
+        fields: &mut Vec<(TableIndex, String)>,
+        merges: &mut Vec<ExprId>,
+    ) -> bool {
+        match name.and_then(|name| self.table(idx).fields.get(name)) {
+            Some(fi) => {
+                fi.annotation.is_none()
+                    && std::iter::once(fi.expr).chain(fi.extra_exprs.iter().copied())
+                        .all(|write| self.collect_element_write_tables(write, depth + 1, tables, fields, merges))
+            }
+            None => self.element_tables.get(&idx).and_then(|held| held.under(name)).is_some_and(|held| {
+                for table in held {
+                    if !tables.contains(&table) {
+                        tables.push(table);
+                    }
+                }
+                true
+            }),
+        }
+    }
+
     /// Whether this file's writes of the external field `fi` type it here: a slot
     /// other files read the written values of, which the workspace scan typed —
     /// or only registered the existence of — without an annotation
     /// (`PreResolvedGlobals::deferred_slot_fields`).
     pub fn writes_type_field(&self, fi: &FieldInfo) -> bool {
         fi.annotation.is_none() && fi.annotation_text.is_none() && self.is_slot_primary(fi.expr)
+    }
+
+    /// Whether `class` is one the stubs declare for objects with methods (a frame, a
+    /// library's widget), with no field of an author's here: such an object commonly has
+    /// members its class doesn't, which a record an API returns (`SpellInfo`) doesn't.
+    pub fn is_stub_object_class(&self, class: TableIndex) -> bool {
+        let has_method = |idx: TableIndex| self.table(idx).fields.values()
+            .any(|fi| matches!(fi.annotation, Some(ValueType::Function(_) | ValueType::FunctionSig(_))) || self.named_function(fi.expr, 0).is_some());
+        self.table(class).class_name.as_ref().is_some_and(|name| {
+            class.is_external() && !self.ext.deferred_class_field_paths.contains_key(name)
+        }) && (has_method(class) || self.table(class).parent_classes.iter().copied().any(has_method))
+    }
+
+    /// Whether table `idx` holds named fields beside the elements this file writes into
+    /// it under run-time keys (`state = { count = 0 }`, `state[k] = v`).
+    pub fn holds_fields_and_elements(&self, idx: TableIndex) -> bool {
+        let t = self.table(idx);
+        !t.fields.is_empty() && t.constructor_bracket_count == 0 && self.write_keyed_tables.contains(&idx)
+    }
+
+    /// Whether a subclass of `class` has a field `name`.
+    pub fn subclass_has_field(&self, class: TableIndex, name: &str) -> bool {
+        self.ext.classes.values().chain(self.classes.values())
+            .any(|&idx| idx != class && self.table(idx).fields.contains_key(name) && self.is_subclass_of(idx, class))
     }
 
     /// Whether the external field `fi` is one the workspace build only says exists
@@ -2746,6 +2855,7 @@ impl Ir {
             {
                 own.retain(|&e| !resolve(e).is_some_and(|ty| shapeless(&ty)));
             }
+            self.drop_empty_beside_filled(&mut own, others, &mut resolve);
             let all = own.into_iter().chain(others).collect::<Vec<_>>();
             // Nothing saying more than `any` but resets: the workspace's value, as
             // other files read it.
@@ -2772,10 +2882,20 @@ impl Ir {
         match self.slot_writes_choice(primary, extras, &mut resolve) {
             Some(SlotWrites::Scanned(others)) => (vec![others.unwrap_or(primary)], false),
             Some(SlotWrites::Own(others)) => {
-                let own: Vec<ExprId> = extras.iter().flat_map(|&e| self.typed_operands(e, &mut resolve)).collect();
+                let mut own: Vec<ExprId> = extras.iter().flat_map(|&e| self.typed_operands(e, &mut resolve)).collect();
+                self.drop_empty_beside_filled(&mut own, others, &mut resolve);
                 (others.into_iter().chain(own).collect(), true)
             }
             None => self.written_union_exprs(primary, extras, nil_primary),
+        }
+    }
+
+    /// Drop the empty tables among the writes `own` this file gives a slot whose `others`
+    /// writers fill (`ns.timers = ns.timers or {}` in the file reading what another puts
+    /// there): they say nothing beside its elements, as to the files writing neither.
+    fn drop_empty_beside_filled(&self, own: &mut Vec<ExprId>, others: Option<ExprId>, mut resolve: impl FnMut(ExprId) -> Option<ValueType>) {
+        if others.and_then(&mut resolve).is_some_and(|ty| deferred::holds_elements(&ty)) {
+            own.retain(|&e| !resolve(e).is_some_and(|ty| self.is_shapeless_table_type(&ty)));
         }
     }
 
@@ -5073,6 +5193,9 @@ pub struct Analysis<'a> {
     table_call_args: HashMap<TableIndex, Vec<(ExprId, usize)>>,
     /// The (call, argument position) of each argument indexed in `table_call_args`.
     table_arg_calls: HashMap<ExprId, (ExprId, usize)>,
+    /// The calls passing each table of `table_call_args` as an argument, which may fill
+    /// it, read by `call_fills`.
+    table_fill_calls: HashMap<TableIndex, Vec<(ExprId, usize)>>,
     /// `call_element_writes` per (call, argument position), kept once the call's
     /// callee and arguments have resolved.
     call_element_write_memo: HashMap<(ExprId, usize), Vec<ExprId>>,
@@ -5080,6 +5203,12 @@ pub struct Analysis<'a> {
     /// element types that never resolved then take what they can
     /// (`Ir::unknown_element_tables`, a table's named fields).
     elements_settled: bool,
+    /// The keys and values of element writes that read the table they write into
+    /// (`t[a] = t[b]`, `for _, v in ipairs(t) do t[v] = true end`), by that table.
+    own_elements: HashSet<(TableIndex, ExprId)>,
+    /// Set when a call's `table<K, V>` parameter can't bind `K` and `V` yet, the writes
+    /// into its argument still to type it (`Analysis::awaits_elements`): the call waits.
+    binding_awaits_elements: bool,
     /// The calls that waited on a variadic generic's argument with no type yet
     /// (`Mixin(f, M)` before `M` resolves): the fixpoint and the deferred field
     /// writes go first, then they resolve again with `variadic_settled`, giving
@@ -5425,6 +5554,8 @@ impl<'a> Analysis<'a> {
                 ctor_placeholder_fields: crate::collections::HashSet::default(),
                 pending_bracket_assigns: Vec::new(),
                 deferred_element_writes: Vec::new(),
+                element_tables: HashMap::default(),
+                open_records: HashSet::default(),
                 unknown_element_tables: HashSet::default(),
                 reads_beyond_inferred_params: HashMap::default(),
                 scanned_field_maps: HashSet::default(),
@@ -5474,8 +5605,11 @@ impl<'a> Analysis<'a> {
             passthrough_candidates: None,
             table_call_args: HashMap::default(),
             table_arg_calls: HashMap::default(),
+            table_fill_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
             elements_settled: false,
+            own_elements: HashSet::default(),
+            binding_awaits_elements: false,
             variadic_waiting_calls: HashSet::default(),
             variadic_settled: false,
             deferred_class_eq_narrowings: Vec::new(),
@@ -5897,7 +6031,8 @@ pub fn is_table_subtype_impl(
             // has none.
             if at.class_name.is_none() && bt.class_name.is_some()
                 && (!at.fields.is_empty() || !at.array_fields.is_empty()
-                    || (at.key_type.is_none() && at.value_type.is_none()))
+                    || (at.key_type.is_none() && at.value_type.is_none())
+                    || ir.write_keyed_tables.contains(a))
                 && fields_structurally_match_impl(ir, resolved_expr_cache, *a, *b) {
                     return true;
                 }
@@ -6005,6 +6140,16 @@ pub fn is_table_subtype_impl(
                 if let (Some(ak), Some(av), Some(bk), Some(bv)) =
                     (&ak, &av, &bt.key_type, &bt.value_type)
                 {
+                    // A table this file fills, often for unrelated contents, holds some
+                    // of what is written into it at a time.
+                    if ir.write_keyed_tables.contains(a) {
+                        let fits = |ty: &ValueType| ty.is_assignable_to(bv) || is_table_subtype_impl(ir, resolved_expr_cache, ty, bv);
+                        return ir.key_kinds(ak).meets(ir.key_kinds(bk))
+                            && match av {
+                                ValueType::Union(members) => members.iter().any(fits),
+                                held => fits(held),
+                            };
+                    }
                     return (ak.is_assignable_to(bk) || is_table_subtype_impl(ir, resolved_expr_cache, ak, bk))
                         && (av.is_assignable_to(bv) || is_table_subtype_impl(ir, resolved_expr_cache, av, bv));
                 }
@@ -6292,13 +6437,32 @@ fn check_fields_impl(
             }
             Some(None) => {}
             None => {
-                if !is_optional && !lateinit {
+                if !is_optional && !lateinit && !may_hold_field(ir, resolved_expr_cache, actual_idx, field_name, expected_type) {
                     details.push(StructuralMismatchDetail::Missing { field: field_name.clone() });
                 }
             }
         }
     }
     details
+}
+
+/// Whether table `idx` may hold a field `name` of type `expected` that isn't among its
+/// fields: this file fills it under run-time keys (`copy[k] = v`) with values of which
+/// one fits, or builds it empty as another table's element (`Ir::open_records`).
+fn may_hold_field(ir: &Ir, resolved_expr_cache: &[Option<ValueType>], idx: TableIndex, name: &str, expected: &ValueType) -> bool {
+    if ir.open_records.contains(&idx) {
+        return true;
+    }
+    if name.starts_with('[') || !ir.write_keyed_tables.contains(&idx)
+        || !ir.table(idx).key_type.as_ref().is_some_and(|key| ir.key_kinds(key).meets(KeyKinds::STRING))
+    {
+        return false;
+    }
+    let fits = |ty: &ValueType| ty.is_assignable_to(expected) || is_table_subtype_impl(ir, resolved_expr_cache, ty, expected);
+    ir.element_under(idx, KeyKinds::STRING).is_some_and(|held| match &held {
+        ValueType::Union(members) => members.iter().any(fits),
+        held => fits(held),
+    })
 }
 
 /// Resolve the type an actual table supplies for an expected field name.

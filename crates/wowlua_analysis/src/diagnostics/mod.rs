@@ -545,12 +545,131 @@ pub fn effective_type(analysis: &crate::analysis::AnalysisResult, expr_id: crate
 /// a source literal resolves to its family's generic type, which every literal of
 /// the family is assignable to, so where `expected` names literals of that family
 /// (`4` against `1|2|3`) it's checked as the literal it is (see
-/// `analysis::source_literal_type`).
+/// `analysis::source_literal_type`). An element read off a table this file fills
+/// with values of several types is checked as those of them `expected` takes.
 pub fn literal_checked_type(analysis: &crate::analysis::AnalysisResult, expr: ExprId, actual: ValueType, expected: &ValueType) -> ValueType {
+    if let ValueType::Union(members) = &actual {
+        // An element of a table holding values of several types is any one of them.
+        let fits = |ty: &ValueType| ty.is_assignable_to(expected) || analysis.is_table_subtype(ty, expected);
+        let mut others = Vec::new();
+        if members.iter().any(|m| !matches!(m, ValueType::Nil) && fits(m))
+            && reads_element_beside(analysis, expr, &mut others)
+        {
+            return ValueType::make_union(members.iter()
+                .filter(|m| matches!(m, ValueType::Nil) || others.contains(m) || fits(m))
+                .cloned()
+                .collect());
+        }
+    }
     if !matches!(actual, ValueType::String(None) | ValueType::Number | ValueType::Boolean(None)) {
         return actual;
     }
     crate::analysis::source_literal_type(&analysis.ir, expr, expected).unwrap_or(actual)
+}
+
+/// Whether one of the values `expr` may give is an element of a table holding several
+/// types ([`reads_element`]), adding what the others may be to `others`: `name` and
+/// `false` of `ok and t[k] or name`.
+fn reads_element_beside(analysis: &AnalysisResult, expr: ExprId, others: &mut Vec<ValueType>) -> bool {
+    let mut found = false;
+    let complete = each_value(analysis, expr, |value| match value {
+        Value::Of(expr) if reads_element(analysis, expr, true) => found = true,
+        Value::Of(expr) => match analysis.resolve_expr_type(expr) {
+            Some(ValueType::Union(members)) => others.extend(members),
+            ty => others.extend(ty),
+        },
+        Value::FalsyOf(expr) => {
+            let may_be_false = |ty: &ValueType| matches!(ty, ValueType::Boolean(None | Some(false)));
+            if analysis.resolve_expr_type(expr).is_some_and(|ty| match &ty {
+                ValueType::Union(members) => members.iter().any(may_be_false),
+                ty => may_be_false(ty),
+            }) {
+                others.extend([ValueType::Boolean(Some(false)), ValueType::Boolean(None)]);
+            }
+        }
+    });
+    found && complete
+}
+
+/// A value an expression may give ([`each_value`]).
+enum Value {
+    Of(ExprId),
+    /// The falsy one of an `and`'s left side.
+    FalsyOf(ExprId),
+}
+
+/// Call `visit` with each value `expr` may give, followed through `and`/`or`, branches
+/// and locals. False when there are too many to follow.
+fn each_value(analysis: &AnalysisResult, expr: ExprId, mut visit: impl FnMut(Value)) -> bool {
+    use crate::ast::Operator;
+    let mut exprs = vec![expr];
+    let mut seen = 0;
+    while let Some(expr) = exprs.pop() {
+        seen += 1;
+        if seen > 32 {
+            return false;
+        }
+        let expr = unwrap_to_inner_expr(&analysis.ir, expr);
+        match analysis.expr(expr) {
+            Expr::BinaryOp { op: Operator::And, lhs, rhs } => {
+                visit(Value::FalsyOf(*lhs));
+                exprs.push(*rhs);
+            }
+            Expr::BinaryOp { op: Operator::Or, lhs, rhs } => exprs.extend([*lhs, *rhs]),
+            Expr::BranchMerge(values) => exprs.extend(values.iter().copied()),
+            Expr::SymbolRef(sym, ver) => match analysis.sym(*sym).versions.get(*ver).and_then(|v| v.type_source) {
+                Some(source) => exprs.push(source),
+                None => visit(Value::Of(expr)),
+            },
+            _ => visit(Value::Of(expr)),
+        }
+    }
+    true
+}
+
+/// Whether `expr` may give an element of a table typed by what this file puts there
+/// under various keys (`Ir::write_keyed_tables`). Such a table is often reused for
+/// unrelated contents, its element type their union.
+pub(crate) fn reads_written_element(analysis: &AnalysisResult, expr: ExprId) -> bool {
+    let mut found = false;
+    each_value(analysis, expr, |value| {
+        found |= matches!(value, Value::Of(expr) if reads_element(analysis, expr, false));
+    });
+    found
+}
+
+/// Whether `expr` is an element of a table this file fills ([`reads_written_element`])
+/// or, with `positional`, builds of positional elements (`{ nodes, count }`): `t[k]`, a
+/// loop over the table (`for k, v in pairs(t)`) or a call returning an element of its
+/// argument (`unpack(t)`).
+fn reads_element(analysis: &AnalysisResult, expr: ExprId, positional: bool) -> bool {
+    let is_written = |ty: &ValueType| match ty {
+        ValueType::Table(Some(idx)) => analysis.ir.write_keyed_tables.contains(idx)
+            || (positional && !idx.is_external() && analysis.table(*idx).array_fields.len() > 1),
+        ValueType::TableShape(shape) => shape.filled,
+        _ => false,
+    };
+    let written = |table: ExprId| analysis.resolve_expr_type(table).is_some_and(|ty| match &ty {
+        ValueType::Union(members) => members.iter().any(is_written),
+        ty => is_written(ty),
+    });
+    match analysis.expr(expr) {
+        Expr::BracketIndex { table, .. } => written(*table),
+        Expr::ForInVar { iterator_call, state_expr, .. } => {
+            state_expr.is_some_and(written)
+                || matches!(analysis.expr(*iterator_call), Expr::FunctionCall { args, .. } if args.iter().any(|&arg| written(arg)))
+        }
+        Expr::FunctionCall { args, .. } => {
+            (returns_generic(analysis, expr) && args.iter().any(|&arg| written(arg))) || calls_element_getter(analysis, expr, 0)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the local `sym` is given an element [`reads_written_element`] reads.
+pub(crate) fn holds_written_element(analysis: &crate::analysis::AnalysisResult, sym: crate::types::SymbolIndex) -> bool {
+    !sym.is_external() && analysis.sym(sym).versions.iter()
+        .any(|ver| ver.type_source.is_some_and(|source| reads_written_element(analysis, source)))
 }
 
 /// Returns true when two types can never share a runtime value, so an `==`
@@ -682,7 +801,11 @@ pub fn is_expr_truthiness_uncertain(analysis: &AnalysisResult, expr_id: ExprId) 
 /// each level of a long chain (`redundant-logical`, which checks every `and`'s
 /// left side) walks the chain once with one of these, not once per level.
 #[derive(Default)]
-pub struct TruthinessUncertainty(crate::collections::HashMap<ExprId, bool>);
+pub struct TruthinessUncertainty {
+    chains: crate::collections::HashMap<ExprId, bool>,
+    /// [`Self::may_miss_element`]'s answers for chains.
+    missing: crate::collections::HashMap<ExprId, bool>,
+}
 
 impl TruthinessUncertainty {
     pub fn of(&mut self, analysis: &AnalysisResult, expr_id: ExprId) -> bool {
@@ -691,12 +814,42 @@ impl TruthinessUncertainty {
         || is_field_without_direct_annotation(analysis, expr_id)
         || is_dynamic_bracket_index(analysis, expr_id)
         || is_element_read_call(analysis, expr_id)
+        || calls_element_getter(analysis, expr_id, 0)
         || is_unannotated_param_ref(analysis, expr_id)
         || is_uninitialized_upvalue_ref(analysis, expr_id)
         || is_symbol_from_uncertain_source(analysis, expr_id)
+        || self.may_miss_element(analysis, expr_id, 0)
         || is_flavor_restricted_global(analysis, expr_id)
         || is_overridable_method_call(analysis, expr_id)
         || self.logical_chain_with_uncertain_term(analysis, expr_id)
+    }
+
+    /// A table's element, nil for a missing key, or what `and`/`or` give of one, through
+    /// the locals holding them (`local name = t[k] and t[k].name`): falsy where an
+    /// `and`'s either side is, or both an `or`'s.
+    fn may_miss_element(&mut self, analysis: &AnalysisResult, expr_id: ExprId, locals: usize) -> bool {
+        use crate::ast::Operator;
+        let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
+        let (op, lhs, rhs) = match analysis.expr(id) {
+            Expr::BinaryOp { op: op @ (Operator::And | Operator::Or), lhs, rhs } => (*op, *lhs, *rhs),
+            Expr::SymbolRef(sym, ver) if locals < 4 && !sym.is_external() => {
+                let source = analysis.sym(*sym).versions.get(*ver).and_then(|v| v.type_source);
+                return source.is_some_and(|source| ensure_sufficient_stack(|| self.may_miss_element(analysis, source, locals + 1)));
+            }
+            _ => return is_dynamic_bracket_index(analysis, id) || calls_element_getter(analysis, id, 0),
+        };
+        if let Some(&missing) = self.missing.get(&id) {
+            return missing;
+        }
+        let left = ensure_sufficient_stack(|| self.may_miss_element(analysis, lhs, locals));
+        let missing = if op == Operator::And {
+            left || ensure_sufficient_stack(|| self.may_miss_element(analysis, rhs, locals))
+        } else {
+            left && (!analysis.resolve_expr_type(rhs).is_some_and(|ty| ty.is_guaranteed_truthy())
+                || ensure_sufficient_stack(|| self.may_miss_element(analysis, rhs, locals)))
+        };
+        self.missing.insert(id, missing);
+        missing
     }
 
     /// `and`/`or` propagation. `a and b and c` parses as `((a and b) and c)`.
@@ -707,7 +860,7 @@ impl TruthinessUncertainty {
     /// runtime: uncertain when `a` is, unless `b` is always truthy, or when `b` is.
     fn logical_chain_with_uncertain_term(&mut self, analysis: &AnalysisResult, expr_id: ExprId) -> bool {
         let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
-        if let Some(&uncertain) = self.0.get(&id) {
+        if let Some(&uncertain) = self.chains.get(&id) {
             return uncertain;
         }
         let uncertain = match analysis.expr(id) {
@@ -722,7 +875,7 @@ impl TruthinessUncertainty {
             }
             _ => return false,
         };
-        self.0.insert(id, uncertain);
+        self.chains.insert(id, uncertain);
         uncertain
     }
 }
@@ -893,6 +1046,40 @@ fn is_dynamic_bracket_index(analysis: &AnalysisResult, expr_id: ExprId) -> bool 
     any_table_has_value_type(analysis, &table_type)
 }
 
+/// Whether `expr_id` calls a function whose unannotated return is a table's element
+/// (`function M.Get(k) return cache[k] end`): nil for a missing key, as the element
+/// read is.
+fn calls_element_getter(analysis: &AnalysisResult, expr_id: ExprId, depth: usize) -> bool {
+    let id = unwrap_to_inner_expr(&analysis.ir, expr_id);
+    let Expr::FunctionCall { func, ret_index, .. } = analysis.expr(id) else { return false };
+    let Some(ValueType::Function(Some(func_idx))) = analysis.resolve_expr_type(*func).map(ValueType::into_strip_opaque) else {
+        return false;
+    };
+    returns_element(analysis, func_idx, *ret_index, depth)
+}
+
+/// Whether the return `slot` of `func` gives a table's element (`Function::element_returns`).
+pub(crate) fn returns_element(analysis: &AnalysisResult, func: crate::types::FunctionIndex, slot: usize, depth: usize) -> bool {
+    let f = analysis.func(func);
+    if func.is_external() {
+        return f.element_returns.contains(&slot);
+    }
+    depth < 4 && f.return_annotations.is_empty() && f.rets.iter().any(|&ret| {
+        let sym = analysis.sym(ret);
+        matches!(sym.id, crate::types::SymbolIdentifier::FunctionRet(_, index) if index == slot)
+            && sym.versions.iter().filter_map(|ver| ver.type_source).any(|source| {
+                let mut source = unwrap_to_inner_expr(&analysis.ir, source);
+                if let Expr::SymbolRef(sym, ver) = analysis.expr(source)
+                    && !sym.is_external()
+                    && let Some(value) = analysis.sym(*sym).versions.get(*ver).and_then(|v| v.type_source)
+                {
+                    source = value;
+                }
+                is_dynamic_bracket_index(analysis, source) || calls_element_getter(analysis, source, depth + 1)
+            })
+    })
+}
+
 /// Call returning an element of a list it's passed (`tremove(list)`: a `V`
 /// return of a `@generic V` with a `V[]` parameter): like a dynamic index, an
 /// empty list or missing position yields nil at runtime.
@@ -908,6 +1095,25 @@ fn is_element_read_call(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
     f.generics.iter().any(|(name, _)| name == element)
         && f.param_annotations.iter().any(|p| matches!(p,
             AnnotationType::Array(inner) if matches!(inner.as_ref(), AnnotationType::Simple(n) if n == element)))
+}
+
+/// Whether `expr_id` is a call whose return type is one of the callee's generics, or
+/// one that may be nil (`next(t)`: `K?`).
+pub(crate) fn returns_generic(analysis: &AnalysisResult, expr_id: ExprId) -> bool {
+    use crate::annotations::AnnotationType;
+    let Expr::FunctionCall { func, ret_index, .. } = analysis.expr(unwrap_to_inner_expr(&analysis.ir, expr_id)) else { return false };
+    let Some(ValueType::Function(Some(func_idx))) = analysis.resolve_expr_type(*func).map(ValueType::into_strip_opaque) else {
+        return false;
+    };
+    let f = analysis.func(func_idx);
+    let generic = |ann: &AnnotationType| matches!(ann, AnnotationType::Simple(name) if f.generics.iter().any(|(g, _)| g == name));
+    let slot = f.effective_return_index(*ret_index);
+    match f.return_annotations_raw.get(slot) {
+        Some(AnnotationType::Union(members)) => members.iter().any(generic),
+        Some(AnnotationType::VarArgs(inner) | AnnotationType::NonNil(inner)) => generic(inner),
+        Some(ann) => generic(ann),
+        None => false,
+    }
 }
 
 /// Unannotated function parameter: backward inference may resolve to a non-nil
@@ -954,6 +1160,7 @@ fn is_symbol_from_uncertain_source(analysis: &AnalysisResult, expr_id: ExprId) -
     || is_uninitialized_upvalue_ref(analysis, src)
     || is_field_without_direct_annotation(analysis, src)
     || is_dynamic_bracket_index(analysis, src)
+    || calls_element_getter(analysis, src, 0)
     || is_unannotated_param_ref(analysis, src)
 }
 

@@ -34,6 +34,13 @@ impl DiagnosticPass for InjectField {
             // a union-typed receiver has no statically known runtime member, so a
             // write of a field declared on any member is legitimate.
             if union_receiver_declares_field(analysis, fa.root_symbol, fa.ident_start, &fa.field_name) { continue; }
+            // The stub class of a frame kept in a table (`bars[unit] = bar`) is what the
+            // file stored there, not a contract: the frame it created takes any field.
+            if analysis.ir.is_stub_object_class(fa.table_idx)
+                && fa.root_symbol.is_some_and(|sym| super::holds_written_element(analysis, sym))
+            {
+                continue;
+            }
             check_inject(analysis, fa.table_idx, &fa.field_name, fa.scope_idx, fa.ident_start, fa.ident_end, diags);
         }
         // Excess structural fields from type-mismatch pipeline: these come from

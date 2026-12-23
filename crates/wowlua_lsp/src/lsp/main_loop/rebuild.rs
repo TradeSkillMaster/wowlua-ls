@@ -53,6 +53,7 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.narrows_arg == y.narrows_arg
         && x.secret == y.secret
         && x.inferred_guard == y.inferred_guard
+        && x.filled_params == y.filled_params
         && x.declares_class == y.declares_class
         && x.declared_type == y.declared_type
         && x.annotated == y.annotated
@@ -868,6 +869,16 @@ mod tests {
         };
         assert!(global_semantic_eq(&guard("target"), &guard("target")));
         assert!(!global_semantic_eq(&guard("target"), &guard("label")));
+    }
+
+    /// A function body starting to fill a table it is given changes only which
+    /// parameters it fills; the files passing it one must still rebuild.
+    #[test]
+    fn global_semantic_eq_compares_filled_params() {
+        let plain = ExternalGlobal::for_test("Fill", ExternalGlobalKind::Function);
+        let fills = ExternalGlobal { filled_params: vec![0], ..plain.clone() };
+        assert!(global_semantic_eq(&fills, &fills.clone()));
+        assert!(!global_semantic_eq(&plain, &fills));
     }
 
     /// Adding a `---@type` above a function body's `self.db = SavedDB` changes

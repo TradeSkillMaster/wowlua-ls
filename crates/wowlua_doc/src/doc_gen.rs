@@ -619,9 +619,11 @@ mod tests {
             event_params: None,
             narrows_arg: None,
             stores_into: None,
+            element_returns: Vec::new(),
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         };
         let func_idx = pg.push_ext_function(func);
 

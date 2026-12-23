@@ -2229,9 +2229,11 @@ impl<'a> Analysis<'a> {
             flavor_guard: 0, return_projections: ret_projections, vararg_projection: vararg_proj, event_params: event_params_info,
             narrows_arg: None,
             stores_into: None,
+            element_returns: Vec::new(),
             requires_constraints: Vec::new(),
             returns_self_type_args: None,
             inferred_guard: None,
+            filled_params: Vec::new(),
         });
         ValueType::Function(Some(func_idx))
     }
@@ -2277,8 +2279,11 @@ impl<'a> Analysis<'a> {
                         if k_is_generic || v_is_generic {
                             if let Some(table_idx) = self.ir.find_table_index(arg_expr_id) {
                                 // Prefer explicit key_type/value_type (from table<K,V> inheritance)
-                                let explicit_key = self.ir.table(table_idx).key_type.clone();
-                                let explicit_val = self.ir.table(table_idx).value_type.clone();
+                                if self.awaits_elements(table_idx) {
+                                    self.binding_awaits_elements = true;
+                                    return;
+                                }
+                                let (explicit_key, explicit_val) = self.iterated_types(table_idx);
                                 if k_is_generic {
                                     if let Some(kt) = explicit_key {
                                         subs.insert(k_name.clone(), kt);
@@ -2302,6 +2307,10 @@ impl<'a> Analysis<'a> {
                                 // intersection arg (`V[] & {[K]: V}`) binds from its map facets
                                 // only — the array facet belongs to a sibling `V[]` part.
                                 let table_indices = self.map_facet_table_indices(&arg_type);
+                                if table_indices.iter().any(|&idx| self.awaits_elements(idx)) {
+                                    self.binding_awaits_elements = true;
+                                    return;
+                                }
                                 let shape_types = Self::map_facet_shape_types(&arg_type);
                                 if !table_indices.is_empty() || !shape_types.is_empty() {
                                     if k_is_generic {
@@ -2312,9 +2321,10 @@ impl<'a> Analysis<'a> {
                                         // and struct-like tables in the same union is handled.
                                         let key_types: Vec<ValueType> = table_indices.iter()
                                             .filter_map(|&ti| {
+                                                let key = self.iterated_types(ti).0;
                                                 let tbl = self.ir.table(ti);
-                                                if let Some(kt) = tbl.key_type.clone() {
-                                                    Some(kt)
+                                                if key.is_some() {
+                                                    key
                                                 } else if !tbl.fields.is_empty() {
                                                     // Field keys are string literals; use String as approximation
                                                     Some(ValueType::String(None))
@@ -2333,7 +2343,7 @@ impl<'a> Analysis<'a> {
                                         // type, so we resolve each field's expr when value_type
                                         // isn't set (unlike K where we approximate with String).
                                         let val_types: Vec<ValueType> = table_indices.iter()
-                                            .filter_map(|&ti| self.ir.table(ti).value_type.clone())
+                                            .filter_map(|&ti| self.iterated_types(ti).1)
                                             .chain(shape_types.into_iter().map(|(_, v)| v))
                                             .collect();
                                         if !val_types.is_empty() {
@@ -2572,6 +2582,17 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The union of a constructor's positional elements, once each table among them has
+    /// its own elements typed: until then two different lists look alike.
+    fn positional_element_type(&mut self, array_fields: &[ExprId]) -> Option<ValueType> {
+        if array_fields.len() > 1
+            && array_fields.iter().any(|&e| matches!(self.resolve_expr(e), Some(ValueType::Table(Some(idx))) if self.awaits_elements(idx)))
+        {
+            return None;
+        }
+        Self::union_of(self.collect_unique_element_types(array_fields))
+    }
+
     /// Compute the element type of an array-like table from its positional fields.
     /// Resolve each expression in `fields` and collect unique types using structural
     /// deduplication (so two anonymous tables with identical shapes collapse to one).
@@ -2598,11 +2619,11 @@ impl<'a> Analysis<'a> {
         if let Some(table_idx) = self.ir.find_table_index(expr_id) {
             let array_fields: Vec<ExprId> = self.ir.table(table_idx).array_fields.clone();
             if !array_fields.is_empty() {
-                return Self::union_of(self.collect_unique_element_types(&array_fields));
+                return self.positional_element_type(&array_fields);
             }
             // Fall back to annotated value_type (e.g. ---@type string[])
             if self.ir.table(table_idx).value_type.is_some() {
-                return self.ir.table(table_idx).value_type.clone();
+                return self.ir.element_under(table_idx, KeyKinds::LIST);
             }
             // Table found but no element info — fall through to resolve_expr
             // so annotated types (e.g. @type (string|number)[]) are used
@@ -2612,9 +2633,9 @@ impl<'a> Analysis<'a> {
             ValueType::Table(Some(idx)) => {
                 let array_fields: Vec<ExprId> = self.ir.table(idx).array_fields.clone();
                 if !array_fields.is_empty() {
-                    return Self::union_of(self.collect_unique_element_types(&array_fields));
+                    return self.positional_element_type(&array_fields);
                 }
-                if let Some(vt) = self.ir.table(idx).value_type.clone() {
+                if let Some(vt) = self.ir.element_under(idx, KeyKinds::LIST) {
                     return Some(vt);
                 }
                 // Table written by bracket assignments or element-storing calls
@@ -2623,18 +2644,18 @@ impl<'a> Analysis<'a> {
                 // so generic binding (e.g. table<T,R> overload params) can extract
                 // the value type. Bracket values keep their exact type — generic
                 // binding benefits from exact types rather than broadened categories.
-                Self::union_of(self.written_element_types(idx, true)?)
+                self.written_element_type(idx, true, KeyKinds::LIST)?
             }
             // A list carried across files inline (`TableShape` container).
-            ValueType::TableShape(shape) => shape.value_type.map(|vt| *vt),
+            ValueType::TableShape(shape) => shape.element_under(KeyKinds::LIST),
             // Union of array types: e.g. string[] | ItemKey[] → string | ItemKey.
             // An intersection contributes its array facet (`V[] & {[K]: V}`).
             ValueType::Union(members) | ValueType::Intersection(members) => {
                 let mut elem_types: Vec<ValueType> = Vec::new();
                 for member in &members {
                     let vt = match member {
-                        ValueType::Table(Some(idx)) if !self.table(*idx).is_explicit_map => self.table(*idx).value_type.clone(),
-                        ValueType::TableShape(shape) if !shape.is_map() => shape.value_type.as_deref().cloned(),
+                        ValueType::Table(Some(idx)) if !self.table(*idx).is_explicit_map => self.ir.element_under(*idx, KeyKinds::LIST),
+                        ValueType::TableShape(shape) if !shape.is_map() || shape.elements_by_key.is_some() => shape.element_under(KeyKinds::LIST),
                         _ => None,
                     };
                     if let Some(vt) = vt
@@ -2676,6 +2697,39 @@ impl<'a> Analysis<'a> {
             .filter(|&ti| self.table(ti).is_explicit_map)
             .collect();
         if maps.is_empty() { all } else { maps }
+    }
+
+    /// The key and element types a loop over table `idx` meets (`pairs`): its elements',
+    /// and those of its named fields when it has both (`Ir::holds_fields_and_elements`).
+    pub(super) fn iterated_types(&mut self, idx: TableIndex) -> (Option<ValueType>, Option<ValueType>) {
+        let t = self.ir.table(idx);
+        let (key, value) = (t.key_type.clone(), t.value_type.clone());
+        if !self.ir.holds_fields_and_elements(idx) {
+            return (key, value);
+        }
+        let fields = self.record_field_types(idx);
+        (
+            key.map(|key| ValueType::make_union(vec![key, ValueType::String(None)])),
+            value.map(|value| ValueType::make_union(std::iter::once(value).chain(fields).collect())),
+        )
+    }
+
+    /// [`Self::iterated_types`] for a loop whose iterator was called before the table, or
+    /// that the writes into it type nothing (`for _, v in pairs(t) do t[v] = v end`), was
+    /// known: a record's fields' then, which a loop over its list elements (`list_only`)
+    /// doesn't meet.
+    pub(super) fn settled_loop_types(&mut self, idx: TableIndex, list_only: bool) -> (Option<ValueType>, Option<ValueType>) {
+        if list_only {
+            return (self.ir.table(idx).key_type.clone(), self.ir.element_under(idx, KeyKinds::LIST));
+        }
+        let types = self.iterated_types(idx);
+        if types.0.is_some() || types.1.is_some()
+            || !self.elements_settled
+            || self.ir.table(idx).fields.is_empty()
+        {
+            return types;
+        }
+        (Some(ValueType::String(None)), Self::union_of(self.record_field_types(idx)))
     }
 
     /// [`Self::map_facet_table_indices`] for the containers carried across

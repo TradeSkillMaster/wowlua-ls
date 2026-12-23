@@ -103,6 +103,11 @@ impl AnalysisResult {
             }
             _ => return,
         };
+        // Nor a table filled under run-time keys (`copy[k] = v`), whose named fields are
+        // written wherever it's used.
+        if self.ir.write_keyed_tables.contains(&actual_idx) {
+            return;
+        }
         let at = self.table(actual_idx);
         let bt = self.table(expected_idx);
         // Only check table literal → @class structural matches. A table reading
