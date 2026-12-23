@@ -141,7 +141,7 @@ pub(super) struct TypeHoverParams {
 pub(super) const HOVER_TYPE_LINKS_LABEL: &str = "Go to: ";
 
 /// A Lua hover: the signature as a `wowlua-hover` code block, its doc below a
-/// rule, and, below another, a [`HOVER_TYPE_LINKS_LABEL`] line linking each
+/// rule with the names in its `@see` lines linked to their definitions, and, below another, a [`HOVER_TYPE_LINKS_LABEL`] line linking each
 /// class and alias the signature names to its declaration. The JetBrains plugin
 /// moves those links onto the names in the code block and drops the line, so
 /// keep its parser (`HoverTypeLinks.kt`) in sync with this format.
@@ -152,15 +152,10 @@ pub(super) fn lua_hover(
     text: &str,
     documents: &HashMap<String, Document>,
 ) -> Hover {
-    let mut value = format!("```wowlua-hover\n{}\n```", hover.type_str);
-    if let Some(doc) = &hover.doc {
-        value.push_str("\n---\n");
-        value.push_str(doc);
-    }
-    // Reads each file the links lead into once, however many types it declares.
+    // Reads each file the links lead into once, however many names it declares.
     let mut resolver = LocationResolver::with_documents(documents);
-    let links: Vec<String> = analysis.hover_type_links(&hover.type_str).iter().filter_map(|link| {
-        let (target, line) = match &link.definition {
+    let mut link_to = |name: &str, definition: &DefinitionResult| {
+        let (target, line) = match definition {
             DefinitionResult::Local(range) => {
                 let start = (u32::from(range.start()) as usize).min(text.len());
                 (uri.clone(), text.as_bytes()[..start].iter().filter(|&&b| b == b'\n').count() as u32)
@@ -170,8 +165,23 @@ pub(super) fn lua_hover(
                 (location.uri, location.range.start.line)
             }
         };
-        Some(format!("[`{}`]({})", link.name, hover_link_url(&target, line)))
-    }).collect();
+        Some(format!("[`{name}`]({})", hover_link_url(&target, line)))
+    };
+    let mut value = format!("```wowlua-hover\n{}\n```", hover.type_str);
+    if let Some(doc) = &hover.doc {
+        value.push_str("\n---\n");
+        let mut copied = 0;
+        for link in &doc.links {
+            let name = &doc.text[link.range.clone()];
+            value.push_str(&doc.text[copied..link.range.start]);
+            value.push_str(link_to(name, &link.definition).as_deref().unwrap_or(name));
+            copied = link.range.end;
+        }
+        value.push_str(&doc.text[copied..]);
+    }
+    let links: Vec<String> = analysis.hover_type_links(&hover.type_str).iter()
+        .filter_map(|link| link_to(&link.name, &link.definition))
+        .collect();
     if !links.is_empty() {
         // A blank line first: a `---` right under a paragraph would make that
         // paragraph a heading.

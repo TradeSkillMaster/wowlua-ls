@@ -54,7 +54,7 @@ impl AnalysisResult {
             (Some(d), Some(s)) => Some(format!("{d}\n\n{s}")),
             (d, s) => d.or(s),
         };
-        Some(HoverResult { type_str, doc })
+        Some(HoverResult { type_str, doc: doc.map(HoverDoc::from) })
     }
 
     pub(super) fn event_string_definition_at(&self, tree: &SyntaxTree, offset: u32) -> Option<DefinitionResult> {

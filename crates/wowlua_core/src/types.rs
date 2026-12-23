@@ -109,7 +109,54 @@ pub struct SignatureInfo {
 
 pub struct HoverResult {
     pub type_str: String,
-    pub doc: Option<String>,
+    pub doc: Option<HoverDoc>,
+}
+
+/// A hover's doc: markdown, and the stretches of it that name a symbol a `@see`
+/// refers to, which a client can be given as links.
+#[derive(Debug, Clone, Default)]
+pub struct HoverDoc {
+    pub text: String,
+    /// In order of position in `text`.
+    pub links: Vec<HoverDocLink>,
+}
+
+/// A name in a [`HoverDoc`] and where what it names is defined.
+#[derive(Debug, Clone)]
+pub struct HoverDocLink {
+    /// The name's byte range in [`HoverDoc::text`].
+    pub range: std::ops::Range<usize>,
+    pub definition: DefinitionResult,
+}
+
+impl HoverDoc {
+    /// `sections` one after the other, with `separator` between them. `None`
+    /// when there are none.
+    pub fn join(sections: impl IntoIterator<Item = HoverDoc>, separator: &str) -> Option<HoverDoc> {
+        sections.into_iter().reduce(|mut doc, section| {
+            doc.text.push_str(separator);
+            let at = doc.text.len();
+            doc.text.push_str(&section.text);
+            doc.links.extend(section.links.into_iter().map(|link| HoverDocLink {
+                range: link.range.start + at..link.range.end + at,
+                ..link
+            }));
+            doc
+        })
+    }
+}
+
+impl From<String> for HoverDoc {
+    fn from(text: String) -> Self {
+        HoverDoc { text, links: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for HoverDoc {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

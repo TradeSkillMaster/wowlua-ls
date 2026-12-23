@@ -86,7 +86,7 @@ pub fn run(file: PathBuf, with_stubs: bool, rest: &[String]) -> CliResult {
         if let Some(hover) = result.hover_at(&tree, offset) {
             println!("hover_at({}): {}", offset, hover.type_str);
             if let Some(doc) = &hover.doc {
-                println!("  doc: {}", doc);
+                println!("  doc: {}", doc.text);
             }
         }
         match result.definition_at(&tree, offset) {

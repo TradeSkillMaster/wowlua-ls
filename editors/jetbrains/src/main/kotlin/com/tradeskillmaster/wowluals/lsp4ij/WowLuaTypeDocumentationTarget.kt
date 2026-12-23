@@ -21,7 +21,7 @@ import org.eclipse.lsp4j.TextDocumentIdentifier
  * as it does there. Jump to Source (F4) goes to the type's declaration.
  */
 internal class WowLuaTypeDocumentationTarget(
-    private val project: Project,
+    val project: Project,
     private val link: HoverTypeLinks.LinkTarget,
 ) : DocumentationTarget {
     override fun createPointer(): Pointer<out DocumentationTarget> = Pointer.hardPointer(this)

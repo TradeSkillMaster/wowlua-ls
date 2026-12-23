@@ -104,146 +104,16 @@ impl AnalysisResult {
                             type_str.push_str(&format!("\n({}) {}", kind_label,
                                 self.format_function_decl(alt_func_idx, &alt_name, skip_self, None)));
                             if let Some(alt_doc) = self.format_function_doc(alt_func_idx) {
-                                doc = Some(match doc {
-                                    Some(d) => format!("{}\n\n---\n\n{}", d, alt_doc),
-                                    None => alt_doc,
-                                });
+                                doc = HoverDoc::join(doc.into_iter().chain([alt_doc]), "\n\n---\n\n");
                             }
                         }
                     }
                     return Some(HoverResult { type_str, doc });
                 }
 
-            if let Some(field_info) = self.get_field(table_idx, &field_name) {
+            if self.get_field(table_idx, &field_name).is_some() {
                 let _field_secrecy = self.secrecy_display_for_tables(&receiver_tables, Some(offset));
-                let bound = field_info.annotation.as_ref().and_then(|ann| self.bound_class_param_field_at(offset, ann));
-                let (formatted, effective_type, has_annotation) = {
-                    if let Some(bound) = bound {
-                        // A generic class's field read through a receiver binding its
-                        // params (`box.value` on `Box<number>`) shows the bound type.
-                        (self.format_type_accessible(&bound, &[enclosing_class]), Some(bound), true)
-                    } else if let Some(ref text) = field_info.annotation_text {
-                        let expansion = field_info.annotation_type_raw.as_ref()
-                            .and_then(|raw| self.expand_alias_fun_signature(raw));
-                        let s = match expansion {
-                            Some(exp) => format!("{}\n  = {}", text, exp),
-                            None => text.clone(),
-                        };
-                        (s, resolved_type.clone(), true)
-                    } else if field_info.lateinit {
-                        // Lateinit fields use compact format so "!" appears cleanly after the type name
-                        (self.format_field_type(field_info, 0), resolved_type.clone(), true)
-                    } else if let Some(ref ann) = field_info.annotation {
-                        // An `Any` field annotation is a placeholder (scan-injected
-                        // existence-only self-field, inherited-parent `Any`). Refine
-                        // it from the field's own assignment exprs — matching the
-                        // diagnostics engine — so hover shows the concrete assigned
-                        // type instead of a bare `any`. (Can't use `resolved_type`
-                        // here: resolve_field_chain_at reports the field's placeholder
-                        // definition expr, which is the `Any` itself.)
-                        if matches!(ann, ValueType::Any)
-                            && let Some(refined) = self.refine_any_field_type(field_info)
-                        {
-                            (self.format_type_accessible(&refined, &[enclosing_class]), Some(refined), false)
-                        } else if matches!(ann, ValueType::Any)
-                            && let Some(listed) = self.ir.listed_field_type(table_idx, &field_name)
-                        {
-                            // What a read of the field gives, where nothing in this file read it.
-                            (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
-                        } else if let Some(enriched) = self.enrich_class_field(field_info, ann) {
-                            // A class annotation the cross-file funcall scanner gave a
-                            // `self.field = Lib("X"):New(...)` idiom field; in the
-                            // defining file, enrich to the generic's bound intersection
-                            // (typed default-section shapes) — see `enrich_class_field`.
-                            (self.format_type_accessible(&enriched, &[enclosing_class]), Some(enriched), false)
-                        } else {
-                            // A generic class read with its args (`Box<number>`), as a
-                            // local of that type shows.
-                            let formatted = self.format_type_accessible(ann, &[enclosing_class]);
-                            let type_args = self.ir.field_access_exprs_at(offset)
-                                .map(|(eid, _)| self.get_type_args_for_expr(eid))
-                                .find(|args| !args.is_empty())
-                                .unwrap_or_default();
-                            (self.append_type_args_to_class(&formatted, ann, &type_args), Some(ann.clone()), true)
-                        }
-                    } else if let Some(written) = SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased()
-                        .and_then(|token| self.written_over_placeholder(u32::from(token.text_range().start()), field_info))
-                    {
-                        let s = self.format_type_accessible(&written, &[enclosing_class]);
-                        (s, Some(written), false)
-                    } else if let Some(listed) = self.ir.listed_field_type(table_idx, &field_name) {
-                        // What a read of the field gives, where nothing in this file read it.
-                        (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
-                    } else {
-                        let (exprs, skip_primary) = self.field_union_exprs(field_info);
-                        let mut types: Vec<ValueType> = Vec::new();
-                        let mut has_unresolvable = false;
-                        for eid in exprs {
-                            if let Some(vt) = self.resolve_expr_type(eid).map(|vt| self.own_write_type(field_info, vt)) {
-                                if !types.contains(&vt) {
-                                    types.push(vt);
-                                }
-                            } else {
-                                has_unresolvable = true;
-                            }
-                        }
-                        // If the primary was a nil placeholder (skipped) and
-                        // any reassignment couldn't be resolved, the field
-                        // could hold any type — widen to Any.
-                        if has_unresolvable && skip_primary
-                            && !types.contains(&ValueType::Any)
-                        {
-                            types.push(ValueType::Any);
-                        }
-                        if types.is_empty() {
-                            ("?".to_string(), None, false)
-                        } else {
-                            let unified = ValueType::make_union(self.ir.collapse_subset_tables(types));
-                            let s = self.format_type_accessible(&unified, &[enclosing_class]);
-                            (s, Some(unified), false)
-                        }
-                    }
-                };
-                let formatted = if !has_annotation {
-                    let mut type_args = self.get_type_args_for_expr(expr_id);
-                    if type_args.is_empty() {
-                        if let Some(args) = self.call_type_args.get(&field_info.expr) {
-                            type_args = args.clone();
-                        }
-                        if type_args.is_empty() {
-                            for &extra in &field_info.extra_exprs {
-                                if let Some(args) = self.call_type_args.get(&extra) {
-                                    type_args = args.clone();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(ref rt) = effective_type {
-                        self.append_type_args_to_class(&formatted, rt, &type_args)
-                    } else {
-                        formatted
-                    }
-                } else {
-                    formatted
-                };
-                let mut type_str = format!("(field) {}: {}", field_name, formatted);
-                if self.table(table_idx).enum_kind.is_enum()
-                    && let Some(val) = self.get_field_literal_value(field_info)
-                {
-                    type_str.push_str(&format!(" = {}", val));
-                }
-                // The field's own `@field` description first, then its type's doc.
-                let field_desc = field_info.description.as_deref()
-                    .or_else(|| self.field_description(table_idx, &field_name))
-                    .map(str::to_string);
-                let doc = join_docs(field_desc, effective_type.as_ref().and_then(|r| self.doc_for_type(r)));
-                let doc = if let Some(ValueType::Table(Some(table_idx))) = &effective_type {
-                    self.append_call_hover(*table_idx, &mut type_str, doc)
-                } else {
-                    doc
-                };
-                return Some(HoverResult { type_str, doc });
+                return self.field_info_hover((table_idx, &field_name), expr_id, resolved_type, enclosing_class, Some((tree, offset)));
             }
             if let Some(resolved) = resolved_type {
                 let type_args = self.get_type_args_for_expr(expr_id);
@@ -450,11 +320,159 @@ impl AnalysisResult {
         if let Some(result) = self.keyof_string_hover_at(tree, offset) {
             return Some(result);
         }
+        // What the name in a `---@see Name` refers to
+        if let Some(result) = self.see_hover_at(tree, offset) {
+            return Some(result);
+        }
         // Try annotation class/alias name hover (e.g. hovering over "osdateparam" in ---@type osdateparam)
         if let Some(result) = self.annotation_name_hover_at(tree, offset) {
             return Some(result);
         }
         None
+    }
+
+    /// The hover of a table's field, whose value is `expr_id`, a `resolved_type`,
+    /// seen from inside `enclosing_class`: at the `access` to it, or named outside
+    /// of one.
+    pub(super) fn field_info_hover(
+        &self,
+        (table_idx, field_name): (TableIndex, &str),
+        expr_id: ExprId,
+        resolved_type: Option<ValueType>,
+        enclosing_class: Option<TableIndex>,
+        access: Option<(&SyntaxTree, u32)>,
+    ) -> Option<HoverResult> {
+        let field_info = self.get_field(table_idx, field_name)?;
+        let bound = access.and_then(|(_, offset)| self.bound_class_param_field_at(offset, field_info.annotation.as_ref()?));
+        let (formatted, effective_type, has_annotation) = {
+            if let Some(bound) = bound {
+                // A generic class's field read through a receiver binding its
+                // params (`box.value` on `Box<number>`) shows the bound type.
+                (self.format_type_accessible(&bound, &[enclosing_class]), Some(bound), true)
+            } else if let Some(ref text) = field_info.annotation_text {
+                let expansion = field_info.annotation_type_raw.as_ref()
+                    .and_then(|raw| self.expand_alias_fun_signature(raw));
+                let s = match expansion {
+                    Some(exp) => format!("{}\n  = {}", text, exp),
+                    None => text.clone(),
+                };
+                (s, resolved_type.clone(), true)
+            } else if field_info.lateinit {
+                // Lateinit fields use compact format so "!" appears cleanly after the type name
+                (self.format_field_type(field_info, 0), resolved_type.clone(), true)
+            } else if let Some(ref ann) = field_info.annotation {
+                // An `Any` field annotation is a placeholder (scan-injected
+                // existence-only self-field, inherited-parent `Any`). Refine
+                // it from the field's own assignment exprs — matching the
+                // diagnostics engine — so hover shows the concrete assigned
+                // type instead of a bare `any`. (Can't use `resolved_type`
+                // here: resolve_field_chain_at reports the field's placeholder
+                // definition expr, which is the `Any` itself.)
+                if matches!(ann, ValueType::Any)
+                    && let Some(refined) = self.refine_any_field_type(field_info)
+                {
+                    (self.format_type_accessible(&refined, &[enclosing_class]), Some(refined), false)
+                } else if matches!(ann, ValueType::Any)
+                    && let Some(listed) = self.ir.listed_field_type(table_idx, field_name)
+                {
+                    // What a read of the field gives, where nothing in this file read it.
+                    (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
+                } else if let Some(enriched) = self.enrich_class_field(field_info, ann) {
+                    // A class annotation the cross-file funcall scanner gave a
+                    // `self.field = Lib("X"):New(...)` idiom field; in the
+                    // defining file, enrich to the generic's bound intersection
+                    // (typed default-section shapes) — see `enrich_class_field`.
+                    (self.format_type_accessible(&enriched, &[enclosing_class]), Some(enriched), false)
+                } else {
+                    // A generic class read with its args (`Box<number>`), as a
+                    // local of that type shows.
+                    let formatted = self.format_type_accessible(ann, &[enclosing_class]);
+                    let type_args = access.into_iter()
+                        .flat_map(|(_, offset)| self.ir.field_access_exprs_at(offset))
+                        .map(|(eid, _)| self.get_type_args_for_expr(eid))
+                        .find(|args| !args.is_empty())
+                        .unwrap_or_default();
+                    (self.append_type_args_to_class(&formatted, ann, &type_args), Some(ann.clone()), true)
+                }
+            } else if let Some(written) = access
+                    .and_then(|(tree, offset)| SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased())
+                .and_then(|token| self.written_over_placeholder(u32::from(token.text_range().start()), field_info))
+            {
+                let s = self.format_type_accessible(&written, &[enclosing_class]);
+                (s, Some(written), false)
+            } else if let Some(listed) = self.ir.listed_field_type(table_idx, field_name) {
+                // What a read of the field gives, where nothing in this file read it.
+                (self.format_type_accessible(&listed, &[enclosing_class]), Some(listed), false)
+            } else {
+                let (exprs, skip_primary) = self.field_union_exprs(field_info);
+                let mut types: Vec<ValueType> = Vec::new();
+                let mut has_unresolvable = false;
+                for eid in exprs {
+                    if let Some(vt) = self.resolve_expr_type(eid).map(|vt| self.own_write_type(field_info, vt)) {
+                        if !types.contains(&vt) {
+                            types.push(vt);
+                        }
+                    } else {
+                        has_unresolvable = true;
+                    }
+                }
+                // If the primary was a nil placeholder (skipped) and
+                // any reassignment couldn't be resolved, the field
+                // could hold any type — widen to Any.
+                if has_unresolvable && skip_primary
+                    && !types.contains(&ValueType::Any)
+                {
+                    types.push(ValueType::Any);
+                }
+                if types.is_empty() {
+                    ("?".to_string(), None, false)
+                } else {
+                    let unified = ValueType::make_union(self.ir.collapse_subset_tables(types));
+                    let s = self.format_type_accessible(&unified, &[enclosing_class]);
+                    (s, Some(unified), false)
+                }
+            }
+        };
+        let formatted = if !has_annotation {
+            let mut type_args = self.get_type_args_for_expr(expr_id);
+            if type_args.is_empty() {
+                if let Some(args) = self.call_type_args.get(&field_info.expr) {
+                    type_args = args.clone();
+                }
+                if type_args.is_empty() {
+                    for &extra in &field_info.extra_exprs {
+                        if let Some(args) = self.call_type_args.get(&extra) {
+                            type_args = args.clone();
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(ref rt) = effective_type {
+                self.append_type_args_to_class(&formatted, rt, &type_args)
+            } else {
+                formatted
+            }
+        } else {
+            formatted
+        };
+        let mut type_str = format!("(field) {}: {}", field_name, formatted);
+        if self.table(table_idx).enum_kind.is_enum()
+            && let Some(val) = self.get_field_literal_value(field_info)
+        {
+            type_str.push_str(&format!(" = {}", val));
+        }
+        // The field's own `@field` description first, then its type's doc.
+        let field_desc = field_info.description.as_deref()
+            .or_else(|| self.field_description(table_idx, field_name))
+            .map(str::to_string);
+        let doc = join_docs(field_desc, effective_type.as_ref().and_then(|r| self.doc_for_type(r)));
+        let doc = if let Some(ValueType::Table(Some(table_idx))) = &effective_type {
+            self.append_call_hover(*table_idx, &mut type_str, doc)
+        } else {
+            doc
+        };
+        Some(HoverResult { type_str, doc })
     }
 
     /// Hover on a class or alias name inside an annotation comment.
@@ -525,7 +543,7 @@ impl AnalysisResult {
 
     /// Where the class or alias `name` is declared (its primary declaration),
     /// or `None` when it names neither (or a built-in Lua type).
-    fn type_name_definition(&self, name: &str) -> Option<DefinitionResult> {
+    pub(super) fn type_name_definition(&self, name: &str) -> Option<DefinitionResult> {
         if BUILTIN_TYPE_NAMES.contains(&name) {
             return None;
         }
@@ -683,7 +701,7 @@ impl AnalysisResult {
             if let Some(ref ann) = func.vararg_annotation {
                 let vararg_text = format_vararg_param(ann);
                 let type_str = format!("(param) {}", vararg_text);
-                return Some(HoverResult { type_str, doc: func.vararg_description.clone() });
+                return Some(HoverResult { type_str, doc: func.vararg_description.clone().map(HoverDoc::from) });
             }
             return Some(HoverResult { type_str: "(param) ...".to_string(), doc: None });
         }
@@ -701,7 +719,7 @@ impl AnalysisResult {
         if let Some(ref ann) = func.vararg_annotation {
             let vararg_text = format_vararg_param(ann);
             let type_str = format!("(varargs) {}", vararg_text);
-            return Some(HoverResult { type_str, doc: func.vararg_description.clone() });
+            return Some(HoverResult { type_str, doc: func.vararg_description.clone().map(HoverDoc::from) });
         }
 
         Some(HoverResult { type_str: "(varargs) ...: ?".to_string(), doc: None })
@@ -906,12 +924,9 @@ pub fn signature_type_words(signature: &str) -> Vec<&str> {
     words
 }
 
-/// Two hover doc sections, separated by a blank line when both are present.
-fn join_docs(first: Option<String>, second: Option<String>) -> Option<String> {
-    match (first, second) {
-        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-        (a, b) => a.or(b),
-    }
+/// A description over a type's doc, separated by a blank line when both are present.
+pub(super) fn join_docs(description: Option<String>, doc: Option<HoverDoc>) -> Option<HoverDoc> {
+    HoverDoc::join(description.map(HoverDoc::from).into_iter().chain(doc), "\n\n")
 }
 
 #[cfg(test)]

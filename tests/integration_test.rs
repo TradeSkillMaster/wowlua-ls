@@ -352,7 +352,7 @@ fn run_annotation_tests_against(config: &TestConfig, globals: Globals) {
         // Check hover doc payload (substring match; `!` prefix = must NOT contain)
         if let Some(expected) = &expected_doc {
             let actual = match result.hover_at(&tree, offset) {
-                Some(hover) => hover.doc.unwrap_or_default(),
+                Some(hover) => hover.doc.unwrap_or_default().text,
                 None => "<missing>".to_string(),
             };
             if let Some(negated) = expected.strip_prefix('!') {
@@ -992,6 +992,20 @@ fn integration_basic() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/integration.lua",
         with_stubs: false,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn see_annotation() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/see.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/see-comments-only.lua",
+        with_stubs: true,
         scan_dir: None,
     });
 }

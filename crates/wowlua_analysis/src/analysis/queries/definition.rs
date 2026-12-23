@@ -62,49 +62,9 @@ impl AnalysisResult {
         }
         // Try field access first so that a same-named global doesn't shadow the field.
         if let Some((table_idx, field_name, expr_id, _, _)) = self.resolve_field_chain_at(tree, offset) {
-            // Check the field's local definition range first (from @field annotation,
-            // table constructor, or field assignment site). This prevents jumping to an
-            // unrelated external file when the field is defined in the current file.
-            // Guard: get_field() walks parent classes and metatables, so `fi` could
-            // originate from a different table; the external check prevents using an
-            // overlay field on an external table as a local definition.
-            if let Some(fi) = self.get_field(table_idx, &field_name)
-                && let Some((start, end)) = fi.def_range
-                && !table_idx.is_external() {
-                    let range = TextRange::new(
-                        TextSize::from(start),
-                        TextSize::from(end),
-                    );
-                    return vec![DefinitionResult::Local(range)];
-                }
-            if let Some(result) = self.definition_for_expr(expr_id) {
-                return self.field_definitions_with_alts(result, expr_id);
-            }
-            // Fall back to external field location (stubs / workspace @field annotations)
-            if let Some(loc) = self.find_external_field_location(table_idx, &field_name) {
-                return vec![DefinitionResult::External(loc.clone())];
-            }
-            if let Some(range) = self.overlay_field_write(table_idx, &field_name) {
-                return vec![DefinitionResult::Local(range)];
-            }
-            // Last resort for fields materialized from annotations (e.g. TableLiteral):
-            // find the parent table that has a field pointing to this sub-table, then
-            // use the parent field's location so the user lands in the right file.
-            // Only match fields whose annotation is a structured type (Table), not
-            // FieldRef aliases that re-export the same table from a different file.
-            if table_idx.is_external() {
-                let fl = &self.ir.ext.field_locations;
-                for (&candidate_idx, locs) in fl.iter() {
-                    if !candidate_idx.is_external() { continue; }
-                    let candidate_table = self.table(candidate_idx);
-                    for (fname, fi) in &candidate_table.fields {
-                        if matches!(&fi.annotation, Some(ValueType::Table(Some(idx))) if *idx == table_idx)
-                            && let Some(loc) = locs.get(fname)
-                        {
-                            return vec![DefinitionResult::External(loc.clone())];
-                        }
-                    }
-                }
+            let definitions = self.field_definitions(table_idx, &field_name, expr_id);
+            if !definitions.is_empty() {
+                return definitions;
             }
         }
         // Don't let a same-named global shadow a field-position token (preceded by dot/colon).
@@ -150,10 +110,65 @@ impl AnalysisResult {
         if !string_defs.is_empty() {
             return string_defs;
         }
+        // What the name in a `---@see Name` refers to
+        let see = self.see_definitions_at(tree, offset);
+        if !see.is_empty() {
+            return see;
+        }
         // Try annotation class/alias name go-to-definition (may be multi-file)
         let anno = self.annotation_name_definitions_at(tree, offset);
         if !anno.is_empty() {
             return anno;
+        }
+        Vec::new()
+    }
+
+    /// Where the field `field_name` of `table_idx`, whose value is `expr_id`, is
+    /// defined. Empty when nothing records it.
+    pub(super) fn field_definitions(&self, table_idx: TableIndex, field_name: &str, expr_id: ExprId) -> Vec<DefinitionResult> {
+        // Check the field's local definition range first (from @field annotation,
+        // table constructor, or field assignment site). This prevents jumping to an
+        // unrelated external file when the field is defined in the current file.
+        // Guard: get_field() walks parent classes and metatables, so `fi` could
+        // originate from a different table; the external check prevents using an
+        // overlay field on an external table as a local definition.
+        if let Some(fi) = self.get_field(table_idx, field_name)
+            && let Some((start, end)) = fi.def_range
+            && !table_idx.is_external() {
+                let range = TextRange::new(
+                    TextSize::from(start),
+                    TextSize::from(end),
+                );
+                return vec![DefinitionResult::Local(range)];
+            }
+        if let Some(result) = self.definition_for_expr(expr_id) {
+            return self.field_definitions_with_alts(result, expr_id);
+        }
+        // Fall back to external field location (stubs / workspace @field annotations)
+        if let Some(loc) = self.find_external_field_location(table_idx, field_name) {
+            return vec![DefinitionResult::External(loc.clone())];
+        }
+        if let Some(range) = self.overlay_field_write(table_idx, field_name) {
+            return vec![DefinitionResult::Local(range)];
+        }
+        // Last resort for fields materialized from annotations (e.g. TableLiteral):
+        // find the parent table that has a field pointing to this sub-table, then
+        // use the parent field's location so the user lands in the right file.
+        // Only match fields whose annotation is a structured type (Table), not
+        // FieldRef aliases that re-export the same table from a different file.
+        if table_idx.is_external() {
+            let fl = &self.ir.ext.field_locations;
+            for (&candidate_idx, locs) in fl.iter() {
+                if !candidate_idx.is_external() { continue; }
+                let candidate_table = self.table(candidate_idx);
+                for (fname, fi) in &candidate_table.fields {
+                    if matches!(&fi.annotation, Some(ValueType::Table(Some(idx))) if *idx == table_idx)
+                        && let Some(loc) = locs.get(fname)
+                    {
+                        return vec![DefinitionResult::External(loc.clone())];
+                    }
+                }
+            }
         }
         Vec::new()
     }
@@ -181,7 +196,7 @@ impl AnalysisResult {
     /// All definition sites for an external (global) symbol: the primary
     /// recorded location plus every other workspace file that defines a global
     /// of the same name. Deduplicated by `(path, start)`, primary first.
-    fn external_symbol_definitions(&self, symbol_idx: SymbolIndex) -> Vec<DefinitionResult> {
+    pub(super) fn external_symbol_definitions(&self, symbol_idx: SymbolIndex) -> Vec<DefinitionResult> {
         let primary = self.ir.ext.symbol_locations.get(&symbol_idx);
         let all = match &self.sym(symbol_idx).id {
             SymbolIdentifier::Name(name) => self.ir.ext.symbol_locations_for_name(name),

@@ -919,7 +919,7 @@ impl AnalysisResult {
         sym.versions.last().and_then(|v| v.resolved_type.clone())
     }
 
-    pub(super) fn doc_for_type(&self, st: &ValueType) -> Option<String> {
+    pub(super) fn doc_for_type(&self, st: &ValueType) -> Option<HoverDoc> {
         match st {
             ValueType::Function(Some(func_idx)) => {
                 self.format_function_doc(*func_idx)
@@ -932,7 +932,7 @@ impl AnalysisResult {
     /// A class table's hover doc: the doc comment above its `@class` line, then
     /// its `@see` targets. A class this file declares without a doc comment takes
     /// the one its declarations in other files give it.
-    pub(super) fn format_class_doc(&self, table_idx: TableIndex) -> Option<String> {
+    pub(super) fn format_class_doc(&self, table_idx: TableIndex) -> Option<HoverDoc> {
         let table = self.table(table_idx);
         let doc = table.doc.as_ref().or_else(|| {
             let name = table.class_name.as_ref().filter(|_| !table_idx.is_external())?;
@@ -945,23 +945,13 @@ impl AnalysisResult {
             let &ext_idx = self.ir.ext.classes.get(name).filter(|_| declared_elsewhere)?;
             self.table(ext_idx).doc.as_ref()
         });
-        let parts: Vec<String> = doc.cloned().into_iter()
-            .chain(self.format_see_doc(&table.see))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
-    }
-
-    /// Render `@see` targets as hover doc lines (one per entry).
-    pub fn format_see_doc(&self, see: &[String]) -> Option<String> {
-        if see.is_empty() {
-            None
-        } else {
-            Some(see.iter().map(|t| format!("@*see* {}", t)).collect::<Vec<_>>().join("\n\n"))
-        }
+        let sections = doc.cloned().map(HoverDoc::from).into_iter()
+            .chain(self.format_see_doc(&table.see, || self.class_see_site(table_idx)));
+        HoverDoc::join(sections, "\n\n")
     }
 
     /// Build a rich doc string for a function, including its doc comment and @param descriptions.
-    pub(super) fn format_function_doc(&self, func_idx: FunctionIndex) -> Option<String> {
+    pub(super) fn format_function_doc(&self, func_idx: FunctionIndex) -> Option<HoverDoc> {
         let func = self.func(func_idx);
         let has_descriptions = func.param_descriptions.iter().any(|d| d.is_some());
         let has_return_descriptions = func.return_descriptions.iter().any(|d| d.is_some());
@@ -978,16 +968,16 @@ impl AnalysisResult {
         {
             return None;
         }
-        let mut parts = Vec::new();
+        let mut parts: Vec<HoverDoc> = Vec::new();
         // Prominent deprecation notice first, with the optional guidance message.
         if show_deprecated {
             parts.push(match &func.deprecated_message {
                 Some(msg) => format!("**Deprecated.** {}", msg),
                 None => "**Deprecated.**".to_string(),
-            });
+            }.into());
         }
         if let Some(ref doc) = func.doc {
-            parts.push(doc.clone());
+            parts.push(doc.clone().into());
         }
         if has_descriptions {
             let mut param_lines = Vec::new();
@@ -1005,7 +995,7 @@ impl AnalysisResult {
                 }
             }
             if !param_lines.is_empty() {
-                parts.push(param_lines.join("\n\n"));
+                parts.push(param_lines.join("\n\n").into());
             }
         }
         if has_return_descriptions {
@@ -1019,23 +1009,15 @@ impl AnalysisResult {
                     })
                 })
                 .collect();
-            parts.push(return_lines.join("\n\n"));
+            parts.push(return_lines.join("\n\n").into());
         }
-        if let Some(see_block) = self.format_see_doc(&func.see) {
-            parts.push(see_block);
-        }
-        if let Some(secrecy) = secrecy {
-            parts.push(secrecy);
-        }
+        parts.extend(self.format_see_doc(&func.see, || self.function_see_site(func_idx)));
+        parts.extend(secrecy.map(HoverDoc::from));
         // Low-key flavor info for APIs with known availability data.
         if flavors_mask != 0 {
-            parts.push(format!("Flavors: {}", crate::flavor::format_flavor_list(flavors_mask)));
+            parts.push(format!("Flavors: {}", crate::flavor::format_flavor_list(flavors_mask)).into());
         }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n\n"))
-        }
+        HoverDoc::join(parts, "\n\n")
     }
 
     /// The hover "Secrecy" section of a function: the `@secret-when` predicates
@@ -1830,18 +1812,13 @@ impl AnalysisResult {
     }
 
     /// Append `__call` signature to `type_str` and merge `__call` doc with existing doc.
-    pub(super) fn append_call_hover(&self, table_idx: TableIndex, type_str: &mut String, base_doc: Option<String>) -> Option<String> {
+    pub(super) fn append_call_hover(&self, table_idx: TableIndex, type_str: &mut String, base_doc: Option<HoverDoc>) -> Option<HoverDoc> {
         if let Some(call_sig) = self.format_call_signature(table_idx) {
             *type_str = format!("{}\n\n{}", type_str, call_sig);
         }
         let table = self.table(table_idx);
         if let Some(func_idx) = table.call_func.filter(|_| table.call_func_is_metamethod) {
-            let call_doc = self.format_function_doc(func_idx);
-            match (base_doc, call_doc) {
-                (Some(td), Some(cd)) => Some(format!("{}\n\n{}", td, cd)),
-                (Some(d), None) | (None, Some(d)) => Some(d),
-                (None, None) => None,
-            }
+            HoverDoc::join(base_doc.into_iter().chain(self.format_function_doc(func_idx)), "\n\n")
         } else {
             base_doc
         }

@@ -6,6 +6,7 @@
 //! `diagnostics/generic_constraint_mismatch`.
 
 use super::*;
+use super::hover::join_docs;
 
 impl AnalysisResult {
     /// If the String `token` is an argument whose parameter type is (or contains)
@@ -51,26 +52,36 @@ impl AnalysisResult {
             return None;
         }
         let (target, name) = self.keyof_string_target(&token)?;
-        let fi = self.get_field(target, &name)?;
+        self.member_hover(target, &name)
+    }
+
+    /// The hover of `target`'s member `name`, named outside of an access to it (a
+    /// `keyof` string, a `@see`).
+    pub(super) fn member_hover(&self, target: TableIndex, name: &str) -> Option<HoverResult> {
+        let fi = self.get_field(target, name)?;
+        // The harvested type of a workspace field nothing in this file reads.
+        let ty = self.resolve_expr_type(fi.expr).filter(|ty| !matches!(ty, ValueType::Any))
+            .or_else(|| fi.annotation.clone().filter(|ty| matches!(ty, ValueType::Function(Some(_)))))
+            .or_else(|| self.ir.listed_field_type(target, name));
         // A function member — the common case, an event/handler method — hovers like
         // the main field-access hover path: a function-aware kind label with a real
         // signature, rather than `(field) name: fun(self: X, ...)`.
-        if let Some(ValueType::Function(Some(func_idx))) = self.resolve_expr_type(fi.expr) {
+        if let Some(ValueType::Function(Some(func_idx))) = ty {
             let has_self = self.func(func_idx).args.first().is_some_and(|&s| {
                 matches!(&self.sym(s).id, SymbolIdentifier::Name(n) if n == "self")
             });
             let (kind_label, sep) = if has_self { ("method", ":") } else { ("function", ".") };
             let qualified_name = match self.table(target).class_name.as_ref() {
                 Some(cn) => format!("{cn}{sep}{name}"),
-                None => name.clone(),
+                None => name.to_string(),
             };
             let type_str = format!("({kind_label}) {}",
                 self.format_function_decl(func_idx, &qualified_name, has_self, None));
-            let doc = self.format_function_doc(func_idx);
+            let description = fi.description.as_deref().or_else(|| self.field_description(target, name));
+            let doc = join_docs(description.map(str::to_string), self.format_function_doc(func_idx));
             return Some(HoverResult { type_str, doc });
         }
-        let type_str = format!("(field) {}: {}", name, self.format_field_type(fi, 0));
-        Some(HoverResult { type_str, doc: None })
+        self.field_info_hover((target, name), fi.expr, ty, None, None)
     }
 }
 

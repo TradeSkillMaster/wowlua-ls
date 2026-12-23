@@ -4,7 +4,11 @@ import com.intellij.platform.backend.documentation.DocumentationLinkHandler
 import com.intellij.platform.backend.documentation.DocumentationTarget
 import com.intellij.platform.backend.presentation.TargetPresentation
 import com.intellij.model.Pointer
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.redhat.devtools.lsp4ij.LSPIJUtils
 import com.redhat.devtools.lsp4ij.client.features.FileUriSupport
 import org.eclipse.lsp4j.MarkupContent
 import org.eclipse.lsp4j.MarkupKind
@@ -49,6 +53,28 @@ class HoverTypeLinksPlatformTest : BasePlatformTestCase() {
         assertNotNull("our links resolve", handler.resolveLink(AnyTarget, href))
         assertNull("other links are left to LSP4IJ", handler.resolveLink(AnyTarget, "file:///a/defs.lua#L3"))
         assertNull("a closed project's links resolve to nothing", handler.resolveLink(AnyTarget, HoverTypeLinks.href(link, "gone", contextUri)))
+    }
+
+    /** What a `@see` in a hover's doc links to opens at its line, from a clicked type's hover too. */
+    fun testSeeLinksOpenTheirDefinition() {
+        val file = myFixture.configureByText("user.lua", "local rec = {}\n")
+        val defs = FileUtil.createTempFile("wowlua see (defs)", ".lua").apply { writeText("-- Shared.\n\nfunction Read() end\n") }
+        val url = LSPIJUtils.toUri(defs).toASCIIString().replace("(", "%28").replace(")", "%29") + "#L3"
+        val feature = WowLuaLanguageServerFactory().createClientFeatures().hoverFeature
+        val markdown = "```wowlua-hover\n(class) Record\n```\n---\n@*see* [`Read`]($url)"
+        val html = feature.getContent(MarkupContent(MarkupKind.MARKDOWN, markdown), file)!!
+        val href = Regex("<a href=\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+        assertNotNull("the link stays: $html", href)
+
+        val contextUri = FileUriSupport.toString(file.virtualFile, FileUriSupport.DEFAULT)!!
+        val target = WowLuaTypeDocumentationTarget(
+            project, HoverTypeLinks.LinkTarget("Record", project.locationHash, contextUri, contextUri + "#L1"),
+        )
+        val handler = DocumentationLinkHandler.EP_NAME.extensionList.single { it is WowLuaTypeLinkHandler }
+        assertNotNull(handler.resolveLink(target, href!!))
+        val editors = FileEditorManager.getInstance(project)
+        PlatformTestUtil.waitWithEventsDispatching("the definition opens", { editors.selectedTextEditor?.document?.text?.contains("function Read") == true }, 10)
+        assertEquals(2, editors.selectedTextEditor!!.caretModel.logicalPosition.line)
     }
 
     private object AnyTarget : DocumentationTarget {
