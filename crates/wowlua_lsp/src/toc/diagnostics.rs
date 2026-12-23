@@ -136,8 +136,8 @@ fn check_nonexistent_files(doc: &TocDocument, toc_dir: &Path, diags: &mut Vec<To
             }
             // Normalize backslashes to forward slashes for path resolution
             let normalized = path.replace('\\', "/");
-            let resolved = toc_dir.join(&normalized);
-            if !resolved.exists() {
+            let resolved = crate::config::addon_file_path(toc_dir, &normalized);
+            if !resolved.is_some_and(|path| path.exists()) {
                 diags.push(TocDiagnostic {
                     code: "toc-nonexistent-file",
                     message: format!("File `{}` does not exist.", path),

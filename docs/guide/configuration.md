@@ -96,12 +96,12 @@ Use this for vendored libraries, generated code, or anything you don't want diag
 Array of paths to scan for type information but with all diagnostics **suppressed**. Use this for third-party libraries you can't fix but whose types you still want available throughout your project.
 
 ```json
-{ "library": ["Vendor/", "../shared-libs", "/opt/wow/shared"] }
+{ "library": ["Vendor/", "../shared-libs"] }
 ```
 
 Unlike `ignore`, which skips files entirely, `library` files are fully scanned, so their `@class`, `@alias`, global functions and other type information reach the rest of your workspace.
 
-Relative entries use the same pattern syntax as `ignore`. An entry can also point outside the workspace, as an absolute path or a relative one like `../shared` (resolved from the config file's directory), so a library doesn't have to live inside your workspace.
+Relative entries use the same pattern syntax as `ignore`. An entry can also point outside the workspace, like `../shared` (resolved from the config file's directory), so a library doesn't have to live inside your workspace.
 
 ### `framexml`
 

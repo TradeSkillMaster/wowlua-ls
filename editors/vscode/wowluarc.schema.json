@@ -31,7 +31,7 @@
       "type": "array",
       "items": { "type": "string" },
       "default": [],
-      "description": "Paths to scan for types but suppress diagnostics. Useful for third-party libraries where you want type information but can't fix diagnostic issues. Relative entries use the same pattern syntax as ignore. Absolute paths and relative paths that leave the workspace (e.g. ../shared) are also supported for libraries outside the workspace."
+      "description": "Paths to scan for types but suppress diagnostics. Useful for third-party libraries where you want type information but can't fix diagnostic issues. Relative entries use the same pattern syntax as ignore. Relative paths that leave the workspace (e.g. ../shared) are also supported for libraries outside the workspace."
     },
     "framexml": {
       "type": "boolean",

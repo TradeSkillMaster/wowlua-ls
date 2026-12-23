@@ -119,10 +119,10 @@ Path prefixes to exclude from scanning. Relative to the config file's directory.
 Paths to scan for type information but with all diagnostics suppressed, for third-party libraries whose classes, globals and types you want available to the rest of your project but whose code you can't fix. Unlike `ignore`, which skips files entirely, `library` files are fully scanned and analyzed; only their diagnostics are suppressed.
 
 ```json
-{ "library": ["Libs/", "../shared-libs", "/home/user/shared-libs/"] }
+{ "library": ["Libs/", "../shared-libs"] }
 ```
 
-Relative entries use the same pattern syntax as `ignore`. An entry can also point outside the workspace, as an absolute path or a relative path containing `..` (resolved against the directory holding the `.wowluarc.json`); it's scanned as an extra directory, so a library doesn't have to live inside your workspace.
+Relative entries use the same pattern syntax as `ignore`. An entry can also point outside the workspace, as a relative path containing `..` (resolved against the directory holding the `.wowluarc.json`); it's scanned as an extra directory, so a library doesn't have to live inside your workspace.
 
 Marking a directory as a library suppresses diagnostics for the **whole subtree**: a `.wowluarc.json` inside it can't re-enable them. See [Hierarchy behavior](#hierarchy-behavior).
 
@@ -366,7 +366,7 @@ When `.wowluarc.json` files are nested, settings combine according to one of the
 | `flavors` | **Isolated** (then intersected with the file's `.toc`-derived flavors, if any) |
 | `inference.*` | **Isolated** |
 | `ignore` | **Isolated**: nearest config's patterns, relative to its directory |
-| `library` | **Inherited downward**; absolute library directories are scanned workspace-wide |
+| `library` | **Inherited downward**; library directories outside the workspace are scanned workspace-wide |
 | `plugins` | **Isolated**: only the nearest config's plugins run against a file |
 | `hint.*` | Inherited |
 | `codeLens.*` | Inherited |

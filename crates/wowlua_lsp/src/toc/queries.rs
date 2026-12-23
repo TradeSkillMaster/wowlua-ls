@@ -322,12 +322,7 @@ pub fn definition_at(doc: &TocDocument, offset: u32, toc_dir: &Path) -> Option<P
             return None;
         }
         let normalized = path.replace('\\', "/");
-        let resolved = toc_dir.join(&normalized);
-        if resolved.exists() {
-            Some(resolved)
-        } else {
-            None
-        }
+        crate::config::addon_file_path(toc_dir, &normalized).filter(|resolved| resolved.exists())
     } else {
         None
     }
@@ -398,7 +393,8 @@ mod tests {
     }
 
     /// A TOC directory holding `Core.lua`, `Libs/Util.lua`, `Libs/notes.txt` and
-    /// `Libs/LibThing-1.0/LibThing.lua`, removed on drop.
+    /// `Libs/LibThing-1.0/LibThing.lua`, removed on drop. Each test needs its own `tag`:
+    /// they run in parallel, and one's fixture would remove another's files.
     struct PathFixture(PathBuf);
 
     impl PathFixture {
@@ -437,6 +433,20 @@ mod tests {
     impl Drop for PathFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The client reads a file line relative to the TOC's folder, so a path from a
+    /// root names nothing, even where such a file exists.
+    #[test]
+    fn paths_from_a_root_name_no_file() {
+        let dir = PathFixture::new("rooted_line");
+        let core = dir.0.join("Core.lua");
+        for (line, exists) in [("Core.lua".to_string(), true), (core.to_string_lossy().into_owned(), false)] {
+            let doc = parse_toc(&line);
+            assert_eq!(definition_at(&doc, 1, &dir.0), exists.then(|| core.clone()), "{line}");
+            let missing = crate::toc::diagnostics::run_diagnostics(&doc, &dir.0).iter().any(|d| d.code == "toc-nonexistent-file");
+            assert_eq!(missing, !exists, "{line}");
         }
     }
 

@@ -116,9 +116,8 @@ pub struct ProjectConfig {
     /// Relative library patterns that stay within the workspace (scanned by the
     /// normal downward traversal, diagnostics suppressed).
     pub library_relative: Vec<String>,
-    /// Absolute library directories scanned as external scan targets (diagnostics
-    /// suppressed). Holds both config-supplied absolute paths and relative entries
-    /// that escape the workspace (e.g. `../shared`), resolved against the config dir.
+    /// Library directories outside the config's own (`../shared`), resolved against
+    /// it: absolute paths, scanned as external scan targets (diagnostics suppressed).
     pub library_absolute: Vec<String>,
     pub disabled_diagnostics: HashSet<String>,
     pub enabled_diagnostics: HashSet<String>,
@@ -184,6 +183,16 @@ fn normalize_lexically(path: &Path) -> PathBuf {
         }
     }
     out.iter().collect()
+}
+
+/// The file `path` names in an addon: a TOC line, an XML `file` or a config's
+/// `plugins` or `library` entry, each relative to the directory `dir` of the file it is in.
+/// `None` for a path from a root or a drive, which none of them can be. Joined
+/// to `dir`, one would replace it, and `//server/share/x` would have Windows
+/// connect to a server the addon chose, with the user's credentials.
+pub fn addon_file_path(dir: &Path, path: &str) -> Option<PathBuf> {
+    let rooted = path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':');
+    (!rooted).then(|| dir.join(path))
 }
 
 /// `path` with a leading Windows drive letter (`c:`) uppercased.
@@ -1193,12 +1202,13 @@ fn xml_included_paths(xml: &Path) -> Vec<PathBuf> {
     let Ok(text) = crate::syntax::read_source_file(xml) else { return Vec::new() };
     let dir = xml.parent().unwrap_or(Path::new(""));
     crate::xml_scan::xml_loaded_files(&text).into_iter()
-        .map(|file| {
-            let file = PathBuf::from(file.replace('\\', "/"));
+        .filter_map(|file| {
+            let file = file.replace('\\', "/");
+            let path = addon_file_path(dir, &file)?;
             // Collapse a `..` the include climbs with, leaving the directory's
             // own spelling (the one the TOC-listed paths have) alone otherwise.
-            let climbs = file.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
-            if climbs { normalize_lexically(&dir.join(file)) } else { dir.join(file) }
+            let climbs = Path::new(&file).components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+            Some(if climbs { normalize_lexically(&path) } else { path })
         })
         .collect()
 }
@@ -1218,6 +1228,7 @@ fn expand_toc_path_variables(
     line_flavor: u8,
     out: &mut Vec<(PathBuf, u8)>,
 ) {
+    let Some(written) = addon_file_path(dir, path_str) else { return };
     if let Some(start) = path_str.find("[Family]") {
         let prefix = &path_str[..start];
         let suffix = &path_str[start + 8..];
@@ -1245,8 +1256,7 @@ fn expand_toc_path_variables(
             }
         }
     } else {
-        let absolute = dir.join(path_str);
-        out.push((absolute, line_flavor));
+        out.push((written, line_flavor));
     }
 }
 
@@ -1351,23 +1361,27 @@ pub fn load_config_file(dir: &Path) -> Result<Option<LoadedConfig>, UnreadableFi
 fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &mut ConfigReport) -> ProjectConfig {
 
     let ignore = raw.ignore.unwrap_or_default();
-    // Partition `library` entries into relative patterns (matched against
+    // The path a `setting` entry names, reporting one that isn't relative.
+    let mut relative_path = |setting: &str, index: usize, entry: &str| {
+        let path = addon_file_path(dir, entry);
+        if path.is_none() {
+            report.warn(
+                spans.value(&[Step::key(setting), Step::Index(index)]).unwrap_or(0..0),
+                format!("'{entry}' is an absolute path ({setting} paths are relative to this file's directory)"),
+            );
+        }
+        path
+    };
+    // Partition `library` entries into patterns (matched against
     // workspace-relative paths, reached by the downward directory scan) and
-    // absolute external directories (explicitly scanned). A relative path that
-    // *escapes* the config directory (e.g. `../shared`) is reachable by neither
-    // path on its own, so resolve it against the config dir and treat it as an
-    // external directory — this is the portable way to reference a sibling
-    // shared-libs folder from a checked-in config.
+    // external directories (explicitly scanned): a path that *escapes* the config
+    // directory (e.g. `../shared`), which that scan doesn't reach.
     let mut library_relative: Vec<String> = Vec::new();
     let mut library_absolute: Vec<String> = Vec::new();
     let normalized_dir = normalize_lexically(dir);
-    for entry in raw.library.unwrap_or_default() {
-        let p = Path::new(&entry);
-        if p.is_absolute() {
-            library_absolute.push(entry);
-            continue;
-        }
-        let resolved = normalize_lexically(&dir.join(p));
+    for (index, entry) in raw.library.unwrap_or_default().into_iter().enumerate() {
+        let Some(path) = relative_path("library", index, &entry) else { continue };
+        let resolved = normalize_lexically(&path);
         if resolved.starts_with(&normalized_dir) {
             // Stays within the workspace subtree: keep as a relative pattern.
             library_relative.push(entry);
@@ -1376,6 +1390,12 @@ fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &m
             library_absolute.push(resolved.to_string_lossy().into_owned());
         }
     }
+    let plugins: Vec<PathBuf> = raw.plugins.unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some(relative_path("plugins", index, &entry)?.components().collect::<PathBuf>()))
+        .collect();
+
     let diag = raw.diagnostics.unwrap_or_default();
     let mut code_list = |list: &str, codes: Vec<String>| -> HashSet<String> {
         for (index, code) in codes.iter().enumerate() {
@@ -1441,11 +1461,6 @@ fn config_from_raw(dir: &Path, raw: RawConfig, spans: &report::Spans, report: &m
     let code_lens_references = cl.as_ref().and_then(|c| c.references);
     let code_lens_implementations = cl.as_ref().and_then(|c| c.implementations);
     let code_lens_overrides = cl.and_then(|c| c.overrides);
-
-    let plugins: Vec<PathBuf> = raw.plugins.unwrap_or_default()
-        .into_iter()
-        .map(|p| dir.join(p).components().collect::<PathBuf>())
-        .collect();
 
     let completion_snippets = raw.completion.as_ref().and_then(|c| c.snippets);
     let completion_call_snippets = raw.completion.and_then(|c| c.call_snippets);
@@ -1705,22 +1720,6 @@ mod tests {
     }
 
     #[test]
-    fn test_configs_is_library_absolute() {
-        let mut configs = ProjectConfigs::default();
-        let dir = std::env::temp_dir().join("wowlua_ls_test_abs_lib");
-        let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join(".wowluarc.json"), r#"{
-            "library": ["/shared/libs/"]
-        }"#).unwrap();
-        configs.try_load(&dir);
-        // Absolute library path matches regardless of where the file is
-        assert!(configs.is_library(Path::new("/shared/libs/foo.lua")));
-        assert!(configs.is_library(Path::new("/shared/libs/sub/bar.lua")));
-        assert!(!configs.is_library(Path::new("/other/path.lua")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_configs_is_library_nested_config_subtree() {
         // A vendored library inside the declared library subtree carries its
         // own .wowluarc.json. The parent's library marking must still win.
@@ -1797,12 +1796,12 @@ mod tests {
         let dir = std::env::temp_dir().join("wowlua_ls_test_ext_lib");
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join(".wowluarc.json"), r#"{
-            "library": ["Libs/", "/shared/wow-libs/"]
+            "library": ["Libs/", "../shared/wow-libs/"]
         }"#).unwrap();
         configs.try_load(&dir);
         let ext_dirs = configs.external_library_dirs();
         assert_eq!(ext_dirs.len(), 1);
-        assert_eq!(ext_dirs[0], PathBuf::from("/shared/wow-libs"));
+        assert_eq!(ext_dirs[0], std::env::temp_dir().join("shared/wow-libs"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3005,6 +3004,59 @@ UI\\Panel.lua
         assert_eq!(*result.file_flavors.get(&dir.join("UI/Panel.lua")).unwrap(),
                    crate::flavor::FLAVOR_RETAIL | crate::flavor::FLAVOR_FOREVER);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_addon_file_path_stays_relative() {
+        let dir = Path::new("/addons/MyAddon");
+        assert_eq!(addon_file_path(dir, "Core/Init.lua"), Some(dir.join("Core/Init.lua")));
+        assert_eq!(addon_file_path(dir, "../Shared/Init.lua"), Some(dir.join("../Shared/Init.lua")));
+        for rooted in ["//server/share/a.lua", r"\\server\share\a.lua", "/a.lua", r"\a.lua", "C:/a.lua", "c:a.lua"] {
+            assert_eq!(addon_file_path(dir, rooted), None, "{rooted}");
+        }
+    }
+
+    /// A TOC line or XML `file` from a root names nothing the client loads, so it
+    /// isn't looked up: on Windows, `\\server\share` would connect to the server.
+    #[test]
+    fn test_toc_and_xml_paths_from_a_root_are_not_followed() {
+        let dir = std::env::temp_dir().join("wowlua_ls_test_toc_rooted_paths");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (addon, outside) = (dir.join("MyAddon"), dir.join("Outside"));
+        std::fs::create_dir_all(&addon).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.xml"), r#"<Ui><Script file="Loaded.lua"/></Ui>"#).unwrap();
+        std::fs::write(outside.join("File_Mainline.lua"), "").unwrap();
+        let outside_path = outside.to_string_lossy();
+        std::fs::write(addon.join("MyAddon_Vanilla.toc"),
+            format!("Init.lua\nmodules.xml\n{outside_path}/outside.xml\n{outside_path}/File_[Family].lua\n")).unwrap();
+        std::fs::write(addon.join("modules.xml"),
+            format!(r#"<Ui><Script file="Core.lua"/><Include file="{outside_path}/outside.xml"/></Ui>"#)).unwrap();
+
+        let mut files: Vec<_> = parse_toc_files(&addon).file_flavors.into_keys().collect();
+        files.sort();
+        assert_eq!(files, [addon.join("Core.lua"), addon.join("Init.lua"), addon.join("modules.xml")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_paths_are_relative_to_the_config() {
+        let dir = std::env::temp_dir().join("wowlua_ls_test_config_paths");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = r#"["own", "/abs/a", "C:/abs/b", "\\\\server.invalid\\share\\c", "../shared/d"]"#;
+        let text = format!(r#"{{ "library": {paths}, "plugins": {paths} }}"#);
+        std::fs::write(dir.join(CONFIG_FILE_NAME), &text).unwrap();
+        let loaded = load_config_file(&dir).unwrap().unwrap();
+        let config = loaded.config.unwrap();
+        assert_eq!(config.plugins, [dir.join("own"), dir.join("../shared/d")]);
+        assert_eq!(config.library_relative, ["own"]);
+        assert_eq!(config.absolute_library_dirs(), [std::env::temp_dir().join("shared/d")]);
+        // Each refused entry is reported where it is written.
+        let reported: Vec<_> = loaded.report.warnings(&[]).iter().map(|w| &text[w.start..w.end]).collect();
+        let refused = [r#""/abs/a""#, r#""C:/abs/b""#, r#""\\\\server.invalid\\share\\c""#];
+        assert_eq!(reported, [refused, refused].concat());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
