@@ -1766,7 +1766,25 @@ fn is_typed_field_write(g: &crate::annotations::ExternalGlobal) -> bool {
 }
 
 fn is_framexml_path(path: &Option<std::path::PathBuf>) -> bool {
-    path.as_ref().is_some_and(|p| p.to_string_lossy().contains("/Annotations/FrameXML/"))
+    // By components: a path has `\\` between them on Windows.
+    path.as_ref().is_some_and(|p| {
+        p.components().zip(p.components().skip(1)).any(|(a, b)| a.as_os_str() == "Annotations" && b.as_os_str() == "FrameXML")
+    })
+}
+
+#[cfg(test)]
+mod framexml_path_tests {
+    use super::is_framexml_path;
+    use std::path::Path;
+
+    #[test]
+    fn framexml_stubs_are_told_by_their_directory_on_every_system() {
+        let clone = Path::new("clones").join("vscode-wow-api").join("Annotations");
+        assert!(is_framexml_path(&Some(clone.join("FrameXML").join("A.lua"))));
+        assert!(!is_framexml_path(&Some(clone.join("Core").join("A.lua"))));
+        assert!(!is_framexml_path(&Some(clone.join("Core").join("FrameXML").join("A.lua"))));
+        assert!(!is_framexml_path(&None));
+    }
 }
 
 struct GlobalLookupCtx<'a> {
