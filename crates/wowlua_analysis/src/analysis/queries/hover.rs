@@ -77,10 +77,7 @@ impl AnalysisResult {
                     let mut type_str = format!("({}) {}", kind_label, self.format_function_decl(*func_idx, &qualified_name, skip_self, subs));
                     // A function-typed `@field` (`@field OnClick fun(self)`) keeps
                     // its description above the function's own doc.
-                    let field_desc = self.get_field(table_idx, &field_name)
-                        .and_then(|fi| fi.description.as_deref())
-                        .or_else(|| self.field_description(table_idx, &field_name));
-                    let mut doc = join_docs(field_desc.map(str::to_string), self.format_function_doc(*func_idx));
+                    let mut doc = join_docs(self.field_doc(table_idx, &field_name), self.format_function_doc(*func_idx));
                     // When the receiver is a union type, collect additional function
                     // signatures from other union members for the hover display.
                     if !is_g_env && receiver_tables.len() > 1 {
@@ -218,7 +215,7 @@ impl AnalysisResult {
                 };
                 let display_ref = display_type.as_ref().unwrap_or(resolved);
                 // A parameter's own `@param` description leads its doc.
-                let param_desc = if kind == "param" { self.find_param_description(symbol_idx) } else { None };
+                let param_desc = if kind == "param" { self.param_doc(symbol_idx) } else { None };
                 let doc = join_docs(param_desc.clone(), self.doc_for_type(display_ref));
                 // A param whose annotation is a function-typed alias (e.g.
                 // `@param cb MyFuncType` where `MyFuncType = fun(...)`) is
@@ -324,7 +321,7 @@ impl AnalysisResult {
         if let Some(result) = self.keyof_string_hover_at(tree, offset) {
             return Some(result);
         }
-        // What the name in a `---@see Name` refers to
+        // What the name in a `---@see Name` or `{@link Name}` refers to
         if let Some(result) = self.see_hover_at(tree, offset) {
             return Some(result);
         }
@@ -399,7 +396,7 @@ impl AnalysisResult {
                     (self.append_type_args_to_class(&formatted, ann, &type_args), Some(ann.clone()), true)
                 }
             } else if let Some(written) = access
-                    .and_then(|(tree, offset)| SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased())
+                .and_then(|(tree, offset)| SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased())
                 .and_then(|token| self.written_over_placeholder(u32::from(token.text_range().start()), field_info))
             {
                 let s = self.format_type_accessible(&written, &[enclosing_class]);
@@ -467,10 +464,7 @@ impl AnalysisResult {
             type_str.push_str(&format!(" = {}", val));
         }
         // The field's own `@field` description first, then its type's doc.
-        let field_desc = field_info.description.as_deref()
-            .or_else(|| self.field_description(table_idx, field_name))
-            .map(str::to_string);
-        let doc = join_docs(field_desc, effective_type.as_ref().and_then(|r| self.doc_for_type(r)));
+        let doc = join_docs(self.field_doc(table_idx, field_name), effective_type.as_ref().and_then(|r| self.doc_for_type(r)));
         let doc = if let Some(ValueType::Table(Some(table_idx))) = &effective_type {
             self.append_call_hover(*table_idx, &mut type_str, doc)
         } else {
@@ -700,12 +694,13 @@ impl AnalysisResult {
         let is_param_decl = token.kind() == SyntaxKind::ParameterVarArgs;
         let func_idx = self.enclosing_function_at(offset)?;
         let func = self.func(func_idx);
+        let vararg_doc = || Some(self.link_doc(func.vararg_description.as_ref()?, || self.function_see_site(func_idx)));
 
         if is_param_decl {
             if let Some(ref ann) = func.vararg_annotation {
                 let vararg_text = format_vararg_param(ann);
                 let type_str = format!("(param) {}", vararg_text);
-                return Some(HoverResult { type_str, doc: func.vararg_description.clone().map(HoverDoc::from) });
+                return Some(HoverResult { type_str, doc: vararg_doc() });
             }
             return Some(HoverResult { type_str: "(param) ...".to_string(), doc: None });
         }
@@ -723,7 +718,7 @@ impl AnalysisResult {
         if let Some(ref ann) = func.vararg_annotation {
             let vararg_text = format_vararg_param(ann);
             let type_str = format!("(varargs) {}", vararg_text);
-            return Some(HoverResult { type_str, doc: func.vararg_description.clone().map(HoverDoc::from) });
+            return Some(HoverResult { type_str, doc: vararg_doc() });
         }
 
         Some(HoverResult { type_str: "(varargs) ...: ?".to_string(), doc: None })
@@ -929,8 +924,8 @@ pub fn signature_type_words(signature: &str) -> Vec<&str> {
 }
 
 /// A description over a type's doc, separated by a blank line when both are present.
-pub(super) fn join_docs(description: Option<String>, doc: Option<HoverDoc>) -> Option<HoverDoc> {
-    HoverDoc::join(description.map(HoverDoc::from).into_iter().chain(doc), "\n\n")
+pub(super) fn join_docs(description: Option<HoverDoc>, doc: Option<HoverDoc>) -> Option<HoverDoc> {
+    HoverDoc::join(description.into_iter().chain(doc), "\n\n")
 }
 
 #[cfg(test)]

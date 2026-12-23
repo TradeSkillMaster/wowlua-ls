@@ -77,8 +77,7 @@ impl AnalysisResult {
             };
             let type_str = format!("({kind_label}) {}",
                 self.format_function_decl(func_idx, &qualified_name, has_self, None));
-            let description = fi.description.as_deref().or_else(|| self.field_description(target, name));
-            let doc = join_docs(description.map(str::to_string), self.format_function_doc(func_idx));
+            let doc = join_docs(self.field_doc(target, name), self.format_function_doc(func_idx));
             return Some(HoverResult { type_str, doc });
         }
         self.field_info_hover((target, name), fi.expr, ty, None, None)

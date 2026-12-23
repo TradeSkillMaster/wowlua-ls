@@ -946,7 +946,8 @@ impl AnalysisResult {
     /// the one its declarations in other files give it.
     pub(super) fn format_class_doc(&self, table_idx: TableIndex) -> Option<HoverDoc> {
         let table = self.table(table_idx);
-        let doc = table.doc.as_ref().or_else(|| {
+        let own_doc = table.doc.as_ref().map(|doc| (doc, self.class_see_site(table_idx)));
+        let doc = own_doc.or_else(|| {
             let name = table.class_name.as_ref().filter(|_| !table_idx.is_external())?;
             // Only another file's: the workspace's copy of this file's declarations
             // alone keeps a doc from before an edit that removed it.
@@ -955,9 +956,9 @@ impl AnalysisResult {
                 None => true,
             };
             let &ext_idx = self.ir.ext.classes.get(name).filter(|_| declared_elsewhere)?;
-            self.table(ext_idx).doc.as_ref()
+            self.table(ext_idx).doc.as_ref().map(|doc| (doc, self.class_see_site(ext_idx)))
         });
-        let sections = doc.cloned().map(HoverDoc::from).into_iter()
+        let sections = doc.map(|(doc, site)| self.link_doc(doc, || site)).into_iter()
             .chain(self.format_see_doc(&table.see, || self.class_see_site(table_idx)));
         HoverDoc::join(sections, "\n\n")
     }
@@ -980,16 +981,17 @@ impl AnalysisResult {
         {
             return None;
         }
+        let site = || self.function_see_site(func_idx);
         let mut parts: Vec<HoverDoc> = Vec::new();
         // Prominent deprecation notice first, with the optional guidance message.
         if show_deprecated {
             parts.push(match &func.deprecated_message {
-                Some(msg) => format!("**Deprecated.** {}", msg),
-                None => "**Deprecated.**".to_string(),
-            }.into());
+                Some(msg) => self.link_doc(&format!("**Deprecated.** {}", msg), site),
+                None => "**Deprecated.**".to_string().into(),
+            });
         }
         if let Some(ref doc) = func.doc {
-            parts.push(doc.clone().into());
+            parts.push(self.link_doc(doc, site));
         }
         if has_descriptions {
             let mut param_lines = Vec::new();
@@ -1003,27 +1005,26 @@ impl AnalysisResult {
                     let ann_has_nil = func.param_annotations.get(i)
                         .is_some_and(crate::annotations::annotation_type_is_nullable);
                     let suffix = if optional && !ann_has_nil { "?" } else { "" };
-                    param_lines.push(format!("@*param* `{}{}` — {}", name, suffix, desc));
+                    param_lines.push(self.link_doc(&format!("@*param* `{}{}` — {}", name, suffix, desc), site));
                 }
             }
-            if !param_lines.is_empty() {
-                parts.push(param_lines.join("\n\n").into());
-            }
+            parts.extend(HoverDoc::join(param_lines, "\n\n"));
         }
         if has_return_descriptions {
             // Each described return by its name, else its position.
-            let return_lines: Vec<String> = func.return_descriptions.iter().enumerate()
+            let return_lines: Vec<HoverDoc> = func.return_descriptions.iter().enumerate()
                 .filter_map(|(i, desc)| {
                     let desc = desc.as_ref()?;
-                    Some(match func.return_labels.get(i).cloned().flatten() {
+                    let line = match func.return_labels.get(i).cloned().flatten() {
                         Some(label) => format!("@*return* `{label}` — {desc}"),
                         None => format!("@*return* — {desc}"),
-                    })
+                    };
+                    Some(self.link_doc(&line, site))
                 })
                 .collect();
-            parts.push(return_lines.join("\n\n").into());
+            parts.extend(HoverDoc::join(return_lines, "\n\n"));
         }
-        parts.extend(self.format_see_doc(&func.see, || self.function_see_site(func_idx)));
+        parts.extend(self.format_see_doc(&func.see, site));
         parts.extend(secrecy.map(HoverDoc::from));
         // Low-key flavor info for APIs with known availability data.
         if flavors_mask != 0 {
@@ -1476,21 +1477,36 @@ impl AnalysisResult {
         fields.into_iter().enumerate().map(|(i, (line, desc))| {
             let comma = if i < last { "," } else { "" };
             match desc {
-                Some(desc) => format!("{line}{comma} -- {desc}"),
+                Some(desc) => format!("{line}{comma} -- {}", crate::annotations::plain_doc_text(desc)),
                 None => format!("{line}{comma}"),
             }
         }).collect()
     }
 
-    /// The `@field` description of `table_idx`'s field `name`: the one this
+    /// The `@field` description of `table_idx`'s field `name`; see
+    /// [`Self::described_field`].
+    pub(super) fn field_description(&self, table_idx: TableIndex, name: &str) -> Option<&str> {
+        self.described_field(table_idx, name).and_then(|fi| fi.description.as_deref())
+    }
+
+    /// `table_idx`'s own field `name` as its `@field` describes it: the one this
     /// file's overlay declares, else the table's own. The overlay entry of a field
     /// re-typed here carries no description of its own, so fall back to the
     /// table's.
-    pub(super) fn field_description(&self, table_idx: TableIndex, name: &str) -> Option<&str> {
+    fn described_field(&self, table_idx: TableIndex, name: &str) -> Option<&FieldInfo> {
         self.ir.overlay_fields.get(&table_idx)
             .and_then(|o| o.get(name))
-            .and_then(|fi| fi.description.as_deref())
-            .or_else(|| self.table(table_idx).fields.get(name).and_then(|fi| fi.description.as_deref()))
+            .filter(|fi| fi.description.is_some())
+            .or_else(|| self.table(table_idx).fields.get(name).filter(|fi| fi.description.is_some()))
+    }
+
+    /// The hover doc `@field` gives the field `name` of `table_idx`, inherited
+    /// ones included.
+    pub(super) fn field_doc(&self, table_idx: TableIndex, name: &str) -> Option<HoverDoc> {
+        let fi = self.get_field(table_idx, name)
+            .filter(|fi| fi.description.is_some())
+            .or_else(|| self.described_field(table_idx, name))?;
+        Some(self.link_doc(fi.description.as_ref()?, || self.field_see_site(table_idx, name, fi)))
     }
 
     /// Format a type for hover display, filtering out the private/protected fields
@@ -2331,14 +2347,15 @@ impl AnalysisResult {
         Some(crate::annotations::format_annotation_type(fun_ann))
     }
 
-    /// The `@param` description of the parameter `symbol_idx` declares.
-    pub(super) fn find_param_description(&self, symbol_idx: SymbolIndex) -> Option<String> {
+    /// The hover doc `@param` gives the parameter `symbol_idx` declares.
+    pub(super) fn param_doc(&self, symbol_idx: SymbolIndex) -> Option<HoverDoc> {
         if symbol_idx.is_external() {
             return None;
         }
-        self.ir.functions.iter().find_map(|func| {
+        self.ir.local_functions().find_map(|(func_idx, func)| {
             let pos = func.args.iter().position(|&s| s == symbol_idx)?;
-            func.param_descriptions.get(pos).cloned().flatten()
+            let description = func.param_descriptions.get(pos)?.as_ref()?;
+            Some(self.link_doc(description, || self.function_see_site(func_idx)))
         })
     }
 
@@ -3000,7 +3017,7 @@ impl AnalysisResult {
                 result.push_str(if synthesized { "\n  cases (inferred):" } else { "\n  cases:" });
                 for (tuple_str, desc) in rows {
                     match desc {
-                        Some(d) => result.push_str(&format!("\n    {:<width$}  -- {}", tuple_str, d, width = widest)),
+                        Some(d) => result.push_str(&format!("\n    {:<width$}  -- {}", tuple_str, crate::annotations::plain_doc_text(&d), width = widest)),
                         None => result.push_str(&format!("\n    {}", tuple_str)),
                     }
                 }

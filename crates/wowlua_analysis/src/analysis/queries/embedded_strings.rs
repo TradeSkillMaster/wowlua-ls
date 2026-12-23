@@ -1,4 +1,5 @@
 use super::*;
+use super::see::SeeSite;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 /// Context for an expression string argument at a given offset.
@@ -50,11 +51,9 @@ impl AnalysisResult {
             .or_else(|| self.resolve_event_string_in_comparison(tree, offset))?;
         let type_str = self.format_event_payload(event_name, payload);
         let secrecy = self.format_event_secrecy_doc(payload);
-        let doc = match (payload.documentation.clone(), secrecy) {
-            (Some(d), Some(s)) => Some(format!("{d}\n\n{s}")),
-            (d, s) => d.or(s),
-        };
-        Some(HoverResult { type_str, doc: doc.map(HoverDoc::from) })
+        let documentation = payload.documentation.as_ref().map(|text| self.link_doc(text, || SeeSite::Elsewhere { location: None, documents: None }));
+        let doc = HoverDoc::join(documentation.into_iter().chain(secrecy.map(HoverDoc::from)), "\n\n");
+        Some(HoverResult { type_str, doc })
     }
 
     pub(super) fn event_string_definition_at(&self, tree: &SyntaxTree, offset: u32) -> Option<DefinitionResult> {

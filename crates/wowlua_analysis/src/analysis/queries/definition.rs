@@ -110,7 +110,7 @@ impl AnalysisResult {
         if !string_defs.is_empty() {
             return string_defs;
         }
-        // What the name in a `---@see Name` refers to
+        // What the name in a `---@see Name` or `{@link Name}` refers to
         let see = self.see_definitions_at(tree, offset);
         if !see.is_empty() {
             return see;

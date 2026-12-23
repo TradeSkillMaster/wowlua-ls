@@ -289,7 +289,7 @@ impl DiagnosticPass for AnnotationMetadata {
             Vec::new()
         };
         let message = match &func.deprecated_message {
-            Some(msg) => format!("'{}' is deprecated: {}", name, msg),
+            Some(msg) => format!("'{}' is deprecated: {}", name, crate::annotations::plain_doc_text(msg)),
             None => format!("'{}' is deprecated", name),
         };
         super::DEPRECATED.emit_with_related(

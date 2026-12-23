@@ -103,8 +103,8 @@ pub fn position_to_offset(text: &str, line: u32, character: u32) -> u32 {
 pub struct SignatureInfo {
     pub label: String,
     pub params: Vec<String>,
-    pub param_docs: Vec<Option<String>>,
-    pub doc: Option<String>,
+    pub param_docs: Vec<Option<HoverDoc>>,
+    pub doc: Option<HoverDoc>,
 }
 
 pub struct HoverResult {
@@ -112,8 +112,8 @@ pub struct HoverResult {
     pub doc: Option<HoverDoc>,
 }
 
-/// A hover's doc: markdown, and the stretches of it that name a symbol a `@see`
-/// refers to, which a client can be given as links.
+/// The doc of a hover or a signature: markdown, and the stretches of it that name
+/// a symbol a `@see` or `{@link}` refers to, which a client can be given as links.
 #[derive(Debug, Clone, Default)]
 pub struct HoverDoc {
     pub text: String,
@@ -135,14 +135,19 @@ impl HoverDoc {
     pub fn join(sections: impl IntoIterator<Item = HoverDoc>, separator: &str) -> Option<HoverDoc> {
         sections.into_iter().reduce(|mut doc, section| {
             doc.text.push_str(separator);
-            let at = doc.text.len();
-            doc.text.push_str(&section.text);
-            doc.links.extend(section.links.into_iter().map(|link| HoverDocLink {
-                range: link.range.start + at..link.range.end + at,
-                ..link
-            }));
+            doc.append(section);
             doc
         })
+    }
+
+    /// Put `other` right after this doc.
+    pub fn append(&mut self, other: HoverDoc) {
+        let at = self.text.len();
+        self.text.push_str(&other.text);
+        self.links.extend(other.links.into_iter().map(|link| HoverDocLink {
+            range: link.range.start + at..link.range.end + at,
+            ..link
+        }));
     }
 }
 

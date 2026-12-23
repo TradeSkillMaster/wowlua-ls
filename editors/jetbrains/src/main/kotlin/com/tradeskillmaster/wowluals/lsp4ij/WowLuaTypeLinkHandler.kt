@@ -12,7 +12,7 @@ import com.redhat.devtools.lsp4ij.LSPIJUtils
  * type's own hover, shown in the same popup (with IntelliJ's back/forward
  * navigation, and Jump to Source to its declaration).
  *
- * A `file://` link in that hover (what a `@see` in the type's doc refers to)
+ * A `file://` link in that hover (what a name in the type's doc refers to)
  * opens the file, as LSP4IJ does for the links in its own hovers only.
  */
 class WowLuaTypeLinkHandler : DocumentationLinkHandler {

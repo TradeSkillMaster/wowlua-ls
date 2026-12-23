@@ -140,8 +140,58 @@ pub(super) struct TypeHoverParams {
 /// it (`HoverTypeLinks.kt`).
 pub(super) const HOVER_TYPE_LINKS_LABEL: &str = "Go to: ";
 
+/// Renders names in hovers and signature docs as markdown links to definitions,
+/// for a document (`uri`, `text`) and what it links to in `documents`.
+struct DocLinker<'a> {
+    analysis: &'a AnalysisResult,
+    uri: &'a lsp_types::Uri,
+    text: &'a str,
+    /// Reads each file the links lead into once, however many names it declares.
+    resolver: LocationResolver<'a>,
+}
+
+impl<'a> DocLinker<'a> {
+    fn new(
+        analysis: &'a AnalysisResult,
+        uri: &'a lsp_types::Uri,
+        text: &'a str,
+        documents: &'a HashMap<String, Document>,
+    ) -> Self {
+        DocLinker { analysis, uri, text, resolver: LocationResolver::with_documents(documents) }
+    }
+
+    fn link_to(&mut self, name: &str, definition: &DefinitionResult) -> Option<String> {
+        let (target, line) = match definition {
+            DefinitionResult::Local(range) => {
+                let start = (u32::from(range.start()) as usize).min(self.text.len());
+                (self.uri.clone(), self.text.as_bytes()[..start].iter().filter(|&&b| b == b'\n').count() as u32)
+            }
+            DefinitionResult::External(loc) => {
+                let location = self.resolver.resolve(loc, &self.analysis.ir.ext)?;
+                (location.uri, location.range.start.line)
+            }
+        };
+        Some(format!("[`{name}`]({})", hover_link_url(&target, line)))
+    }
+
+    /// `doc` with the names it links as markdown links.
+    fn markdown(&mut self, doc: &crate::types::HoverDoc) -> String {
+        let mut value = String::with_capacity(doc.text.len());
+        let mut copied = 0;
+        for link in &doc.links {
+            let name = &doc.text[link.range.clone()];
+            value.push_str(&doc.text[copied..link.range.start]);
+            value.push_str(self.link_to(name, &link.definition).as_deref().unwrap_or(name));
+            copied = link.range.end;
+        }
+        value.push_str(&doc.text[copied..]);
+        value
+    }
+}
+
 /// A Lua hover: the signature as a `wowlua-hover` code block, its doc below a
-/// rule with the names in its `@see` lines linked to their definitions, and, below another, a [`HOVER_TYPE_LINKS_LABEL`] line linking each
+/// rule with the names its `@see` lines and `{@link}`s refer to linked to their
+/// definitions, and, below another, a [`HOVER_TYPE_LINKS_LABEL`] line linking each
 /// class and alias the signature names to its declaration. The JetBrains plugin
 /// moves those links onto the names in the code block and drops the line, so
 /// keep its parser (`HoverTypeLinks.kt`) in sync with this format.
@@ -152,35 +202,14 @@ pub(super) fn lua_hover(
     text: &str,
     documents: &HashMap<String, Document>,
 ) -> Hover {
-    // Reads each file the links lead into once, however many names it declares.
-    let mut resolver = LocationResolver::with_documents(documents);
-    let mut link_to = |name: &str, definition: &DefinitionResult| {
-        let (target, line) = match definition {
-            DefinitionResult::Local(range) => {
-                let start = (u32::from(range.start()) as usize).min(text.len());
-                (uri.clone(), text.as_bytes()[..start].iter().filter(|&&b| b == b'\n').count() as u32)
-            }
-            DefinitionResult::External(loc) => {
-                let location = resolver.resolve(loc, &analysis.ir.ext)?;
-                (location.uri, location.range.start.line)
-            }
-        };
-        Some(format!("[`{name}`]({})", hover_link_url(&target, line)))
-    };
+    let mut linker = DocLinker::new(analysis, uri, text, documents);
     let mut value = format!("```wowlua-hover\n{}\n```", hover.type_str);
     if let Some(doc) = &hover.doc {
         value.push_str("\n---\n");
-        let mut copied = 0;
-        for link in &doc.links {
-            let name = &doc.text[link.range.clone()];
-            value.push_str(&doc.text[copied..link.range.start]);
-            value.push_str(link_to(name, &link.definition).as_deref().unwrap_or(name));
-            copied = link.range.end;
-        }
-        value.push_str(&doc.text[copied..]);
+        value.push_str(&linker.markdown(doc));
     }
     let links: Vec<String> = analysis.hover_type_links(&hover.type_str).iter()
-        .filter_map(|link| link_to(&link.name, &link.definition))
+        .filter_map(|link| linker.link_to(&link.name, &link.definition))
         .collect();
     if !links.is_empty() {
         // A blank line first: a `---` right under a paragraph would make that
@@ -621,27 +650,25 @@ pub(super) fn handle_request(
             if let Ok((id, params)) = cast_req::<request::SignatureHelpRequest>(req) {
                 let uri = params.text_document_position_params.text_document.uri;
                 let position = params.text_document_position_params.position;
-                let result = with_doc_at_position(documents, &uri, position, |_doc, tree, analysis, offset| {
+                let docs: &HashMap<String, Document> = documents;
+                let result = with_doc_at_position(docs, &uri, position, |doc, tree, analysis, offset| {
                     let sig = analysis.signature_help_at(tree, offset)?;
+                    let mut linker = DocLinker::new(analysis, &uri, &doc.text, docs);
+                    let mut documentation = |doc: &crate::types::HoverDoc| {
+                        lsp_types::Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: linker.markdown(doc),
+                        })
+                    };
                     let signatures: Vec<SignatureInformation> = sig.signatures.iter().map(|s| {
                         let params: Vec<ParameterInformation> = s.params.iter().enumerate().map(|(i, p)| {
-                            let doc = s.param_docs.get(i).and_then(|d| d.as_ref()).map(|d| {
-                                lsp_types::Documentation::MarkupContent(MarkupContent {
-                                    kind: MarkupKind::Markdown,
-                                    value: d.clone(),
-                                })
-                            });
+                            let doc = s.param_docs.get(i).and_then(|d| d.as_ref()).map(&mut documentation);
                             ParameterInformation {
                                 label: ParameterLabel::Simple(p.clone()),
                                 documentation: doc,
                             }
                         }).collect();
-                        let sig_doc = s.doc.as_ref().map(|d| {
-                            lsp_types::Documentation::MarkupContent(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: d.clone(),
-                            })
-                        });
+                        let sig_doc = s.doc.as_ref().map(&mut documentation);
                         SignatureInformation {
                             label: s.label.clone(),
                             documentation: sig_doc,

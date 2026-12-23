@@ -1011,6 +1011,15 @@ fn see_annotation() {
 }
 
 #[test]
+fn inline_link() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/inline-link.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn integration_stubs() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/integration_stubs.lua",

@@ -164,7 +164,8 @@ impl AnalysisResult {
 
     pub(super) fn build_signature_info(&self, func_idx: FunctionIndex, skip_self: bool) -> SignatureInfo {
         let func = self.func(func_idx);
-        let args: Vec<(String, Option<String>, Option<String>)> = func.args.iter()
+        let site = || self.function_see_site(func_idx);
+        let args: Vec<(String, Option<String>, Option<HoverDoc>)> = func.args.iter()
             .enumerate()
             .filter(|&(_, &sym_idx)| {
                 if skip_self
@@ -194,7 +195,7 @@ impl AnalysisResult {
                                 self.format_type_depth(&display_type, 1)
                             })
                     });
-                let desc = func.param_descriptions.get(i).cloned().flatten();
+                let desc = func.param_descriptions.get(i).and_then(|desc| Some(self.link_doc(desc.as_ref()?, site)));
                 (display_name, type_str, desc)
             })
             .collect();
@@ -217,14 +218,14 @@ impl AnalysisResult {
                 None => name.clone(),
             }
         }).collect();
-        let mut param_docs: Vec<Option<String>> = args.iter().map(|(_, _, desc)| desc.clone()).collect();
+        let mut param_docs: Vec<Option<HoverDoc>> = args.iter().map(|(_, _, desc)| desc.clone()).collect();
         if func.is_vararg {
             let vararg_str = match &func.vararg_annotation {
                 Some(ann) => format_vararg_param(ann),
                 None => "...".to_string(),
             };
             params.push(vararg_str);
-            param_docs.push(func.vararg_description.clone());
+            param_docs.push(func.vararg_description.as_ref().map(|desc| self.link_doc(desc, site)));
         }
 
         let label = if rets.is_empty() {
@@ -233,7 +234,7 @@ impl AnalysisResult {
             format!("fun({}): {}", params.join(", "), join_returns(&rets))
         };
 
-        SignatureInfo { label, params, param_docs, doc: func.doc.clone() }
+        SignatureInfo { label, params, param_docs, doc: func.doc.as_ref().map(|doc| self.link_doc(doc, site)) }
     }
 
     pub(super) fn build_overload_signature_info(&self, overload: &ResolvedOverload, skip_self: bool) -> SignatureInfo {

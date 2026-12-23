@@ -4,7 +4,9 @@
 //! Per-class files are designed for inclusion via `<!--@include: ./api/ClassName.md-->`
 //! so users can write custom prose above the generated API reference.
 
+use crate::annotations::replace_inline_links;
 use crate::collections::HashSet;
+use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
@@ -26,14 +28,14 @@ pub fn generate_markdown_docs(namespaces: &[DocNamespace], out_dir: &Path) -> st
     }
 
     // Write index page
-    let index = render_index(namespaces);
+    let index = render_index(namespaces, &output_classes);
     std::fs::write(out_dir.join("index.md"), index)?;
 
     Ok(())
 }
 
 /// Render the index page listing all classes.
-fn render_index(namespaces: &[DocNamespace]) -> String {
+fn render_index(namespaces: &[DocNamespace], output_classes: &HashSet<&str>) -> String {
     let mut out = String::new();
     out.push_str("# API Reference\n\n");
 
@@ -49,7 +51,7 @@ fn render_index(namespaces: &[DocNamespace]) -> String {
             .and_then(|d| d.desc.as_deref())
             .map(first_line)
             .unwrap_or("");
-        let _ = writeln!(out, "| [{}]({}.md) | {} |", ns.name, ns.name, escape_pipes(desc));
+        let _ = writeln!(out, "| [{}]({}.md) | {} |", ns.name, ns.name, escape_pipes(&link_names(desc, output_classes)));
     }
     out
 }
@@ -101,7 +103,7 @@ fn render_class_page(ns: &DocNamespace, output_classes: &HashSet<&str>) -> Strin
             let type_str = field.view.as_deref().unwrap_or("any");
             let desc = field.desc.as_deref().unwrap_or("");
             let _ = writeln!(out, "| {} | `{}` | {} |",
-                name, escape_table_code(type_str), escape_pipes(desc));
+                name, escape_table_code(type_str), escape_pipes(&link_names(desc, output_classes)));
         }
         out.push('\n');
     }
@@ -110,7 +112,7 @@ fn render_class_page(ns: &DocNamespace, output_classes: &HashSet<&str>) -> Strin
     if !methods.is_empty() {
         out.push_str("## Methods\n\n");
         for method in &methods {
-            render_callable(&mut out, &ns.name, method, ":");
+            render_callable(&mut out, &ns.name, method, ":", output_classes);
         }
     }
 
@@ -118,7 +120,7 @@ fn render_class_page(ns: &DocNamespace, output_classes: &HashSet<&str>) -> Strin
     if !functions.is_empty() {
         out.push_str("## Functions\n\n");
         for func in &functions {
-            render_callable(&mut out, &ns.name, func, ".");
+            render_callable(&mut out, &ns.name, func, ".", output_classes);
         }
     }
 
@@ -126,7 +128,7 @@ fn render_class_page(ns: &DocNamespace, output_classes: &HashSet<&str>) -> Strin
 }
 
 /// Render a method or function section.
-fn render_callable(out: &mut String, class_name: &str, field: &DocField, separator: &str) {
+fn render_callable(out: &mut String, class_name: &str, field: &DocField, separator: &str, output_classes: &HashSet<&str>) {
     // Section header
     let name = format_field_name(&field.name, field.deprecated);
     let _ = writeln!(out, "### {}\n", name);
@@ -150,7 +152,7 @@ fn render_callable(out: &mut String, class_name: &str, field: &DocField, separat
     if let Some(ref desc) = field.desc
         && !desc.is_empty()
     {
-        let _ = writeln!(out, "{}\n", desc);
+        let _ = writeln!(out, "{}\n", link_names(desc, output_classes));
     }
 
     // Parameters table
@@ -167,7 +169,7 @@ fn render_callable(out: &mut String, class_name: &str, field: &DocField, separat
                 let ptype = &param.view;
                 let pdesc = param.desc.as_deref().unwrap_or("");
                 let _ = writeln!(out, "| `{}` | `{}` | {} |",
-                    pname, escape_table_code(ptype), escape_pipes(pdesc));
+                    pname, escape_table_code(ptype), escape_pipes(&link_names(pdesc, output_classes)));
             }
             out.push('\n');
         }
@@ -184,7 +186,7 @@ fn render_callable(out: &mut String, class_name: &str, field: &DocField, separat
                     let rtype = &ret.view;
                     let rdesc = ret.desc.as_deref().unwrap_or("");
                     let _ = writeln!(out, "| `{}` | `{}` | {} |",
-                        rname, escape_table_code(rtype), escape_pipes(rdesc));
+                        rname, escape_table_code(rtype), escape_pipes(&link_names(rdesc, output_classes)));
                 }
             } else {
                 out.push_str("| Type | Description |\n");
@@ -193,7 +195,7 @@ fn render_callable(out: &mut String, class_name: &str, field: &DocField, separat
                     let rtype = &ret.view;
                     let rdesc = ret.desc.as_deref().unwrap_or("");
                     let _ = writeln!(out, "| `{}` | {} |",
-                        escape_table_code(rtype), escape_pipes(rdesc));
+                        escape_table_code(rtype), escape_pipes(&link_names(rdesc, output_classes)));
                 }
             }
             out.push('\n');
@@ -233,6 +235,16 @@ fn format_field_name(name: &str, deprecated: bool) -> String {
 /// Get the first line of a string.
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
+}
+
+/// `desc` with each `{@link Name}` in it linked to the page of the class it names
+/// or names a member of, or reduced to the name when no page is generated for one.
+fn link_names<'a>(desc: &'a str, output_classes: &HashSet<&str>) -> Cow<'a, str> {
+    replace_inline_links(desc, |name| {
+        name.match_indices(['.', ':']).map(|(end, _)| end).chain([name.len()]).rev()
+            .find_map(|end| output_classes.get(&name[..end]))
+            .map_or_else(|| name.to_string(), |class| format!("[{name}]({class}.md)"))
+    })
 }
 
 /// Escape pipe characters for markdown table cells.
@@ -411,8 +423,21 @@ mod tests {
     #[test]
     fn index_page_links_classes() {
         let ns = make_namespace();
-        let index = render_index(&[ns]);
+        let index = render_index(&[ns], &HashSet::default());
         assert!(index.contains("[MyClass](MyClass.md)"));
+    }
+
+    #[test]
+    fn inline_links_lead_to_class_pages() {
+        let classes = HashSet::from_iter(["Codec", "Lib-1.0.Column"]);
+        for (desc, expected) in [
+            ("Like {@link Codec}.", "Like [Codec](Codec.md)."),
+            ("{@link Codec:Encode(str)}", "[Codec:Encode(str)](Codec.md)"),
+            ("{@link Lib-1.0.Column.width}", "[Lib-1.0.Column.width](Lib-1.0.Column.md)"),
+            ("{@link CreateFrame} or `{@link Codec}`", "CreateFrame or `{@link Codec}`"),
+        ] {
+            assert_eq!(link_names(desc, &classes), expected);
+        }
     }
 
     #[test]
