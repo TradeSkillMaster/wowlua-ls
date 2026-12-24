@@ -2060,7 +2060,6 @@ impl<'a> Analysis<'a> {
         let mut arg_symbols = Vec::new();
         let mut param_annotations = Vec::new();
         let mut param_optional = Vec::new();
-        let mut event_params_info: Option<(String, usize)> = None;
         let mut vararg_proj: Option<crate::types::ProjectionKind> = None;
         let mut vararg_ann: Option<AnnotationType> = None;
         let generic_names_owned: Vec<String> = generics.iter().map(|(n, _)| n.clone()).collect();
@@ -2069,13 +2068,7 @@ impl<'a> Analysis<'a> {
                 vararg_ann = Some(p.typ.clone());
                 // Detect `params<F>` projection on vararg slot when F is a generic
                 if let Some(proj) = crate::annotations::match_projection(&p.typ, &generic_names_owned) {
-                    // Also set event_params when the generic's constraint is an event type.
-                    if let Some(ep) = crate::annotations::detect_event_params_from_generic(&proj, generics, params, &self.ir.ext.event_types) {
-                        event_params_info = Some(ep);
-                    }
                     vararg_proj = Some(proj);
-                } else if let Some(ep) = crate::annotations::detect_event_params(&p.typ, params, &generic_names_owned) {
-                    event_params_info = Some(ep);
                 }
                 continue;
             }
@@ -2108,6 +2101,12 @@ impl<'a> Analysis<'a> {
             param_annotations.push(p.typ.clone());
             param_optional.push(p.optional);
         }
+        // `params<EventType>`, or `params<T>` with `T: EventType`, on the vararg.
+        let event_params_info = match (&vararg_proj, &vararg_ann) {
+            (Some(proj), _) => crate::annotations::detect_event_params_from_generic(proj, generics, &param_annotations, &self.ir.ext.event_types),
+            (None, Some(typ)) => crate::annotations::detect_event_params(typ, &param_annotations, &generic_names_owned),
+            (None, None) => None,
+        };
 
         // Detect tuple-union / single-tuple return form. `fun(): (A, B) | (C, D)`
         // parses as `returns == [Union([Tuple([A,B]), Tuple([C,D])])]` (one entry,

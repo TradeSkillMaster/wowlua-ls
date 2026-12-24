@@ -131,8 +131,8 @@ impl AnalysisResult {
     }
 
     pub(super) fn find_event_vararg_types_at_scope(&self, scope_idx: ScopeIndex) -> Option<&Vec<ValueType>> {
-        crate::analysis::ancestor_scopes(&self.ir.scopes, scope_idx)
-            .find_map(|s| self.event_vararg_types.get(&s))
+        crate::analysis::event_varargs_at(&self.ir.scopes, &self.event_vararg_types, scope_idx,
+            |s| self.ir.functions.iter().any(|f| f.scope == s))
     }
 
     pub fn outgoing_calls_from_function(

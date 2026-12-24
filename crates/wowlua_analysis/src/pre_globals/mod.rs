@@ -5626,7 +5626,6 @@ impl PreResolvedGlobals {
         let mut arg_symbols = Vec::new();
         let mut param_annotations = Vec::new();
         let mut param_optional = Vec::new();
-        let mut event_params_info: Option<(String, usize)> = None;
         let mut vararg_proj: Option<crate::types::ProjectionKind> = None;
         let mut vararg_ann: Option<AnnotationType> = None;
         let generic_names_owned: Vec<String> = generics.iter().map(|(n, _)| n.clone()).collect();
@@ -5636,8 +5635,6 @@ impl PreResolvedGlobals {
                 // Detect `params<F>` projection on vararg slot when F is a generic
                 if let Some(proj) = crate::annotations::match_projection(&p.typ, &generic_names_owned) {
                     vararg_proj = Some(proj);
-                } else if let Some(ep) = crate::annotations::detect_event_params(&p.typ, params, &generic_names_owned) {
-                    event_params_info = Some(ep);
                 }
                 continue;
             }
@@ -5656,6 +5653,8 @@ impl PreResolvedGlobals {
             param_annotations.push(p.typ.clone());
             param_optional.push(p.optional);
         }
+        let event_params_info = vararg_ann.as_ref()
+            .and_then(|typ| crate::annotations::detect_event_params(typ, &param_annotations, &generic_names_owned));
 
         let mut has_vararg_return = returns.last().is_some_and(|r| matches!(r, AnnotationType::VarArgs(_)));
 

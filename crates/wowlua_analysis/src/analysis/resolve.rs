@@ -2112,7 +2112,7 @@ impl<'a> Analysis<'a> {
         let mut made_progress = false;
         for (sym_idx, string_literal, target_scope) in entries {
             let func_info = self.find_event_params_function_info(sym_idx);
-            let Some((event_type_name, event_param_idx, func_args)) = func_info else {
+            let Some((event_type_name, func_idx)) = func_info else {
                 remaining.push((sym_idx, string_literal, target_scope));
                 continue;
             };
@@ -2121,16 +2121,29 @@ impl<'a> Analysis<'a> {
             let Some(payload) = events.get(&string_literal) else { continue; };
             let payload_params = payload.params.clone();
 
-            let vararg_types = self.resolve_event_payload_types(&event_type_name, &string_literal, &payload_params);
+            let mut vararg_types = self.resolve_event_payload_types(&event_type_name, &string_literal, &payload_params);
 
-            // Narrow named params beyond event_param_idx to payload types (scoped to target_scope)
-            for (payload_idx, vt) in vararg_types.iter().enumerate() {
-                let func_arg_idx = event_param_idx + 1 + payload_idx;
-                if let Some(&arg_sym_idx) = func_args.get(func_arg_idx) {
-                    if arg_sym_idx.is_external() { continue; }
-                    self.push_type_narrowed_version(arg_sym_idx, vt.clone(), target_scope);
-                }
+            // An inline callback's params past the named ones of the signature typing it
+            // take the payload first, and its `...` what they leave. A function with its
+            // own `@param ... params<E>` has the whole payload in `...`.
+            let func = &self.ir.functions[func_idx.val()];
+            let named: Vec<(SymbolIndex, bool)> = self.event_payload_starts.get(&func_idx)
+                .and_then(|&start| Some(func.args.get(start..)?.iter().enumerate()
+                    .map(|(i, &arg)| {
+                        let annotated = func.param_annotations.get(start + i)
+                            .is_some_and(|a| !matches!(a, crate::annotations::AnnotationType::Simple(s) if s.is_empty()));
+                        (arg, annotated)
+                    })
+                    .collect()))
+                .unwrap_or_default();
+            for (&(arg_sym_idx, annotated), vt) in named.iter().zip(&vararg_types) {
+                if annotated { continue; }
+                self.push_type_narrowed_version(arg_sym_idx, vt.clone(), target_scope);
+                let new_ver = self.ir.symbols[arg_sym_idx.val()].versions.len() - 1;
+                self.ir.mark_narrowing_only_version(arg_sym_idx, new_ver);
+                self.rewrite_sym_refs_in_subtree(arg_sym_idx, target_scope, new_ver);
             }
+            vararg_types.drain(..named.len().min(vararg_types.len()));
 
             // Store vararg types for this scope
             if !vararg_types.is_empty() {
@@ -2142,14 +2155,15 @@ impl<'a> Analysis<'a> {
         made_progress
     }
 
-    fn find_event_params_function_info(&self, sym_idx: SymbolIndex) -> Option<(String, usize, Vec<SymbolIndex>)> {
+    /// The function whose event param `sym_idx` is, and that param's event type.
+    fn find_event_params_function_info(&self, sym_idx: SymbolIndex) -> Option<(String, FunctionIndex)> {
         if sym_idx.is_external() { return None; }
-        for func in &self.ir.functions {
+        for (func_idx, func) in self.ir.local_functions() {
             let Some((ref event_type_name, event_param_idx)) = func.event_params else { continue };
             if let Some(&arg_sym) = func.args.get(event_param_idx)
                 && arg_sym == sym_idx
             {
-                return Some((event_type_name.clone(), event_param_idx, func.args.clone()));
+                return Some((event_type_name.clone(), func_idx));
             }
         }
         None
@@ -6381,8 +6395,8 @@ impl<'a> Analysis<'a> {
     }
 
     fn find_event_vararg_type(&self, scope_idx: ScopeIndex, ret_index: usize) -> Option<ValueType> {
-        super::ancestor_scopes(&self.ir.scopes, scope_idx)
-            .find_map(|s| self.event_vararg_types.get(&s))
+        super::event_varargs_at(&self.ir.scopes, &self.event_vararg_types, scope_idx,
+            |s| self.function_starts.contains_key(&s))
             .and_then(|types| types.get(ret_index).cloned())
     }
 

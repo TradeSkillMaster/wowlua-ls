@@ -132,6 +132,173 @@ local function handleAction(action, ...)
     end
 end
 
+-- ── params<EventType> after an argument with no @param ──
+
+---@class ActionHandler
+local ActionHandler = {}
+
+-- The implicit `self` of a colon method
+---@param action ActionEvent
+---@param ... params<ActionEvent>
+function ActionHandler:Method(action, ...)
+    if action == "DO_PROCESS" then
+--                ^ hover: (event) DO_PROCESS → success: boolean, canRetry: boolean  def: external
+        local success, canRetry = ...
+--                                ^ hover: (varargs) ...: boolean, boolean
+        local s = success
+--            ^ hover: (local) s: boolean
+        local c = canRetry
+--            ^ hover: (local) c: boolean
+    end
+end
+
+-- An annotated `self`
+---@param self ActionHandler
+---@param action ActionEvent
+---@param ... params<ActionEvent>
+function ActionHandler:AnnotatedSelf(action, ...)
+    if action == "DO_PROCESS" then
+        local s = ...
+--            ^ hover: (local) s: boolean
+    end
+end
+
+-- An unannotated argument
+---@param action ActionEvent
+---@param ... params<ActionEvent>
+function ActionHandler.Static(_, action, ...)
+    if action == "DO_PROCESS" then
+        local s = ...
+--            ^ hover: (local) s: boolean
+    end
+end
+
+-- Both
+---@param action ActionEvent
+---@param ... params<ActionEvent>
+function ActionHandler:Both(_, _, action, ...)
+    if action == "DO_PROCESS" then
+        local s = ...
+--            ^ hover: (local) s: boolean
+    end
+end
+
+-- `@param`s written out of order
+---@param ... params<ActionEvent>
+---@param action ActionEvent
+---@param label string
+local function handleOutOfOrder(label, action, ...)
+    if action == "DO_PROCESS" then
+        local s = ...
+--            ^ hover: (local) s: boolean
+        local l = label
+--            ^ hover: (local) l: string
+    end
+end
+
+-- A generic constrained to the event type
+---@generic A: ActionEvent
+---@param action A
+---@param ... params<A>
+function ActionHandler:Generic(_, action, ...)
+    if action == "DO_PROCESS" then
+        local s = ...
+--            ^ hover: (local) s: boolean
+    end
+end
+
+-- An annotated argument between the event and `...` isn't part of the payload
+---@param action ActionEvent
+---@param label string
+---@param ... params<ActionEvent>
+function ActionHandler:Between(action, label, ...)
+    if action == "DO_PROCESS" then
+        local l = label
+--            ^ hover: (local) l: string
+        local s, c = ...
+--            ^ hover: (local) s: boolean
+--               ^ hover: (local) c: boolean
+    end
+end
+
+-- ── A callback nested in an event branch has its own `...` ──
+
+---@param text string
+local function takesText(text) end
+
+---@param event WowEvent
+---@param ... params<WowEvent>
+function ActionHandler:Nested(event, ...)
+    if event == "ENCOUNTER_END" then
+        local cb = function(...)
+            local text = ...
+--                ^ hover: (local) text: ?
+--                       ^ hover: (varargs) ...: ?
+            takesText(text)
+        end
+        cb("done")
+        local id = ...
+--            ^ hover: (local) id: number
+    end
+end
+
+f:SetScript("OnEvent", function(self, event, ...)
+    if event == "ENCOUNTER_END" then
+        ---@param ... string
+        local cb = function(...)
+            local text = ...
+--                       ^ hover: (varargs) ...: string
+            takesText(text)
+        end
+        cb("done")
+    end
+end)
+
+-- ── Named callback params take the payload before `...` does ──
+
+f:SetScript("OnEvent", function(self, event, id, ...)
+    local before = id
+--        ^ hover: (local) before: ?
+    if event == "ENCOUNTER_END" then
+        local i = id
+--            ^ hover: (local) i: number
+        local name, difficulty = ...
+--            ^ hover: (local) name: string
+--                  ^ hover: (local) difficulty: number
+--                               ^ hover: (varargs) ...: string, number, number, number
+        takesText(name)
+        if id then
+            local inner = id
+--                ^ hover: (local) inner: number
+        end
+    elseif event == "ADDON_LOADED" then
+        local addOnName = id
+--            ^ hover: (local) addOnName: string
+        local rest = ...
+--            ^ hover: (local) rest: ?
+    end
+    local after = id
+--        ^ hover: (local) after: ?
+end)
+
+-- A param with its own annotation keeps it, and still takes its payload position
+---@param id string
+f:SetScript("OnEvent", function(self, event, id, ...)
+    if event == "ENCOUNTER_END" then
+        local i = id
+--            ^ hover: (local) i: string
+        local name = ...
+--            ^ hover: (local) name: string
+    end
+end)
+
+RegisterAction("DO_PROCESS", function(success, ...)
+    local canRetry, nothing = ...
+--        ^ hover: (local) canRetry: boolean
+--                  ^ hover: (local) nothing: ?
+--                            ^ hover: (varargs) ...: boolean
+end)
+
 -- Event hover in standalone function equality comparison
 handleAction("DO_PROCESS")
 --            ^ hover: (event) DO_PROCESS → success: boolean, canRetry: boolean

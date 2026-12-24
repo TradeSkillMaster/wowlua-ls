@@ -2839,7 +2839,7 @@ impl<'a> Analysis<'a> {
             let Some(payload_params) = self.ir.ext.event_types.get(&event_type_name)
                 .and_then(|m| m.get(&event_name))
                 .map(|payload| payload.params.clone()) else { continue };
-            let vararg_types = self.resolve_event_payload_types(&event_type_name, &event_name, &payload_params);
+            let mut vararg_types = self.resolve_event_payload_types(&event_type_name, &event_name, &payload_params);
             if vararg_types.is_empty() { continue; }
             let target_args = self.ir.functions[target_func_idx.val()].args.clone();
             // A named handler is dispatched as `self[method](self, event, ...)`, so the
@@ -2883,8 +2883,13 @@ impl<'a> Analysis<'a> {
                     v.resolved_type = Some(vt.clone());
                 }
             }
-            let scope = self.ir.functions[target_func_idx.val()].scope;
-            self.event_vararg_types.insert(scope, vararg_types);
+            // The callback's own `...` holds what its named params left.
+            let named = target_args.len().saturating_sub(self_off + vararg_pos).min(vararg_types.len());
+            vararg_types.drain(..named);
+            if !vararg_types.is_empty() {
+                let scope = self.ir.functions[target_func_idx.val()].scope;
+                self.event_vararg_types.insert(scope, vararg_types);
+            }
         }
     }
 
@@ -3452,6 +3457,8 @@ impl<'a> Analysis<'a> {
                 // Propagate event_params from the expected function to the inline callback
                 if let Some(ref ep) = self.func(expected_fn_idx).event_params.clone() {
                     self.ir.functions[inline_func_idx.val()].event_params = Some(ep.clone());
+                    let payload_start = self.func(expected_fn_idx).args.len();
+                    self.event_payload_starts.insert(inline_func_idx, payload_start);
                     // Two mechanisms preserve the event type name for hover display:
                     //  1. event_type_display — propagates through SymbolRef so
                     //     `local e = event` also shows the alias (resolve.rs).

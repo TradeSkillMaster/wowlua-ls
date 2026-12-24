@@ -1691,9 +1691,9 @@ pub struct Function {
     /// `Return` binds F from the last multi-return call in the varargs.
     #[serde(default)]
     pub vararg_projection: Option<ProjectionKind>,
-    /// Event-params projection: vararg params (and named params beyond the event
-    /// param) get types from the event payload when the event param is narrowed to
-    /// a string literal. Stores (event_type_name, event_param_index).
+    /// Event-params projection: `...` gets its types from the event payload when the
+    /// event param is narrowed to a string literal. So do an inline callback's named
+    /// params past those of the signature typing it, ahead of its `...`. Stores (event_type_name, index of the event param in `args`).
     #[serde(default)]
     pub event_params: Option<(String, usize)>,
     /// `@narrows-arg N` — calling this function narrows the Nth argument's type

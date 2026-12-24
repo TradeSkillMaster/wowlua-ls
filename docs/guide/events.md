@@ -162,7 +162,7 @@ obj:On("OnTick", function(self, dt)
 end)
 ```
 
-`...params<MyAddonEvent>` types the callback's varargs from the payload of whichever event its `MyAddonEvent`-typed parameter is narrowed to with `==`. The built-in `SetScript("OnEvent", ...)` works the same way.
+`...params<MyAddonEvent>` types the callback's varargs from the payload of whichever event its `MyAddonEvent`-typed parameter is narrowed to with `==`. Parameters the callback names in place of the varargs are typed the same way: in `function(self, event, itemCount, ...)`, `itemCount` is the first payload value and `...` holds the rest. The built-in `SetScript("OnEvent", ...)` works the same way.
 
 ### Register-by-name with `@generic E: EventType`
 

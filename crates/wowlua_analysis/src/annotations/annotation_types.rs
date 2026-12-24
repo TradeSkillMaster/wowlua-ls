@@ -330,10 +330,13 @@ pub fn match_projection(
 }
 
 /// Detect `params<EventType>` on a vararg annotation where EventType is NOT a
-/// generic but matches a sibling parameter's type. Returns `(event_type_name, param_index)`.
+/// generic but matches a sibling parameter's type. `arg_types` is the annotation of
+/// each argument the function takes (`Function::param_annotations`), including `self`
+/// and unannotated ones, so the returned `(event_type_name, arg_index)` indexes
+/// `Function::args`.
 pub fn detect_event_params(
     vararg_type: &AnnotationType,
-    all_params: &[super::ParamInfo],
+    arg_types: &[AnnotationType],
     generic_names: &[impl AsRef<str>],
 ) -> Option<(String, usize)> {
     if let AnnotationType::Parameterized(base, args) = vararg_type
@@ -341,20 +344,20 @@ pub fn detect_event_params(
         && let AnnotationType::Simple(name) = &args[0]
         && !generic_names.iter().any(|g| g.as_ref() == name)
     {
-        let idx = all_params.iter()
-            .filter(|p| p.name != "...")
-            .position(|p| matches!(&p.typ, AnnotationType::Simple(n) if n == name))?;
+        let idx = arg_types.iter()
+            .position(|t| matches!(t, AnnotationType::Simple(n) if n == name))?;
         return Some((name.clone(), idx));
     }
     None
 }
 
 /// Detect event_params from a `params<T>` projection where T is a generic whose
-/// constraint names a registered event type. Returns `(constraint_name, param_index)`.
+/// constraint names a registered event type. Returns `(constraint_name, arg_index)`,
+/// `arg_types` and the index being as in [`detect_event_params`].
 pub fn detect_event_params_from_generic(
     proj: &crate::types::ProjectionKind,
     generics: &[(String, Option<String>)],
-    all_params: &[super::ParamInfo],
+    arg_types: &[AnnotationType],
     event_types: &crate::collections::HashMap<String, crate::collections::HashMap<String, crate::pre_globals::EventPayload>>,
 ) -> Option<(String, usize)> {
     let crate::types::ProjectionKind::Params(gen_name) = proj else { return None };
@@ -362,10 +365,9 @@ pub fn detect_event_params_from_generic(
         .find(|(n, _)| n == gen_name)
         .and_then(|(_, c)| c.as_ref())?;
     if !event_types.contains_key(constraint) { return None; }
-    let param_idx = all_params.iter()
-        .filter(|pp| pp.name != "...")
-        .position(|pp| matches!(&pp.typ, AnnotationType::Simple(n) if n == gen_name))?;
-    Some((constraint.clone(), param_idx))
+    let arg_idx = arg_types.iter()
+        .position(|t| matches!(t, AnnotationType::Simple(n) if n == gen_name))?;
+    Some((constraint.clone(), arg_idx))
 }
 
 /// The deepest an annotation type nests (`fun(a: fun(b: ...))`,

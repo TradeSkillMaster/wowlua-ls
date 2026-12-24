@@ -175,6 +175,27 @@ pub fn ancestor_scopes(scopes: &[Scope], start: ScopeIndex) -> impl Iterator<Ite
     })
 }
 
+/// The event payload the `...` read in `scope` holds, from the innermost scope
+/// `event_vararg_types` gives one. `...` belongs to the function reading it, so the
+/// walk ends at that function's own scope: a callback nested in a handler's event
+/// branch takes its own arguments, not the handler's payload.
+pub fn event_varargs_at<'t>(
+    scopes: &[Scope],
+    event_vararg_types: &'t HashMap<ScopeIndex, Vec<ValueType>>,
+    scope: ScopeIndex,
+    is_function_scope: impl Fn(ScopeIndex) -> bool,
+) -> Option<&'t Vec<ValueType>> {
+    for s in ancestor_scopes(scopes, scope) {
+        if let Some(types) = event_vararg_types.get(&s) {
+            return Some(types);
+        }
+        if is_function_scope(s) {
+            return None;
+        }
+    }
+    None
+}
+
 /// The flavor narrowings of each scope, each in effect from an offset on: a
 /// branch's guard narrows the branch from its condition, an early exit or an
 /// `assert` only the code after it — the code before it runs on every flavor
@@ -5273,6 +5294,10 @@ pub struct Analysis<'a> {
     /// Stored during build_ir when `event == "STRING"` is detected, processed during
     /// resolve after event_params has been propagated from overload contextual typing.
     pub deferred_event_narrowings: Vec<(SymbolIndex, String, ScopeIndex)>,
+    /// For an inline callback typed by a `fun(event: E, ...params<E>)`, the index of
+    /// the first argument past that signature's named ones: from there on the
+    /// callback's named params, then its `...`, take the event's payload.
+    pub event_payload_starts: HashMap<FunctionIndex, usize>,
     /// Groups of local variables that are always assigned together in if/elseif branches.
     /// When one is narrowed via nil guard, others should be narrowed too.
     pub correlated_locals: Vec<Vec<SymbolIndex>>,
@@ -5712,6 +5737,7 @@ impl<'a> Analysis<'a> {
             safety_limit_hit: None,
             any_branches_settled: false,
             event_vararg_types: HashMap::default(),
+            event_payload_starts: HashMap::default(),
             vararg_user_annotated_fns: HashSet::default(),
             event_handler_method_payloads: HashMap::default(),
             event_handler_method_conflicts: HashSet::default(),
