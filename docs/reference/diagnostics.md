@@ -154,9 +154,13 @@ Flags function definitions that are never referenced anywhere in the workspace. 
 - Called anywhere in the workspace, including `self:Method()` calls
 - Referenced as a value (e.g. passed as a callback, stored in a variable or table)
 - Named by a string where the API takes a method name, such as `self:ScheduleTimer("OnTick", 1)` (parameters typed `keyof T`)
+- Used in XML: a script handler's `function="..."` or `method="..."`, a `<KeyValue type="global">`, or the script inside a handler or a `Bindings.xml` binding. XML doesn't say which table a method is on, so every method with the name counts as used.
+- Named by an `## AddonCompartmentFunc:` header (or its `OnEnter`/`OnLeave` variants) in a `.toc` file
 
 **What is skipped (not flagged):**
 
+- Callbacks and overrides: methods that a class the table inherits from declares. This covers `OnInitialize`, `OnEnable`, `OnDisable` and `OnModuleCreated` on Ace3 addons and modules, and overrides of built-in methods such as `SetPoint`. To exempt the callbacks of your own framework, declare them on its base class: `---@field OnRefresh? fun(self)`.
+- Methods named after a game event or one declared with `@event`, such as `function frame:PLAYER_LOGIN()`, which event frames call with `self[event](self, ...)`
 - Functions whose name starts with `_` (convention for intentionally unused)
 - Functions defined in library files (directories marked with `library` in `.wowluarc.json`)
 - Interface methods: if 2+ distinct tables define a method taking `self` (`function T:Method()` or `function T.Method(self)`) with the same name, those methods are treated as callbacks a framework calls. This also covers a method and its override in a subclass. Static functions such as `function Module.Reset()` are always checked and don't count toward the 2.

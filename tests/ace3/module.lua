@@ -27,3 +27,11 @@ Module:EnableModule("SubModule")
 -- cross-file/global lookup returns the module type too:
 local same = Addon:GetModule("MyModule")
 same:Enable()
+
+-- OnModuleCreated gets any of the addon's modules, each with members of its own:
+-- its parameter isn't held to what every module has.
+function Addon:OnModuleCreated(module)
+    --                         ^ hover: (param) module: any
+    module.db = {}
+    module:Refresh(module.title)
+end

@@ -1,0 +1,8 @@
+## Interface: 110200
+## Title: Callbacks
+## AddonCompartmentFunc: Callbacks_OnCompartmentClick
+## AddonCompartmentFuncOnEnter : Callbacks_OnCompartmentEnter
+Callbacks.lua
+Other.lua
+Reassigned.lua
+Callbacks.xml

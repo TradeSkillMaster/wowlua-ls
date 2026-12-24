@@ -744,7 +744,7 @@ pub fn scan_paths_with_overrides(
         }
     };
 
-    WorkspaceScanResult { classes, aliases, globals, addon_ns_class_files, events, callable_classes, dynamic_global_prefixes, callback_registries, string_consts, xml_bound_names: HashSet::default(), unreadable }
+    WorkspaceScanResult { classes, aliases, globals, addon_ns_class_files, events, callable_classes, dynamic_global_prefixes, callback_registries, string_consts, xml_bound_names: HashSet::default(), xml_calls: Default::default(), unreadable }
 }
 
 /// What `reads` found; the files they couldn't read are added to `unreadable`.
@@ -834,6 +834,7 @@ pub(super) fn scan_xml_paths_into(xml_paths: &[PathBuf], result: &mut WorkspaceS
         result.globals.extend(xml_result.globals);
         all_overlays.extend(xml_result.mixin_augments);
         result.xml_bound_names.extend(xml_result.xml_bound_names);
+        result.xml_calls.extend(xml_result.calls);
     }
     let (direct, overlay) = partition_xml_classes(all_xml_classes, &lua_class_names);
     result.classes.extend(direct);
@@ -888,6 +889,7 @@ pub fn scan_workspace_with_stubs(
     if !result.xml_bound_names.is_empty() {
         configs.set_xml_bound_globals(result.xml_bound_names.clone());
     }
+    configs.set_xml_calls(result.xml_calls.clone());
     result
 }
 
@@ -1043,6 +1045,7 @@ pub(super) fn complete_directory_scan(
             out.file_globals.entry(path).or_default().extend(xml_result.globals);
         }
         out.xml_bound_names.extend(xml_result.xml_bound_names);
+        out.xml_calls.extend(xml_result.calls);
     }
 
     // Pass 2: the scans that need stubs, each over the file's tree, parsed again
@@ -1194,5 +1197,6 @@ pub(super) fn scan_directory_tracked(
     if !result.xml_bound_names.is_empty() {
         configs.set_xml_bound_globals(result.xml_bound_names.clone());
     }
+    configs.set_xml_calls(result.xml_calls.clone());
     result
 }

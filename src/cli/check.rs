@@ -338,7 +338,7 @@ pub fn run(dir: PathBuf, severity: Severity) -> CliResult {
             &ws.scan.globals,
             &pre_globals,
             &file_refs,
-            &|p| project_configs.is_library(p),
+            &project_configs,
         );
         let diag_map = wowlua_ls::diagnostics::unused_function::emit_unused_workspace_diagnostics(&unused);
         for (fpath, diags) in &diag_map {

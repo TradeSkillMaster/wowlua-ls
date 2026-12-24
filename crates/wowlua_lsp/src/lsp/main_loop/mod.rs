@@ -621,6 +621,8 @@ pub struct WorkspaceScanResult {
     pub callback_registries: Vec<crate::annotations::CallbackRegistryDecl>,
     pub string_consts: Vec<crate::annotations::StringArrayConstDecl>,
     pub xml_bound_names: HashSet<String>,
+    /// What XML script handlers and key bindings call.
+    pub xml_calls: crate::xml_scan::XmlCalls,
     /// The files the scan found but couldn't read: what they declare is missing.
     pub unreadable: Vec<UnreadableFile>,
 }
@@ -656,6 +658,8 @@ struct DirectoryScanResult {
     file_string_consts: HashMap<PathBuf, Vec<crate::annotations::StringArrayConstDecl>>,
     /// Global names bound by XML (mixin table names, handler function names).
     xml_bound_names: HashSet<String>,
+    /// What XML script handlers and key bindings call.
+    xml_calls: crate::xml_scan::XmlCalls,
     /// The files the scan found but couldn't read (see [`WorkspaceScanResult`]).
     unreadable: Vec<UnreadableFile>,
 }
@@ -1057,6 +1061,7 @@ pub fn start_ls()  -> Result<(), Box<dyn Error + Sync + Send>> {
     if !scan_result.xml_bound_names.is_empty() {
         configs.set_xml_bound_globals(scan_result.xml_bound_names.clone());
     }
+    configs.set_xml_calls(scan_result.xml_calls.clone());
     let scan_files = scan_result.file_globals.len();
     log::debug!("Scanned workspace in {:.1?} ({} files)", scan_start.elapsed(), scan_files);
 
@@ -4615,6 +4620,69 @@ end
         assert!(scan_as(&mut ws, &path, None).is_rebuild());
         assert_eq!(crossfile_unused(&mut ws, &path), vec![(2, SAVE_UNUSED.to_string())], "closed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// XML handlers and `.toc` headers naming a function are references to it, taken
+    /// again from each rescan: removing them makes the function unused.
+    #[test]
+    fn crossfile_unused_follows_xml_and_toc_callbacks() {
+        let xml = |handlers: &str| format!(
+            "<Ui><Frame name=\"HandlerFrame\" mixin=\"HandlerMixin\"><Scripts>{handlers}</Scripts></Frame></Ui>"
+        );
+        let lua = "HandlerMixin = {}\nfunction HandlerMixin:OnDragStart() end\nfunction Handler_OnClick() end\nfunction Handler_OnShow() end\nfunction Handler_Compartment() end\n";
+        let (dir, mut ws) = unused_function_workspace("crossfile_unused_xml_toc", &[
+            ("Handler.lua", lua),
+            ("Handler.xml", &xml("<OnDragStart method=\"OnDragStart\"/><OnClick function=\"Handler_OnClick\"/><OnShow>Handler_OnShow(self)</OnShow>")),
+            ("Handler.toc", "## Interface: 110200\n## AddonCompartmentFunc: Handler_Compartment\nHandler.lua\nHandler.xml\n"),
+        ]);
+        let path = dir.join("Handler.lua");
+        assert_eq!(crossfile_unused(&mut ws, &path), vec![]);
+
+        std::fs::write(dir.join("Handler.xml"), xml("")).unwrap();
+        std::fs::write(dir.join("Handler.toc"), "## Interface: 110200\nHandler.lua\nHandler.xml\n").unwrap();
+        rescan_workspace_from_disk(&mut HashMap::default(), &mut ws);
+        let lines: Vec<u32> = crossfile_unused(&mut ws, &path).into_iter().map(|(line, _)| line).collect();
+        assert_eq!(lines, [1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writing a callback of an object another file hands to its framework: the
+    /// warm after the edit doesn't report it unused.
+    #[test]
+    fn crossfile_unused_callback_added_in_another_file() {
+        let lib = "---@class PluginBase\n---@field OnStop? fun(self)\n---@class PluginLib\nPluginLib = {}\n\
+            ---@generic T: PluginBase\n---@param object T\n---@return T\nfunction PluginLib:New(object) return object end\n";
+        for (name, make, plugin) in [
+            ("global", "Plug = {}\nPluginLib:New(Plug)\n", "function Plug.Dead() end\n"),
+            ("namespace", "local _, ns = ...\nPluginLib:New(ns)\n", "local _, ns = ...\nfunction ns.Dead() end\n"),
+            ("field", "local _, ns = ...\nns.plug = {}\nPluginLib:New(ns.plug)\n", "local _, ns = ...\nfunction ns.plug.Dead() end\n"),
+        ] {
+            let (dir, mut ws) = unused_function_workspace(
+                &format!("crossfile_unused_callback_{name}"),
+                &[("Lib.lua", lib), ("Make.lua", make), ("Plugin.lua", plugin), ("Plugin.toc", "## Interface: 110200\nLib.lua\nMake.lua\nPlugin.lua\n")],
+            );
+            let path = dir.join("Plugin.lua");
+            let dead = crossfile_unused(&mut ws, &path);
+            assert_eq!(dead.len(), 1, "{name}: {dead:?}");
+
+            let mut documents = HashMap::default();
+            // An edit to the addon namespace has a warm re-analyze no closed file.
+            if name != "global" {
+                edit_document(&mut ws, &mut documents, &dir.join("Make.lua"), make);
+            }
+            let edited = format!("{plugin}{}", plugin.lines().last().unwrap().replace("Dead", "OnStop"));
+            let scope = edit_document(&mut ws, &mut documents, &path, &edited);
+            assert!(scope.is_rebuild(), "{name}");
+            refresh_open_references(&documents, &mut ws);
+            let affected = match &scope {
+                RebuildScope::Incremental(names) => Some(ws.affected_names(names.clone())),
+                _ => None,
+            };
+            warm_workspace(&mut ws, affected.as_ref());
+            run_crossfile(&mut ws);
+            assert_eq!(crossfile_items(&ws.cached_crossfile_diagnostics, &path), dead, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A full rescan scans the open files it reads from their buffers, so a warm

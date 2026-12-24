@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis::{AnalysisResult, Ir};
 use crate::annotations::annotation_scanning::{ExternalGlobal, ExternalGlobalKind, FieldValueKind};
+use crate::config::ProjectConfigs;
 use crate::pre_globals::PreResolvedGlobals;
-use crate::types::{Expr, ExprId, FunctionIndex, ScopeIndex, SymbolIdentifier, TableIndex, ValueType};
+use crate::types::{Expr, ExprId, FunctionIndex, ScopeIndex, SymbolIdentifier, TableIndex, TableInfo, ValueType};
 
 use super::WowDiagnostic;
 
@@ -26,6 +27,11 @@ impl FunctionKey {
             return None;
         }
         pre_globals.function_names.get(&func_idx).map(|name| Self(name.clone()))
+    }
+
+    /// The function's own name, without the path to it.
+    fn method_name(&self) -> &str {
+        self.0.rsplit(['.', ':']).next().unwrap_or(&self.0)
     }
 }
 
@@ -170,6 +176,75 @@ fn record_keyof_handler_ref(collector: &mut Collector<'_>, target: TableIndex, n
     }
 }
 
+/// Record the functions of each object the file shows to be of a class it isn't
+/// filed under, where the class [`declares`] them: its framework calls them. The
+/// index checks that for a method filed under the class; only a file's analysis
+/// knows the class of a field holding an object (`ns.core = Lib:NewAddon("Core")`)
+/// or of a local the index takes for something else (`ns = Lib:GetAddon("Core")`),
+/// or that a call took a plain table for one (`Lib:NewAddon(ns, "Core")`, returning
+/// a `T: AceAddon`). The functions may be defined in any file.
+fn record_declared_callbacks(collector: &mut Collector<'_>) {
+    let analysis = collector.analysis;
+    let ir = &analysis.ir;
+    let mut objects: HashSet<(TableIndex, TableIndex)> = HashSet::default();
+    for cr in ir.call_resolutions.values() {
+        for (name, bound, _) in &cr.generic_subs {
+            if let ValueType::Table(Some(object)) = bound
+                && let Some((_, Some(ValueType::Table(Some(class))))) = ir.func(cr.func_idx).generics.iter().find(|(n, _)| n == name)
+                && object != class
+                && !ir.table(*object).parent_classes.contains(class)
+            {
+                objects.insert((*object, *class));
+            }
+        }
+    }
+    if !objects.is_empty() {
+        // The call returns the object: a local given the result is one more table.
+        let results: Vec<_> = analysis.local_tables()
+            .flat_map(|(result, table)| table.parent_classes.iter().map(move |&parent| (result, parent)))
+            .flat_map(|(result, parent)| objects.iter().filter(move |(object, _)| *object == parent).map(move |&(_, class)| (result, class)))
+            .collect();
+        objects.extend(results);
+    }
+    // A field's object is an intersection: its class and the table holding what the
+    // workspace writes to the field.
+    let types = analysis.local_exprs().filter_map(|(id, _)| analysis.resolved_expr_cache_get(id))
+        .chain(analysis.local_symbols().flat_map(|(_, sym)| &sym.versions).filter_map(|v| v.resolved_type.as_ref()));
+    for ty in types {
+        let ValueType::Intersection(members) = ty else { continue };
+        let tables = || members.iter().filter_map(|m| match m { ValueType::Table(Some(idx)) => Some(*idx), _ => None });
+        for object in tables().filter(|&idx| ir.table(idx).class_name.is_none()) {
+            objects.extend(tables().filter(|&idx| ir.table(idx).class_name.is_some()).map(|class| (object, class)));
+        }
+    }
+    for (object, class) in objects {
+        for name in ir.written_field_names(object) {
+            let declared = std::iter::once(&class).chain(&ir.table(class).parent_classes)
+                .any(|&class| class != object && declares(ir.table(class), |e| ir.expr(e), &ir.ext, &name));
+            if declared
+                && let Some(field) = ir.get_field(object, &name)
+                && let Expr::FunctionDef(func) = ir.expr(field.expr)
+            {
+                collector.record_function(*func);
+            }
+        }
+    }
+    // A method the index files under something else than its `self`'s class.
+    let own_functions = collector.own_functions;
+    for (func_idx, func) in ir.local_functions() {
+        let Some(keys) = own_functions.get(&func.def_node.start) else { continue };
+        let Some(ValueType::Table(Some(object))) = func.args.first()
+            .filter(|&&arg| matches!(&ir.sym(arg).id, SymbolIdentifier::Name(n) if n == "self"))
+            .and_then(|_| ir.param_decl_type(func, 0))
+        else { continue };
+        let declared = ir.table(*object).parent_classes.iter().filter(|&class| class != object)
+            .any(|&class| keys.iter().any(|key| declares(ir.table(class), |e| ir.expr(e), &ir.ext, key.method_name())));
+        if declared {
+            collector.record_function(func_idx);
+        }
+    }
+}
+
 /// Collect what `analysis` references, its own functions named by
 /// `own_functions` (see [`OwnFunctionKeys`]). Uses `call_resolutions` (already
 /// computed during analysis) to track function references. No additional tree
@@ -300,6 +375,8 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
             record_keyof_handler_ref(&mut collector, target, key);
         }
     }
+
+    record_declared_callbacks(&mut collector);
 
     // Identify scope-0 symbols that are locally referenced within this file.
     let scope0 = analysis.scope(ScopeIndex::from(0));
@@ -440,7 +517,7 @@ fn is_used_or_excluded(
     name: &str,
     source_path: &Path,
     refs: &WorkspaceReferences,
-    is_library: &dyn Fn(&Path) -> bool,
+    configs: &ProjectConfigs,
 ) -> bool {
     // Skip underscore-prefixed names (convention for intentionally unused).
     if name.starts_with('_') {
@@ -456,7 +533,7 @@ fn is_used_or_excluded(
     }
 
     // Skip library files (diagnostics are suppressed for libraries).
-    if is_library(source_path) {
+    if configs.is_library(source_path) {
         return true;
     }
 
@@ -464,6 +541,11 @@ fn is_used_or_excluded(
     // type-declaration stub (the workspace analogue of the built-in WoW API
     // stubs), so "no references in workspace" is expected, not a defect.
     if refs.is_meta(source_path) {
+        return true;
+    }
+
+    // Named by an XML script handler or key binding, or by a `.toc` header.
+    if configs.xml_calls().calls_global(name) || configs.toc_calls_global(name) {
         return true;
     }
 
@@ -480,7 +562,7 @@ fn is_used_or_excluded(
 fn find_unused_methods(
     pre_globals: &PreResolvedGlobals,
     refs: &WorkspaceReferences,
-    is_library: &dyn Fn(&Path) -> bool,
+    configs: &ProjectConfigs,
 ) -> Vec<UnusedWorkspaceFunction> {
     let mut unused = Vec::new();
 
@@ -516,7 +598,7 @@ fn find_unused_methods(
             continue;
         }
 
-        if is_library(&loc.path) {
+        if configs.is_library(&loc.path) {
             continue;
         }
 
@@ -531,6 +613,10 @@ fn find_unused_methods(
         // (call_resolutions) or read as a value (FieldAccess nodes in
         // resolved_expr_cache).
         if refs.function_referenced(&FunctionKey(display_name.clone())) {
+            continue;
+        }
+
+        if is_callback(pre_globals, *func_idx, method_name, configs) {
             continue;
         }
 
@@ -556,6 +642,44 @@ fn find_unused_methods(
     }
 
     unused
+}
+
+/// Whether something outside the workspace's Lua calls a method by its name: a
+/// class it inherits from declares it, an `@event` has its name (an event
+/// frame's `self[event](self, ...)`), or XML calls it.
+fn is_callback(
+    pre_globals: &PreResolvedGlobals,
+    func_idx: FunctionIndex,
+    method_name: &str,
+    configs: &ProjectConfigs,
+) -> bool {
+    pre_globals.event_types.values().any(|events| events.contains_key(method_name))
+        || configs.xml_calls().calls_member(method_name)
+        || pre_globals.function_to_field.get(&func_idx)
+            .is_some_and(|(table, field)| inherits_declaration(pre_globals, *table, field))
+}
+
+/// Whether a class `table` inherits from [`declares`] the member `name`.
+fn inherits_declaration(pre_globals: &PreResolvedGlobals, table: TableIndex, name: &str) -> bool {
+    pre_globals.table(table).parent_classes.iter()
+        .filter(|&&parent| parent != table)
+        .any(|&parent| declares(pre_globals.table(parent), |e| pre_globals.expr(e), pre_globals, name))
+}
+
+/// Whether `class` itself declares the member `name`: an optional callback of a
+/// framework's base class (`---@field OnEnable? fun(self)`), or a built-in class's
+/// method, which the workspace overrides. A method the workspace itself defines on
+/// the class isn't a declaration: interface detection covers it.
+fn declares<'a>(
+    class: &TableInfo,
+    expr: impl Fn(ExprId) -> &'a Expr,
+    pre_globals: &PreResolvedGlobals,
+    name: &str,
+) -> bool {
+    class.fields.get(name).is_some_and(|field| match expr(field.expr) {
+        Expr::FunctionDef(func) => func.is_external() && func.ext_offset() < pre_globals.stub_functions_end,
+        _ => !field.from_scan,
+    })
 }
 
 /// Whether a workspace function takes a `self` receiver: a colon-defined method
@@ -584,12 +708,13 @@ fn name_range_or_fallback(name_start: u32, name_end: u32, start: u32, end: u32) 
 ///
 /// `ws_globals` is the flat list of workspace-scanned globals. `pre_globals`
 /// provides the external `SymbolIndex` mapping. `refs` holds every file's
-/// references. `is_library` tests whether a path is a library.
+/// references. `configs` tells which files are libraries, and which functions XML and
+/// `.toc` files name.
 pub fn find_unused_workspace_functions(
     ws_globals: &[ExternalGlobal],
     pre_globals: &PreResolvedGlobals,
     refs: &WorkspaceReferences,
-    is_library: &dyn Fn(&Path) -> bool,
+    configs: &ProjectConfigs,
 ) -> Vec<UnusedWorkspaceFunction> {
     let mut unused = Vec::new();
 
@@ -614,7 +739,7 @@ pub fn find_unused_workspace_functions(
             continue;
         }
 
-        if is_used_or_excluded(&g.name, source_path, refs, is_library) {
+        if is_used_or_excluded(&g.name, source_path, refs, configs) {
             continue;
         }
 
@@ -628,7 +753,7 @@ pub fn find_unused_workspace_functions(
     }
 
     // Pass 2: method functions (shared helper).
-    unused.extend(find_unused_methods(pre_globals, refs, is_library));
+    unused.extend(find_unused_methods(pre_globals, refs, configs));
 
     unused
 }
@@ -641,7 +766,7 @@ pub fn find_unused_workspace_functions(
 pub fn find_unused_from_pre_globals(
     pre_globals: &PreResolvedGlobals,
     refs: &WorkspaceReferences,
-    is_library: &dyn Fn(&Path) -> bool,
+    configs: &ProjectConfigs,
 ) -> Vec<UnusedWorkspaceFunction> {
     let mut unused = Vec::new();
 
@@ -674,7 +799,7 @@ pub fn find_unused_from_pre_globals(
             None => continue,
         };
 
-        if is_used_or_excluded(name, &loc.path, refs, is_library) {
+        if is_used_or_excluded(name, &loc.path, refs, configs) {
             continue;
         }
 
@@ -689,7 +814,7 @@ pub fn find_unused_from_pre_globals(
     }
 
     // Pass 2: method functions (shared helper).
-    unused.extend(find_unused_methods(pre_globals, refs, is_library));
+    unused.extend(find_unused_methods(pre_globals, refs, configs));
 
     unused
 }

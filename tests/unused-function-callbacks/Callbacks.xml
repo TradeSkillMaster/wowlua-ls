@@ -1,0 +1,26 @@
+<Ui xmlns="http://www.blizzard.com/wow/ui/">
+  <Button name="CallbackFrameTemplate" mixin="CallbackFrameMixin" virtual="true">
+    <!-- <OnHide function="Callbacks_UnusedOnHide"/> -->
+    <KeyValues>
+      <KeyValue key="sort" value="Callbacks_ViaKeyValue" type="global"/>
+      <KeyValue key="filter" value="Panels.ViaKeyValue" type="global"/>
+      <KeyValue key="label" value="Callbacks_UnusedOnHide"/>
+    </KeyValues>
+    <Scripts>
+      <OnDragStop method="OnDragStop"/>
+      <OnDragStart method="OnDragStart"/>
+      <OnClick function="Callbacks_OnClick"/>
+      <PostClick function="Callbacks_PostClick"/>
+      <OnShow>
+        if self.shown &lt; 1 then Callbacks_OnShow(self) end
+        self:GetParent():Expand()
+        self.Collapse(self)
+        local parent = self:GetParent()
+        parent.ViaLocal(parent)
+        self:GetParent().content.ViaField(self)
+        _G.Callbacks_ViaG()
+        Panels["ViaBrackets"]()
+      </OnShow>
+    </Scripts>
+  </Button>
+</Ui>

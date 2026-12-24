@@ -51,6 +51,10 @@ function AceAddonLib:IterateModulesOfAddon(addon) end
 ---@field defaultModuleLibraries string[]
 ---@field enabledState boolean
 ---@field baseName? string
+---@field OnInitialize? fun(self) Called once, when the addon has loaded and its saved variables are available.
+---@field OnEnable? fun(self) Called each time the addon is enabled, first when the player logs in.
+---@field OnDisable? fun(self) Called each time the addon is disabled.
+---@field OnModuleCreated? fun(self, module: any) Called after a module is created on the addon, with the module.
 local AceAddon = {}
 
 ---@generic T: AceModule
@@ -110,9 +114,6 @@ function AceAddon:SetDefaultModuleLibraries(...) end
 --- A module is itself an addon (it inherits the embeddable `AceAddon` prototype:
 --- `Enable`/`Disable`/`GetName`/`NewModule`/…), so the common convention
 --- `---@class MyModule : AceModule` resolves those methods on the module object.
---- Lifecycle callbacks (`OnInitialize`/`OnEnable`/`OnDisable`) are intentionally
---- not declared here so that an addon defining them doesn't trip
---- `duplicate-set-field`.
 ---@class AceModule : AceAddon
 ---@field moduleName string
 local AceModule = {}

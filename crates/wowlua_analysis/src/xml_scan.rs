@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::annotations::{
     AnnotationType, ClassDecl, ExternalGlobal, ExternalGlobalKind, FieldValueKind, OnLoadScripts, Visibility,
 };
+use crate::ast::{AstNode, Identifier};
 use crate::syntax::syntax_kind::SyntaxKind;
 
 /// Result of scanning a single XML file.
@@ -20,8 +21,82 @@ pub struct XmlScanResult {
     /// These should be auto-allowed so their Lua-side declarations don't trip
     /// `create-global` and reads don't trip `undefined-global`.
     pub xml_bound_names: HashSet<String>,
+    /// What the file's script handlers and key bindings call.
+    pub calls: XmlCalls,
     /// Names of the `classes` declared `virtual="true"` (templates, not globals).
     pub templates: HashSet<String>,
+}
+
+/// The functions XML calls, which no Lua file may mention: named by a script
+/// handler's `function=`/`method=` or a `type="global"` KeyValue, or used in the
+/// script written inside a handler or a `<Binding>`. `unused-function` counts them
+/// as references.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XmlCalls {
+    /// Global functions.
+    globals: HashSet<String>,
+    /// Functions reached through a table (`method="OnLoad"`, `Addon.Toggle()`,
+    /// `self:GetParent():Toggle()`), by their own name: which table a frame, a
+    /// script's local or another name for an addon's namespace is isn't known.
+    members: HashSet<String>,
+}
+
+impl XmlCalls {
+    pub fn extend(&mut self, other: XmlCalls) {
+        self.globals.extend(other.globals);
+        self.members.extend(other.members);
+    }
+
+    /// Whether XML uses the global function `name`.
+    pub fn calls_global(&self, name: &str) -> bool {
+        self.globals.contains(name)
+    }
+
+    /// Whether XML uses a table's function `name`.
+    pub fn calls_member(&self, name: &str) -> bool {
+        self.members.contains(name)
+    }
+
+    /// Record a use of the function at `path`.
+    fn record_path(&mut self, mut path: Vec<String>) {
+        let Some(name) = path.pop() else { return };
+        if path.is_empty() || path == ["_G"] {
+            self.globals.insert(name);
+        } else {
+            self.members.insert(name);
+        }
+    }
+
+    /// Record what the script `text` of a handler or binding uses.
+    fn record_script(&mut self, text: &str) {
+        let tree = crate::syntax::parser::parse(text);
+        for node in crate::syntax::SyntaxNode::new_root(&tree).descendants() {
+            match node.kind() {
+                SyntaxKind::MethodCall => {
+                    self.members.extend(node.children_with_tokens().filter_map(|c| match c {
+                        crate::syntax::NodeOrToken::Token(t) if t.kind() == SyntaxKind::Name => Some(t.text().to_string()),
+                        _ => None,
+                    }).last());
+                }
+                SyntaxKind::NameRef | SyntaxKind::DotAccess | SyntaxKind::BracketAccess => {
+                    let mut names = Identifier::cast(node).map(|i| i.names()).unwrap_or_default();
+                    // The member of a call's result, whose own names aren't listed.
+                    if names.len() == 1 && node.kind() != SyntaxKind::NameRef {
+                        self.members.extend(names.pop());
+                    } else {
+                        self.record_path(names);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether an element holds a script: a frame's `<On*>`, `<PreClick>` or
+/// `<PostClick>` handler, or a key binding.
+fn is_script_element(tag_name: &str) -> bool {
+    tag_name.starts_with("On") || matches!(tag_name, "PreClick" | "PostClick" | "Binding")
 }
 
 /// Mutable scanning context threaded through parsing helpers.
@@ -32,6 +107,7 @@ struct ScanContext {
     mixin_augments: Vec<ClassDecl>,
     intrinsics: HashMap<String, String>,
     xml_bound_names: HashSet<String>,
+    calls: XmlCalls,
     templates: HashSet<String>,
 }
 
@@ -220,6 +296,8 @@ struct StackEntry {
     frame: Option<FrameContext>,
     /// An `<OnLoad>` handler element, whose text is the handler's script.
     onload: bool,
+    /// An element whose text is a script ([`is_script_element`]).
+    script: bool,
 }
 
 /// A reader over an XML file's text. A bare `&` is text: reading it as an error
@@ -296,6 +374,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
         mixin_augments: Vec::new(),
         intrinsics: HashMap::default(),
         xml_bound_names: HashSet::default(),
+        calls: XmlCalls::default(),
         templates: HashSet::default(),
     };
     let mut script_depth: usize = 0;
@@ -414,6 +493,7 @@ pub fn scan_xml_content(text: &str, path: &Path) -> XmlScanResult {
         globals: ctx.globals,
         mixin_augments: ctx.mixin_augments,
         xml_bound_names: ctx.xml_bound_names,
+        calls: ctx.calls,
         templates: ctx.templates,
     }
 }
@@ -445,6 +525,9 @@ fn scan_handler_text(text: &str, ctx: &mut ScanContext) {
     if ctx.stack.last().is_some_and(|entry| entry.onload) && text.contains("self") {
         record_onload_script(&mut ctx.stack, text);
     }
+    if ctx.stack.last().is_some_and(|entry| entry.script) && !text.trim().is_empty() {
+        ctx.calls.record_script(text);
+    }
 }
 
 /// Process an opening or self-closing XML tag.
@@ -458,8 +541,18 @@ fn process_open_tag(
 ) {
     // Handle KeyValue elements (always self-closing in practice, but handle both)
     if tag_name == "KeyValue" {
+        if get_attr(e, b"type").as_deref() == Some("global")
+            && let Some(value) = get_attr(e, b"value")
+        {
+            ctx.calls.record_path(value.split('.').map(String::from).collect());
+        }
         handle_key_value(e, &mut ctx.stack, tag_start);
         return;
+    }
+
+    if is_script_element(tag_name) {
+        ctx.calls.globals.extend(get_attr(e, b"function"));
+        ctx.calls.members.extend(get_attr(e, b"method"));
     }
 
     if tag_name == "OnLoad"
@@ -514,6 +607,7 @@ fn process_open_tag(
                 resolved_name: None,
                 frame: None,
                 onload: tag_name == "OnLoad",
+                script: is_script_element(tag_name),
             });
         }
     }
@@ -608,6 +702,7 @@ fn handle_frame_element(
         resolved_name: resolved_name.clone(),
         frame: Some(frame_ctx),
         onload: false,
+        script: false,
     });
 }
 

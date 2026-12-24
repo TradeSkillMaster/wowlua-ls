@@ -1,0 +1,6 @@
+<Bindings>
+  <Binding name="CALLBACKS_TOGGLE" category="ADDONS">
+    Panels.Toggle()
+    CallbacksNamespace.ViaNamespace()
+  </Binding>
+</Bindings>

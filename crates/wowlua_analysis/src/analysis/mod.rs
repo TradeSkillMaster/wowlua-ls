@@ -4001,6 +4001,16 @@ impl Ir {
         names
     }
 
+    /// The names of the fields written to a table: its own and the file's, and those
+    /// of the index's copy of a table the file exports, which other files write.
+    pub fn written_field_names(&self, idx: TableIndex) -> HashSet<String> {
+        let mut names = self.table_field_name_set(idx);
+        if let Some(&copy) = self.exported_tables.get(&idx) {
+            names.extend(self.table_field_name_set(copy));
+        }
+        names
+    }
+
     /// The tables a `keyof` key set reads fields from: the table itself, its
     /// ancestors (`parent_classes`, transitively) and `built_table`s, each once.
     pub fn keyof_source_tables(&self, table_idx: TableIndex) -> Vec<TableIndex> {
