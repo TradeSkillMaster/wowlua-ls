@@ -69,6 +69,8 @@ pub fn run_callee(analysis: &AnalysisResult, diags: &mut Vec<WowDiagnostic>) {
         };
         if !has_nil || !has_func { continue; }
         let suppressed = analysis.ir.and_guarded_call_exprs.contains(&callee)
+            || analysis.ir.assigned_method_callees.get(&callee)
+                .is_some_and(|&rhs| analysis.assigned_non_nil(rhs))
             || analysis.scope_at_offset(call_range.0)
                 .is_some_and(|scope_idx| analysis.nil_guard_at(callee, scope_idx, call_range.0) != NilGuard::Unguarded);
         if suppressed { continue; }

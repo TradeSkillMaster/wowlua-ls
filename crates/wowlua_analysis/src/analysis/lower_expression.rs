@@ -1227,11 +1227,18 @@ impl<'a> Analysis<'a> {
 
         if let Some(method_token) = method_token {
             let r = method_token.text_range();
-            self.ir.push_expr(Expr::FieldAccess {
+            let callee = self.ir.push_expr(Expr::FieldAccess {
                 table: base,
                 field: method_token.text().to_string(),
                 field_range: Some((u32::from(r.start()), u32::from(r.end()))),
-            })
+            });
+            if let Some((sym_idx, mut chain)) = self.ir.extract_field_chain(base) {
+                chain.push(method_token.text().to_string());
+                if let Some(rhs) = self.get_field_assignment_narrow_rhs(sym_idx, &chain, scope_idx) {
+                    self.ir.assigned_method_callees.insert(callee, rhs);
+                }
+            }
+            callee
         } else {
             base
         }

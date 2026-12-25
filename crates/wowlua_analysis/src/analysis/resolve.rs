@@ -4752,6 +4752,7 @@ impl<'a> Analysis<'a> {
                 let inner_ty = self.resolve_expr(inner);
                 return if self.assigned_non_nil(rhs) {
                     apply_strip(inner_ty, ValueType::strip_nil)
+                        .map(|ty| super::declared_over_written(ty, || self.resolve_expr(rhs)))
                 } else {
                     inner_ty
                 };
@@ -4979,7 +4980,11 @@ impl<'a> Analysis<'a> {
                     }
                     _ => false,
                 };
-                Some(if cleared { result.strip_secret() } else { result })
+                let result = if cleared { result.strip_secret() } else { result };
+                Some(match self.ir.assigned_method_callees.get(&expr_id) {
+                    Some(&rhs) => super::declared_over_written(result, || self.resolve_expr(rhs)),
+                    None => result,
+                })
             }
             Expr::VarArgs(ret_index, file_level) => self.resolve_varargs(expr_id, *ret_index, *file_level),
             Expr::BracketIndex { table, key, literal_key } => self.resolve_bracket_index(*table, *key, literal_key.clone()),

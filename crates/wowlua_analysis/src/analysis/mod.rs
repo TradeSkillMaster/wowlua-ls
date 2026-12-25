@@ -886,6 +886,11 @@ pub struct Ir {
     /// Field assignments on these symbols define class fields, not inject foreign
     /// fields — `inject-field` skips them.
     pub class_def_symbols: HashMap<SymbolIndex, TableIndex>,
+    /// Fields declared as ones an instance may leave unset (`---@field f? fun()`)
+    /// whose type a function defined on the class's own table replaced
+    /// (`define_function_field`): a table literal passed for the class needn't have
+    /// them.
+    pub omittable_functions: HashSet<(TableIndex, String)>,
     /// Symbols that are function parameters (from `Function.args`). Used by
     /// `is_open_literal_union_symbol` to restrict open-contract semantics to
     /// `@param` annotations (an open contract: caller can pass unlisted values),
@@ -1009,6 +1014,12 @@ pub struct Ir {
     pub narrowed_fields: HashSet<(TableIndex, String)>,
     pub call_resolutions: HashMap<ExprId, CallResolution>,
     pub and_guarded_call_exprs: HashSet<ExprId>,
+    /// The callee of a method call on a field written before it (`t.f = function() end`
+    /// then `t:f()`) → the value written, which the call runs: `need-check-nil` reads
+    /// whether it may be nil, and a field declared a bare `function` takes its signature.
+    /// Kept beside the callee, not wrapped around it as for a read (`Expr::AssignNarrow`):
+    /// call resolution takes the receiver from the callee's own expression.
+    pub assigned_method_callees: HashMap<ExprId, ExprId>,
     /// Every expression evaluated only under a short-circuit `and` chain's
     /// flavor guard (all exprs lowered for the RHS of `guard and rhs`), mapped
     /// to the effective flavor mask there (intersected across nested chains).
@@ -5584,6 +5595,7 @@ impl<'a> Analysis<'a> {
                 class_def_ranges: HashMap::default(),
                 class_table_by_offset: HashMap::default(),
                 class_def_symbols: HashMap::default(),
+                omittable_functions: HashSet::default(),
                 param_symbols: HashSet::default(),
                 repeated_param_versions: HashMap::default(),
                 inherited_params: HashMap::default(),
@@ -5613,6 +5625,7 @@ impl<'a> Analysis<'a> {
                 narrowed_fields: HashSet::default(),
                 call_resolutions: HashMap::default(),
                 and_guarded_call_exprs: HashSet::default(),
+                assigned_method_callees: HashMap::default(),
                 and_guarded_flavor_exprs: HashMap::default(),
                 and_guarded_flavor_ranges: Vec::new(),
                 secret_context_regions: Vec::new(),
@@ -6600,11 +6613,34 @@ fn actual_field_type_impl(
     None
 }
 
+/// The type a read of a field takes after a write of `written` to it, where `declared`
+/// is what the field's declaration leaves (`Expr::AssignNarrow`): the declaration, but
+/// a bare `function` says nothing of the signature, which the function written gives.
+fn declared_over_written(declared: ValueType, written: impl FnOnce() -> Option<ValueType>) -> ValueType {
+    if !is_bare_function(&declared) {
+        return declared;
+    }
+    written().filter(|ty| matches!(ty, ValueType::Function(Some(_)) | ValueType::FunctionSig(_))).unwrap_or(declared)
+}
+
+/// `function` or `function?`: a declared function of unknown signature.
+fn is_bare_function(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Function(None) => true,
+        ValueType::Union(members) => members.contains(&ValueType::Function(None))
+            && members.iter().all(|m| matches!(m, ValueType::Function(None) | ValueType::Nil)),
+        _ => false,
+    }
+}
+
 pub enum StructuralMismatchDetail {
     Missing { field: String },
     WrongType { field: String, expected: ValueType, actual: ValueType },
 }
 
+/// The fields of class `table_idx`, its parents' included, each with its type and
+/// whether a table literal may leave it out whatever its type (a lateinit field, an
+/// [`Ir::omittable_functions`] one).
 pub fn collect_class_fields_impl(
     ir: &Ir,
     resolved_expr_cache: &[Option<ValueType>],
@@ -6643,8 +6679,16 @@ fn collect_class_fields_inner_impl(
             }
         });
         if let Some(ft) = field_type {
+            // A function the class defines for a field its parent lets go unset.
+            let fills_inherited = || field.annotation_type_raw.is_none()
+                && field.annotation_text.is_none()
+                && matches!(ft, ValueType::Function(_) | ValueType::FunctionSig(_))
+                && result.iter().any(|(n, ty, omittable)| n == name && (*omittable || ty.contains_nil()));
+            let omittable = field.lateinit
+                || ir.omittable_functions.contains(&(table_idx, name.clone()))
+                || fills_inherited();
             result.retain(|(n, _, _)| n != name);
-            result.push((name.clone(), ft, field.lateinit));
+            result.push((name.clone(), ft, omittable));
         }
     }
 }

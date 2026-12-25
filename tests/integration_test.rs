@@ -2691,6 +2691,23 @@ fn annotated_method_field_write_crossfile() {
     });
 }
 
+// A function this file writes to a field declared as one that may be unset
+// (`---@field func? fun()`) leaves the declaration standing, whether the class is
+// this file's or another's.
+#[test]
+fn optional_function_field_writes() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/optional-function-field/test.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/optional-function-field/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/optional-function-field"),
+    });
+}
+
 // Workspace globals written in several files and functions — saved variables reset
 // elsewhere, a value stored from an unannotated parameter, a map the scan sees only
 // the keys of, a mixin global assigned another mixin — and tables built in functions

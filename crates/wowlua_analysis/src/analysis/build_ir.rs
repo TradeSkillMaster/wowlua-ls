@@ -1389,10 +1389,10 @@ impl<'a> Analysis<'a> {
                             description: None,
                             from_scan: false,
                         };
-                        if !table_idx.is_external() {
-                            self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), fi);
-                        } else {
-                            self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
+                        // Defined in a function, it may be on an object whose class is only
+                        // known later (`local self = setmetatable({}, Class)`).
+                        if self.define_function_field(table_idx, &names, scope_idx, fi) || func_id.is_some() {
+                            self.record_function_write(&names, scope_idx, func_def_expr);
                         }
                         let func_r = func.syntax().text_range();
                         let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
@@ -1434,6 +1434,7 @@ impl<'a> Analysis<'a> {
                         bracket_key: false,
                         in_function: func_id.is_some(),
                     });
+                    self.record_function_write(&names, scope_idx, func_def_expr);
                 }
 
                 if let Some(inner_block) = func.block() {
@@ -2153,11 +2154,7 @@ impl<'a> Analysis<'a> {
                     description: None,
                     from_scan: false,
                 };
-                if !table_idx.is_external() {
-                    self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), fi);
-                } else {
-                    self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
-                }
+                self.define_function_field(table_idx, names, scope_idx, fi);
                 let ident_r = ident.syntax().text_range();
                 let func_r = func.syntax().text_range();
                 let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
@@ -2224,6 +2221,104 @@ impl<'a> Analysis<'a> {
                 is_conditional: false,
             });
         }
+    }
+
+    /// Have reads of `names` after `function t.f() end` see the function `value`, as
+    /// after an assignment to the field.
+    fn record_function_write(&mut self, names: &[String], scope_idx: ScopeIndex, value: ExprId) {
+        self.invalidate_and_field_derivations(names, scope_idx);
+        self.ir.field_write_targets.push((scope_idx, names.to_vec()));
+        self.record_field_assignment_narrow_rhs(names, scope_idx, value);
+    }
+
+    /// Whether `path` names a class's own table rather than a value of the class: the
+    /// variable a `---@class` declares, a global of another file (its class is most
+    /// often declared on it), a local bound to either, or a field holding such a table
+    /// (`ns.Widget`) and not declared to hold a value of the class (`---@field child
+    /// Widget`).
+    fn names_class_table(&self, path: &[String], scope_idx: ScopeIndex) -> bool {
+        let mut table = self.ir.find_method_receiver_table(&path[0], scope_idx);
+        let mut declared_field = None;
+        for name in &path[1..] {
+            let Some(idx) = table else { break };
+            if self.ir.get_accessor(idx, name).is_some() {
+                continue;
+            }
+            let Some(field) = self.ir.get_field(idx, name) else { break };
+            declared_field = Some(field.annotation_text.is_some() || field.annotation_type_raw.is_some());
+            table = self.ir.find_written_table(field.expr);
+        }
+        if let Some(declared) = declared_field {
+            return !declared;
+        }
+        let Some(mut sym) = self.get_symbol(&SymbolIdentifier::Name(path[0].clone()), scope_idx) else { return false };
+        for _ in 0..8 {
+            if sym.is_external() {
+                return true;
+            }
+            let SymbolIdentifier::Name(name) = &self.ir.sym(sym).id else { return false };
+            if self.ir.variable_own_class(sym, name).is_some() {
+                return true;
+            }
+            let source = self.ir.sym(sym).versions[self.ir.version_for_scope(sym, scope_idx)].type_source;
+            match source.map(|e| self.ir.expr(e)) {
+                Some(Expr::SymbolRef(bound, _)) if *bound != sym => sym = *bound,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Put `fi`, a function this file defines on a field (`function t.f() end`,
+    /// `t.f = function() end`; `names` its path), on `table_idx`. The function stands
+    /// for the type the field declares, except where that lets the field go unset
+    /// (`---@field f? fun()`, `---@field f fun()!`): one object given a function says
+    /// nothing of the others, so reads keep the declared type, the function the value
+    /// its hover, signature and definition show. Defined on the class's own table, which every
+    /// instance reads it from, the function does replace the type, but a table literal
+    /// still may leave it out (`Ir::omittable_functions`).
+    /// Returns whether the declaration was kept.
+    fn define_function_field(&mut self, table_idx: TableIndex, names: &[String], scope_idx: ScopeIndex, mut fi: FieldInfo) -> bool {
+        let field_name = &names[names.len() - 1];
+        let declared = self.ir.get_field(table_idx, field_name)
+            .filter(|f| !f.scan_inferred()
+                && f.annotation.as_ref().is_some_and(|ann| f.lateinit || ann.contains_nil()))
+            .cloned();
+        let mut kept = false;
+        if let Some(declared) = declared {
+            if self.names_class_table(&names[..names.len() - 1], scope_idx) {
+                self.ir.omittable_functions.insert((table_idx, field_name.clone()));
+            } else {
+                kept = true;
+                // The file's other writes, where they are this table's own.
+                let own = if table_idx.is_external() {
+                    self.ir.overlay_fields.get(&table_idx).is_some_and(|fields| fields.contains_key(field_name))
+                } else {
+                    self.ir.tables[table_idx.val()].fields.contains_key(field_name)
+                };
+                if own {
+                    fi.extra_exprs = declared.extra_exprs;
+                    if matches!(self.ir.expr(declared.expr), Expr::FunctionDef(_)) {
+                        fi.extra_exprs.push(declared.expr);
+                    }
+                }
+                if fi.visibility == Visibility::Public {
+                    fi.visibility = declared.visibility;
+                }
+                fi.annotation = declared.annotation;
+                fi.annotation_text = declared.annotation_text;
+                fi.annotation_type_raw = declared.annotation_type_raw;
+                fi.lateinit = declared.lateinit;
+                fi.description = declared.description;
+                fi.from_scan = declared.from_scan;
+            }
+        }
+        if table_idx.is_external() {
+            self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
+        } else {
+            self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), fi);
+        }
+        kept
     }
 
     /// Lower a value expression assigned to a field (`t.x = expr`): applies inline

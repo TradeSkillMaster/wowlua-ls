@@ -373,7 +373,11 @@ fn resolve_expr_type_uncleared(
                 return Some(bound.clone());
             }
             let table_type = resolve_expr_type_impl(ir, resolved_expr_cache, *table, visited, depth + 1)?;
-            resolve_field_type_of(ir, resolved_expr_cache, table_type, field, visited, depth)
+            let ty = resolve_field_type_of(ir, resolved_expr_cache, table_type, field, visited, depth)?;
+            Some(match ir.assigned_method_callees.get(&expr_id) {
+                Some(&rhs) => crate::analysis::declared_over_written(ty, || resolve_expr_type_impl(ir, resolved_expr_cache, rhs, visited, depth + 1)),
+                None => ty,
+            })
         }
         Expr::FunctionCall { func, ret_index, .. } => {
             let func = *func;
@@ -471,7 +475,9 @@ fn resolve_expr_type_uncleared(
             if assigned_non_nil(ir, resolved_expr_cache, rhs, visited, depth + 1) {
                 match inner_ty.map(|vt| vt.strip_nil()) {
                     Some(ValueType::Union(ref members)) if members.is_empty() => None,
-                    other => other,
+                    other => other.map(|ty| crate::analysis::declared_over_written(ty, || {
+                        resolve_expr_type_impl(ir, resolved_expr_cache, rhs, &mut visited.clone(), depth + 1)
+                    })),
                 }
             } else {
                 inner_ty
@@ -1159,6 +1165,11 @@ impl AnalysisResult {
     pub fn resolve_expr_type(&self, expr_id: ExprId) -> Option<ValueType> {
         let mut visited = HashSet::default();
         resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut visited, 0)
+    }
+
+    /// Whether the value `rhs`, written to a field, is non-nil on every path.
+    pub(crate) fn assigned_non_nil(&self, rhs: ExprId) -> bool {
+        assigned_non_nil(&self.ir, &self.resolved_expr_cache, rhs, &mut HashSet::default(), 0)
     }
 
     /// The type a read of `field` of a value of type `table_type` has.
