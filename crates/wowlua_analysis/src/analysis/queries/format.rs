@@ -855,7 +855,10 @@ impl AnalysisResult {
     /// (`Ir::listed_field_type`), else as [`Self::format_field_type`] does.
     pub(super) fn format_listed_field_type(&self, table: TableIndex, name: &str, field_info: &FieldInfo, depth: usize) -> String {
         match self.ir.listed_field_type(table, name) {
-            Some(ty) => self.format_type_depth(&ty, depth + 1),
+            Some(ty) => {
+                let base = self.format_type_depth(&ty, depth + 1);
+                if field_info.lateinit { format!("{base}!") } else { base }
+            }
             None => {
                 // A copy of a field of another file's table (a parent class's field a
                 // class imported) lists as a read of it sees it: this file's overlay of

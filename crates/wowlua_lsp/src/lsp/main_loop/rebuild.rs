@@ -135,6 +135,7 @@ pub(super) fn class_semantic_eq(x: &ClassDecl, y: &ClassDecl) -> bool {
         && x.constructor_methods == y.constructor_methods
         && x.constraint_type_arg_subs == y.constraint_type_arg_subs
         && x.field_built_names == y.field_built_names
+        && x.built == y.built
         && x.is_enum == y.is_enum
         && x.is_key_enum == y.is_key_enum
         && x.correlated_groups == y.correlated_groups

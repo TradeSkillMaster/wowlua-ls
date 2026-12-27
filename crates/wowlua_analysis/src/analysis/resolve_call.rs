@@ -1,7 +1,8 @@
 use crate::collections::{HashMap, HashSet};
 
 use crate::types::*;
-use super::Analysis;
+use super::{Analysis, PartlyBuilt};
+use super::deferred::class_field_scan_typed;
 use super::NarrowTarget;
 use super::indexed_access::{KeyedSlot, is_keyof_generic, key_for_slot, keyed_return_arity};
 use crate::pre_globals::annotation_type_references_type_params;
@@ -1814,11 +1815,14 @@ impl<'a> Analysis<'a> {
             return Some(memo);
         }
         let partly_built = match self.table(recv_idx).built_table {
-            Some(built) => self.partly_built.contains(&built),
+            Some(built) => self.partly_built.get(&built).copied(),
             // A function of the class called on it (`Schema.New("Row")`) starts one.
-            None => self.partly_built.contains(&recv_idx)
-                || matches!(self.expr(expr_id), Expr::FunctionCall { is_method_call: true, .. }) && !self.builder_starts_here(receiver, recv_idx),
-        } || adds_unnamed;
+            None => self.partly_built.get(&recv_idx).copied()
+                .or_else(|| (matches!(self.expr(expr_id), Expr::FunctionCall { is_method_call: true, .. }) && !self.builder_starts_here(receiver, recv_idx)).then(PartlyBuilt::default)),
+        };
+        // A type named from such a builder has a base the file doesn't show.
+        let partly_built = partly_built.map(|partly| PartlyBuilt { unknown_base: partly.unknown_base || class_name.is_some() && !partly.unnamed_field, ..partly });
+        let partly_built = if adds_unnamed { Some(PartlyBuilt { unnamed_field: true, ..partly_built.unwrap_or_default() }) } else { partly_built };
         let new_idx = if let Some((name, ty, lateinit)) = field {
             // The memo keeps the field's type, so a generic with no type yet is `any`.
             let mut subs = generic_subs.clone();
@@ -1834,8 +1838,8 @@ impl<'a> Analysis<'a> {
         } else {
             self.copy_builder(recv_idx)
         };
-        if partly_built && new_idx != recv_idx {
-            self.partly_built.insert(self.table(new_idx).built_table.unwrap_or(new_idx));
+        if let Some(partly) = partly_built && new_idx != recv_idx {
+            self.partly_built.insert(self.table(new_idx).built_table.unwrap_or(new_idx), partly);
         }
         self.builder_call_memo.insert(expr_id, new_idx);
         Some(new_idx)
@@ -2009,8 +2013,8 @@ impl<'a> Analysis<'a> {
         }
         let row_idx = TableIndex(self.ir.tables.len());
         self.ir.tables.push(row);
-        if built.iter().any(|b| self.partly_built.contains(b)) {
-            self.partly_built.insert(row_idx);
+        if let Some(partly) = built.iter().filter_map(|b| self.partly_built.get(b).copied()).reduce(|a, b| a | b) {
+            self.partly_built.insert(row_idx, partly);
         }
         self.built_from.insert(row_idx, built.clone());
         let merged = TableInfo { built_table: Some(row_idx), ..self.table(builder).clone() };
@@ -2049,7 +2053,7 @@ impl<'a> Analysis<'a> {
         let named = self.table(built).class_name.is_some() && self.table(built).class_name != builder.class_name;
         let ty = ValueType::Table(Some(if named { built } else { self.nameless_built_type(built) }));
         // Other fields may be there too: any key goes.
-        if self.partly_built.contains(&built) {
+        if self.partly_built.contains_key(&built) {
             return ValueType::Intersection(vec![ty, ValueType::Table(None)]);
         }
         ty
@@ -4214,8 +4218,11 @@ impl<'a> Analysis<'a> {
             (class_name.clone(), Vec::new())
         };
 
-        let has_overlay = built_fields.get(field_name)
-            .is_some_and(|f| f.annotation_type_raw.is_some());
+        // A `@class` overlay's `@field` wins over the builder's type, but not the copy it
+        // has of a field the workspace scan only registered for this chain.
+        let has_overlay = built_fields.get(field_name).is_some_and(|f| f.annotation_type_raw.is_some()
+            && !(f.expr.is_external() && built_class_name.as_ref()
+                .is_some_and(|class| class_field_scan_typed(f, &self.ir.ext, class, field_name))));
         if !has_overlay {
             let dummy_expr = self.ir.push_expr(Expr::Literal(field_type.clone()));
             built_fields.insert(field_name.to_string(), crate::types::FieldInfo {
@@ -4336,7 +4343,14 @@ impl<'a> Analysis<'a> {
                 }
                 overlay_correlated = self.ir.tables[overlay_idx.val()].correlated_groups.clone();
                 overlay_has_source_fields = self.ir.tables[overlay_idx.val()].has_source_fields;
-            }
+            } else if let Some(&overlay_idx) = self.ir.ext.classes.get(class_name)
+                && let Some(declared) = self.ir.ext.declared_class_fields.get(class_name) {
+                    // A `@class` overlay another file declares: the author's `@field`s. The
+                    // class holds what the scan found of the chain too.
+                    let overlay = self.ir.ext.table(overlay_idx);
+                    built_fields.extend(overlay.fields.iter().filter(|(field, _)| declared.contains(*field)).map(|(field, fi)| (field.clone(), fi.clone())));
+                    overlay_correlated = overlay.correlated_groups.clone();
+                }
 
         let new_built_idx = TableIndex(self.ir.tables.len());
         self.ir.tables.push(TableInfo {

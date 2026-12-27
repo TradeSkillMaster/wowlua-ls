@@ -1213,6 +1213,8 @@ pub struct Ir {
     /// The deferred slot fields (by the table read and the field's coarse expr)
     /// `ensure_slot_overlay` has consulted, so each is harvested once.
     pub slot_fields_checked: HashSet<(TableIndex, ExprId)>,
+    /// The fields `ensure_built_field_overlay` has looked for, by the class's table.
+    pub built_fields_checked: HashSet<(TableIndex, String)>,
     /// The fields (likewise) the call-field or table-field harvest typed, which
     /// the slot harvest leaves to them.
     pub harvest_refined_fields: HashSet<(TableIndex, ExprId)>,
@@ -5052,6 +5054,25 @@ pub struct AnalysisResult {
     /// (both local and external). Built on first access by `direct_subclasses()`
     /// and reused across diagnostic passes within the same `run_all` invocation.
     pub direct_subclasses_cache: OnceLock<HashMap<TableIndex, Vec<TableIndex>>>,
+    /// See `Analysis::partly_built`.
+    partly_built: HashMap<TableIndex, PartlyBuilt>,
+}
+
+/// What a file doesn't show of a type it builds (`Analysis::partly_built`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PartlyBuilt {
+    /// It has a field whose name isn't written out.
+    pub unnamed_field: bool,
+    /// It was named from a builder the file doesn't show the start of
+    /// (`shared:Extend("Row")`).
+    pub unknown_base: bool,
+}
+
+impl std::ops::BitOr for PartlyBuilt {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self { unnamed_field: self.unnamed_field || other.unnamed_field, unknown_base: self.unknown_base || other.unknown_base }
+    }
 }
 
 /// Whether a resolved type counts as unknown: no type, `any`, or `any?` (which
@@ -5407,7 +5428,7 @@ pub struct Analysis<'a> {
     /// may have added to before what the file shows (`Analysis::builder_starts_here`), or
     /// given a field whose name isn't written out. A builder with no built table yet is
     /// here itself.
-    partly_built: HashSet<TableIndex>,
+    partly_built: HashMap<TableIndex, PartlyBuilt>,
     /// The builder with the fields of all of several (`Analysis::merge_builders`), by
     /// their built tables.
     merged_builders: HashMap<Vec<TableIndex>, TableIndex>,
@@ -5852,6 +5873,7 @@ impl<'a> Analysis<'a> {
                 scan_field_takeovers: HashMap::default(),
                 table_fields_checked: HashSet::default(),
                 slot_fields_checked: HashSet::default(),
+                built_fields_checked: HashSet::default(),
                 harvest_refined_fields: HashSet::default(),
                 carried_fields: HashSet::default(),
                 class_peers: HashMap::default(),
@@ -5879,7 +5901,7 @@ impl<'a> Analysis<'a> {
             projection_deferred: false,
             builder_call_memo: HashMap::default(),
             built_from: HashMap::default(),
-            partly_built: HashSet::default(),
+            partly_built: HashMap::default(),
             merged_builders: HashMap::default(),
             nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
@@ -6151,6 +6173,7 @@ impl<'a> Analysis<'a> {
             method_decl_subs: self.method_decl_subs,
             referenced_symbols: self.referenced_symbols,
             inherited_constructors: self.inherited_constructors,
+            partly_built: self.partly_built,
             function_owner_class: self.function_owner_class,
             allowed_read_globals: self.allowed_read_globals,
             allowed_write_globals: self.allowed_write_globals,

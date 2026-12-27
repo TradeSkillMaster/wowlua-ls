@@ -2021,6 +2021,7 @@ impl<'a> BuildOnStubsContext<'a> {
             deferred_field_type_args,
             deferred_field_type_args_by_path,
             deferred_class_field_paths,
+            built_types: ws_classes.iter().filter(|class| class.built).map(|class| class.name.clone()).collect(),
             inferred_ctor_entries,
             deferred_table_fields,
             deferred_slot_fields,

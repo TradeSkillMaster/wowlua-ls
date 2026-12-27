@@ -5456,6 +5456,9 @@ impl<'a> Analysis<'a> {
         {
             fetched = fetch(&self.ir);
         }
+        if fetched.is_none() && self.ir.ensure_built_field_overlay(idx, field) {
+            fetched = fetch(&self.ir);
+        }
         // A slot is what every write gives it; a call field's harvest of its calls
         // types one the slot's doesn't, and stands for the slot in a harvest
         // analysis, which reads no more of the slot's writers.

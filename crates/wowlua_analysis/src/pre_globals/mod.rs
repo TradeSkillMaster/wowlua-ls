@@ -542,6 +542,12 @@ pub struct PreResolvedGlobals {
     /// than harvested from a single first-seen file. Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub deferred_class_field_paths: HashMap<String, Vec<PathBuf>>,
+    /// The workspace classes builder chains name and fill (`ClassDecl::built`). A field
+    /// one of them lacks may be one the scan couldn't follow the chain to, which the
+    /// class harvest knows (`Ir::ensure_built_field_overlay`). Runtime only —
+    /// `#[serde(skip)]`.
+    #[serde(skip)]
+    pub built_types: HashSet<String>,
     /// The fields of each workspace `@class` a constructor of it typed from the
     /// entry's value alone (`ClassDecl::inferred_ctor_entries`): a scan inference
     /// the class harvest replaces (`deferred::class_field_scan_typed`). Runtime only
@@ -3775,6 +3781,7 @@ impl BuildContext {
             deferred_field_type_args: HashMap::default(),
             deferred_field_type_args_by_path: HashMap::default(),
             deferred_class_field_paths: HashMap::default(),
+            built_types: HashSet::default(),
             inferred_ctor_entries: HashMap::default(),
             deferred_table_fields: HashMap::default(),
             deferred_slot_fields: HashMap::default(),
@@ -4339,6 +4346,7 @@ impl PreResolvedGlobals {
             deferred_field_type_args: HashMap::default(),
             deferred_field_type_args_by_path: HashMap::default(),
             deferred_class_field_paths: HashMap::default(),
+            built_types: HashSet::default(),
             inferred_ctor_entries: HashMap::default(),
             deferred_table_fields: HashMap::default(),
             deferred_slot_fields: HashMap::default(),
@@ -6196,6 +6204,7 @@ mod tests {
             generics: Vec::new(),
             constructor_methods: Vec::new(),
             constraint_type_arg_subs: Vec::new(),
+            built: false,
             field_built_names: crate::collections::HashMap::default(),
             is_enum: false,
             is_key_enum: false,

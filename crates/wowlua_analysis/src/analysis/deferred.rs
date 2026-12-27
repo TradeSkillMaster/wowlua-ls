@@ -362,6 +362,8 @@ pub struct ClassField {
     /// keys, when there are such: what each of several files writing it reads it as,
     /// as through its own table of the class (`Ir::slot_union_exprs`).
     written: Option<ValueType>,
+    /// Nil only until it is set (`T!`).
+    lateinit: bool,
 }
 
 impl ClassField {
@@ -1118,6 +1120,52 @@ impl Ir {
         precise.annotation = Some(ty);
         self.overlay_fields.entry(owner_idx).or_default().insert(field_name.to_string(), precise);
         true
+    }
+
+    /// Ensure a read of `field_name` through `table_idx`, which has no such field, finds
+    /// it when builder chains of other files fill the class it is of, or one it inherits
+    /// (`PreResolvedGlobals::built_types`), and give it that field: the workspace scan
+    /// registers the ones it can follow the chains to, the files' analyses know all. Any
+    /// field of a type its own file can't show all of is `any` ([`built_field_type`]). Each field is
+    /// consulted once per analysis; returns whether it was found.
+    pub fn ensure_built_field_overlay(&mut self, table_idx: TableIndex, field_name: &str) -> bool {
+        if self.ext.built_types.is_empty() {
+            return false;
+        }
+        let ext = Arc::clone(&self.ext);
+        let owners: Vec<TableIndex> = std::iter::once(table_idx)
+            .chain(self.table(table_idx).parent_classes.iter().copied())
+            .filter_map(|idx| if idx.is_external() { Some(idx) } else { self.class_tables.get(&idx).copied() })
+            .collect();
+        for owner in owners {
+            let Some(class) = ext.try_table(owner).and_then(|t| t.class_name.as_ref()).filter(|class| ext.built_types.contains(*class)) else { continue };
+            let Some(paths) = ext.deferred_class_field_paths.get(class) else { continue };
+            // A file building the type has its own tables of it.
+            if self.file_path.as_ref().is_some_and(|path| paths.contains(path))
+                || !self.built_fields_checked.insert((owner, field_name.to_string()))
+            {
+                continue;
+            }
+            self.deferred_dep_files.extend(paths.iter().cloned());
+            let Some((ty, lateinit)) = built_field_type(&ext, class, field_name) else { continue };
+            let expr = ExprId(self.exprs.len());
+            self.exprs.push(Expr::Literal(ty.clone()));
+            self.overlay_fields.entry(owner).or_default().insert(field_name.to_string(), crate::types::FieldInfo {
+                expr,
+                extra_exprs: Vec::new(),
+                visibility: crate::annotations::Visibility::Public,
+                annotation: Some(ty),
+                annotation_text: None,
+                annotation_type_raw: None,
+                lateinit,
+                def_range: None,
+                flavor_guard: 0,
+                description: None,
+                from_scan: false,
+            });
+            return true;
+        }
+        false
     }
 
     /// Give every copy of a harvested `@class` field on this file's tables of the
@@ -2230,6 +2278,25 @@ pub fn resolve_deferred_class_field_type(
     read_class(ext, class_name, field_name, |fields| fields.get(field_name)?.ty.clone())
 }
 
+/// The entries of a class's harvested fields saying what a file building it doesn't show
+/// of it ([`PartlyBuilt`](crate::analysis::PartlyBuilt)). No field's names.
+const UNNAMED_FIELD: &str = "\0unnamed";
+const UNKNOWN_BASE: &str = "\0base";
+
+/// The type of the field `field_name` a builder chain gives the workspace class
+/// `class_name`, which the scan didn't register, and whether it is `T!`. `any` for any
+/// name where a file gives it fields whose names aren't written out, or builds it on a base
+/// neither it nor the scan knows.
+fn built_field_type(ext: &Arc<PreResolvedGlobals>, class_name: &str, field_name: &str) -> Option<(ValueType, bool)> {
+    read_class(ext, class_name, field_name, |fields| fields.get(field_name).map(|field| (field.ty.clone().unwrap_or(ValueType::Any), field.lateinit)))
+        .or_else(|| {
+            let says = |entry: &str| read_class(ext, class_name, entry, |fields| fields.get(entry).map(|_| ())).is_some();
+            let base_known = || ext.classes.get(class_name).is_some_and(|&idx| ext.table(idx).parent_classes.iter()
+                .any(|&parent| ext.table(parent).class_name.as_ref().is_some_and(|parent| ext.built_types.contains(parent))));
+            (says(UNNAMED_FIELD) || says(UNKNOWN_BASE) && !base_known()).then_some((ValueType::Any, false))
+        })
+}
+
 /// [`resolve_deferred_class_field_type`], as `reader` reads it: one of several files
 /// writing the field, the union of the writes ([`ClassField::written`]).
 fn resolve_deferred_class_field_type_in(
@@ -2816,7 +2883,7 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                         (ty, carried)
                     }
                 };
-                ClassField { ty, writers: Vec::new(), writer: Some((*only_path).clone()), carried, written: None }
+                ClassField { ty, writers: Vec::new(), writer: Some((*only_path).clone()), carried, written: None, lateinit: all.lateinit }
             }
             _ => {
                 // In file order, as one accumulation over the files adds their writes;
@@ -2862,7 +2929,7 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                     .map(|(path, f)| ((*path).clone(), contribution(f)))
                     .collect();
                 writers.sort_by(|a, b| a.0.cmp(&b.0));
-                ClassField { ty: contribution(&all), writers, ..ClassField::default() }
+                ClassField { ty: contribution(&all), writers, lateinit: all.lateinit, ..ClassField::default() }
             }
         };
         // A record files write elements into under run-time keys holds those too. (A map
@@ -3803,6 +3870,37 @@ fn accumulate_class_fields_in_file(
                 }
             } else {
                 entry.unresolved = true;
+            }
+        }
+    }
+
+    // The fields the file's builder chains give the classes they name (`@built-name`)
+    // whose types the calls' arguments give (`AddMapped("num", GetMap())`), which the
+    // scan only registers, and those it couldn't follow a chain to. A chain's calls each
+    // build a table, holding the fields of the calls before it.
+    let mut built_fields: HashSet<ExprId> = HashSet::default();
+    for (_, builder) in ir.local_tables() {
+        let Some(built) = builder.built_table.map(|idx| ir.table(idx)) else { continue };
+        let Some(class) = built.class_name.as_ref() else { continue };
+        if let Some(partly) = builder.built_table.and_then(|idx| result.partly_built.get(&idx)).filter(|_| ext.built_types.contains(class)) {
+            for (_, entry) in [(partly.unnamed_field, UNNAMED_FIELD), (partly.unknown_base, UNKNOWN_BASE)].into_iter().filter(|(holds, _)| *holds) {
+                acc.entry((class.clone(), entry.to_string())).or_default().written = true;
+            }
+        }
+        let Some(scanned) = ext.deferred_class_field_paths.get(class)
+            .filter(|paths| paths.iter().any(|p| p == path))
+            .and_then(|_| ext.classes.get(class)).map(|&idx| ext.table(idx)) else { continue };
+        for (field, fi) in &built.fields {
+            let Some(ty) = &fi.annotation else { continue };
+            if !scanned.fields.get(field).is_none_or(|fi| class_field_scan_typed(fi, ext, class, field)) || !built_fields.insert(fi.expr) {
+                continue;
+            }
+            let entry = acc.entry((class.clone(), field.clone())).or_default();
+            entry.written = true;
+            entry.lateinit |= fi.lateinit;
+            let lifted = lift_local_type_to_ext_with(ty, ir, ext, result, path, &globals);
+            if !entry.tys.contains(&lifted) {
+                entry.tys.push(lifted);
             }
         }
     }

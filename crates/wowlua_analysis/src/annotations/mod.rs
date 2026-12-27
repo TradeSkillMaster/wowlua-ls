@@ -544,6 +544,9 @@ pub struct ClassDecl {
     /// E.g. for `@generic T: Class<P>` with P=Animal → [("Class", ["Animal"])]
     pub constructor_methods: Vec<String>,
     pub constraint_type_arg_subs: Vec<(String, Vec<String>)>,
+    /// A builder chain names the class (`@built-name`) and fills it: the scan has the
+    /// fields it can follow, the engine all of them (`PreResolvedGlobals::built_types`).
+    pub built: bool,
     /// Maps class field name → @built-name class name for class-level static fields.
     /// Used during inheritance to substitute parent built types with child overrides.
     /// E.g. Element: {"_STATE_SCHEMA": "ElementState"}, BaseFrame: {"_STATE_SCHEMA": "BaseFrameState"}
@@ -736,6 +739,7 @@ impl ClassDecl {
             generics: Vec::new(),
             constructor_methods: Vec::new(),
             constraint_type_arg_subs: Vec::new(),
+            built: false,
             field_built_names: HashMap::default(),
             is_enum: false,
             is_key_enum: false,
@@ -1864,7 +1868,7 @@ fn flush_group(
         let is_enum = block.is_enum || class_name.starts_with("Enum.");
         let is_key_enum = block.is_key_enum;
         let declared_field_names: HashSet<String> = block.fields.iter().map(|(name, _, _)| name.clone()).collect();
-        result.classes.push(ClassDecl { name: class_name, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default() });
+        result.classes.push(ClassDecl { name: class_name, built: false, type_params: block.class_type_params, type_param_constraints: block.class_type_param_constraints, parents: block.class_parents, fields: block.fields, accessors: block.accessors, overloads, generics: block.generics, constructor_methods: block.constructor_methods, constraint_type_arg_subs: Vec::new(), field_built_names: HashMap::default(), is_enum, is_key_enum, correlated_groups: block.correlated_groups, def_range: class_range, def_path: None, field_ranges, field_paths: HashMap::default(), see: block.see.clone(), declared_field_names, field_literals: HashMap::default(), field_descriptions: block.field_descriptions, doc: block.doc.clone(), bare_inferred_field_names: HashSet::default(), typed_ctor_entries: HashSet::default(), ctor_function_entries: HashSet::default(), untyped_ctor_entries: HashSet::default(), inferred_ctor_entries: HashSet::default(), inferred_field_types: Default::default(), deferred_field_call_ranges: HashMap::default(), enum_call: None, secret_when: block.secret.when.iter().map(|p| p.name.clone()).collect(), onload: Default::default() });
     }
     if let Some((name, typ)) = block.alias {
         let typ = if block.alias_continuations.is_empty() {
@@ -2656,7 +2660,7 @@ pub use scan_globals::scan_created_globals;
 pub use scan_defclass::scan_defclass_calls;
 pub use scan_defclass::{DefclassContext, scan_defclass_calls_with_context};
 pub use scan_built_name::scan_built_name_calls;
-pub use scan_built_name::{BuiltNameContext, scan_built_name_calls_with_context};
+pub use scan_built_name::{BuiltNameContext, build_built_name_map, scan_built_name_calls_with_context};
 pub use scan_callback::{scan_callback_registries, build_generates_events_methods, build_generates_events_methods_iter};
 pub use scan_index::{StubScanIndex, ScanDecls, ClassView, Referrers, read_by_scans, reverse_dependencies};
 

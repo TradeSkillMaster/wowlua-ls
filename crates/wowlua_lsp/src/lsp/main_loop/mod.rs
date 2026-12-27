@@ -3090,9 +3090,23 @@ mod tests {
         );
         wrapper.returns = vec![AnnotationType::Simple("SchemaClass".to_string())];
 
+        // A builder on a table in another (`Lib.Rows = {}`, of class `RowSchema`), and a
+        // wrapper returning it.
+        let nested = |name: &str| ExternalGlobalKind::Method(vec!["Rows".to_string()], name.to_string(), false);
+        let mut define = make_global("Lib", nested("Define"));
+        define.built_name = Some(1);
+        define.returns = vec![AnnotationType::Simple("RowSchema".to_string())];
+        let mut add = make_global("Lib", nested("AddText"));
+        add.builds_field = Some((1, AnnotationType::Simple("string".to_string())));
+        let mut make_rows = make_global("MakeRows", ExternalGlobalKind::Function);
+        make_rows.returns = vec![AnnotationType::Simple("RowSchema".to_string())];
+
         let mut ws = WorkspaceState::for_test(None);
-        ws.stub_scan = StubScanIndex::new(&[init_method, wrapper], &[]);
+        ws.stub_scan = StubScanIndex::new(&[init_method, wrapper, define, add, make_rows], &[]);
         ws.rebuild_caches();
+        for name in ["Define", "MakeRows"] {
+            assert!(ws.cached_built_name_func_names.contains(&name.to_string()), "{name}: {:?}", ws.cached_built_name_func_names);
+        }
 
         // Must include both the direct method name AND the wrapper function name
         assert!(
@@ -5404,6 +5418,63 @@ end
         open_text(&mut documents, &mut ws, &writer_uri, &saved.replace("= 1", "= \"one\""));
         assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
         assert_eq!(first(&ws).as_deref(), Some("(local) first: string"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Other files follow edits to a builder chain written in a function: one added or
+    /// removed there, and a change to the argument a field's type comes from, which the
+    /// workspace scan doesn't see.
+    #[test]
+    fn built_type_follows_chain_edits() {
+        let dir = std::env::temp_dir().join(format!("wowlua_built_type_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = "---@class Schema\nSchema = {}\n\n---@param name string\n---@built-name 1\n---@return Schema\nfunction Schema.New(name) return Schema end\n\n\
+            ---@class Map<V>\nMap = {}\n\n---@generic V\n---@param name string\n---@param map Map<V>\n---@builds-field 1 V\n---@return self\nfunction Schema:AddMapped(name, map) return self end\n\n\
+            ---@return built\nfunction Schema:Commit() return {} end\n\n\
+            ---@return Map<number>\nfunction Numbers() return Map end\n\n---@return Map<string>\nfunction Strings() return Map end\n";
+        let empty = "local private = {}\nfunction private.Load()\nend\n";
+        let built = "local private = {}\nfunction private.Load()\n    private.row = Schema.New(\"EditedRow\"):AddMapped(\"value\", Numbers()):Commit()\nend\n";
+        let reader_text = "---@type EditedRow\nlocal row\nlocal value = row.value\n";
+        std::fs::write(dir.join("lib.lua"), lib).unwrap();
+        std::fs::write(dir.join("defs.lua"), empty).unwrap();
+        std::fs::write(dir.join("reader.lua"), reader_text).unwrap();
+        let mut ws = WorkspaceState::for_test(Some(dir.clone()));
+        let mut documents: HashMap<String, Document> = HashMap::default();
+        rescan_workspace_from_disk(&mut documents, &mut ws);
+        let defs_uri = abs_path_to_uri(&dir.join("defs.lua")).unwrap();
+        let reader_uri = abs_path_to_uri(&dir.join("reader.lua")).unwrap();
+        let value = |ws: &WorkspaceState| {
+            let tree = parse_lua(reader_text);
+            let result = analyze_lua_parsed(&reader_uri, &ws.pre_globals, &ws.configs, &tree);
+            let offset = reader_text.find("local value").unwrap() + "local ".len();
+            result.hover_at(&tree, offset as u32).map(|h| h.type_str)
+        };
+
+        open_text(&mut documents, &mut ws, &reader_uri, reader_text);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: ?"));
+
+        open_text(&mut documents, &mut ws, &defs_uri, built);
+        assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
+        open_text(&mut documents, &mut ws, &reader_uri, reader_text);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: number"));
+
+        open_text(&mut documents, &mut ws, &defs_uri, &built.replace("Numbers", "Strings"));
+        assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: string"));
+
+        // A field added through a local the scan doesn't follow, which rebuilds nothing.
+        let copied = "function Load()\n    local first = Schema.New(\"EditedRow\")\n    local copy = first\n    copy = copy:AddMapped(\"other\", Numbers())\nend\n";
+        open_text(&mut documents, &mut ws, &defs_uri, copied);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: ?"));
+        open_text(&mut documents, &mut ws, &reader_uri, reader_text);
+        open_text(&mut documents, &mut ws, &defs_uri, &copied.replace("other", "value"));
+        assert!(documents[&reader_uri.to_string()].dirty, "the open reader is re-analyzed");
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: number"));
+
+        open_text(&mut documents, &mut ws, &defs_uri, empty);
+        assert_eq!(value(&ws).as_deref(), Some("(local) value: ?"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

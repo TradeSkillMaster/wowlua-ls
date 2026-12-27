@@ -147,6 +147,7 @@ pub(super) fn merge_defclass_into_overlays(
                         existing.constraint_type_arg_subs.push(sub.clone());
                     }
                 }
+                existing.built |= decl.built;
                 for (k, v) in &decl.field_built_names {
                     existing.field_built_names.entry(k.clone()).or_insert_with(|| v.clone());
                 }
@@ -254,9 +255,14 @@ impl WorkspaceState {
             }
         };
         let mut defclass_names: HashSet<String> = crate::collections::HashSet::default();
-        let mut built_name_names: HashSet<String> = crate::collections::HashSet::default();
-        // Track class names whose methods have @built-name, so we can find wrapper functions.
-        let mut class_with_built_name_method: HashSet<String> = crate::collections::HashSet::default();
+        // The functions the scan starts a chain at, wrappers returning a builder included.
+        let built_name_names: HashSet<String> = if needs_built_name {
+            crate::annotations::build_built_name_map(&decls).into_keys()
+                .map(|path| path.rsplit('.').next().map(str::to_string).unwrap_or(path))
+                .collect()
+        } else {
+            HashSet::default()
+        };
         // `@generates-events` rides the defclass scan; its method leaf names go into
         // the defclass func-name set (for the rebuild text-contains gate) and force
         // `cached_needs_defclass` so the scan runs.
@@ -269,28 +275,6 @@ impl WorkspaceState {
                 has_generates_events = true;
                 if let Some(leaf) = leaf_name(g) {
                     defclass_names.insert(leaf);
-                }
-            }
-            if g.built_name.is_some() {
-                if matches!(&g.kind, ExternalGlobalKind::Method(_, _, _)) {
-                    class_with_built_name_method.insert(g.name.clone());
-                }
-                if let Some(leaf) = leaf_name(g) { built_name_names.insert(leaf); }
-            }
-        }
-        // Propagate: include wrapper functions whose return type is a class that has
-        // a @built-name method. This mirrors the propagation in scan_built_name_calls().
-        if !class_with_built_name_method.is_empty() {
-            for f in decls.returns().filter(|f| !f.built_name) {
-                let is_wrapper = f.returns.first().is_some_and(|rt| {
-                    if let AnnotationType::Simple(name) = rt {
-                        class_with_built_name_method.contains(name)
-                    } else {
-                        false
-                    }
-                });
-                if is_wrapper {
-                    built_name_names.insert(f.leaf.to_string());
                 }
             }
         }

@@ -64,6 +64,29 @@ function process(state)
 end
 ```
 
+The chain can be written anywhere in a file, including inside a function or a callback:
+
+```lua
+EventUtil.ContinueOnAddOnLoaded("MyAddon", function()
+    private.state = Schema.Create("SavedState")
+        :AddString("name")
+        :Build()
+end)
+```
+
+A function that starts another class's builder can name the type too. The chain continues with the methods of the class it returns:
+
+```lua
+---@param name string
+---@built-name 1
+---@return Schema
+function Factory.Make(name) return Schema.Create(name) end
+
+Factory.Make("FactoryState"):AddString("name"):Build()
+```
+
+The name has to be a string literal in the call. A name held in a variable isn't registered.
+
 ## Extending schemas (`@built-extends`)
 
 Use `@built-extends` with `@built-name` to create a new type that inherits from the receiver's current built type:
