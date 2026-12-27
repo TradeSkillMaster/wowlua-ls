@@ -213,3 +213,17 @@ local function test_untyped_table_call(util, item)
         --    ^ hover: (local) c: number
     end
 end
+
+-- ── Later operands of the same condition ─────────────────────────────────────
+
+---@param button Button
+---@return boolean
+local function takesButton(button) return button:IsEnabled() end
+
+---@param frame Frame
+local function test_later_operand(frame)
+    if frame:GetObjectType() == "Button" and takesButton(frame) then return end
+    local a = frame:GetObjectType() ~= "Button" and takesButton(frame)
+    --                                                          ^ diag: type-mismatch
+    if frame:GetObjectType() ~= "Button" or takesButton(frame) then return end
+end

@@ -133,7 +133,7 @@ impl DiagnosticPass for TypeMismatch {
                     match analysis.ir.narrow_target(check.arg_expr) {
                         Some(NarrowTarget::Field(sym_idx, chain)) => {
                             if let Some(narrowed_vt) = analysis.get_field_type_narrowing_at(sym_idx, &chain, scope_idx, check.start) {
-                                arg_type = narrowed_vt.clone();
+                                arg_type = analysis.ir.narrowed_read_type(&arg_type, narrowed_vt);
                             }
                         }
                         // Facts about the root symbol describe its own value, never a
@@ -141,10 +141,10 @@ impl DiagnosticPass for TypeMismatch {
                         Some(NarrowTarget::Symbol(sym_idx)) if !analysis.is_narrowing_overridden_at(sym_idx, scope_idx, check.start) => {
                             if let Some(narrowed_vt) = analysis.get_type_narrowing_at(sym_idx, scope_idx, check.start)
                                 && !arg_type.is_assignable_to(narrowed_vt) {
-                                    arg_type = narrowed_vt.clone();
+                                    arg_type = analysis.ir.narrowed_read_type(&arg_type, narrowed_vt);
                             }
                             if let Some(guard_vt) = analysis.get_type_filtering_at(sym_idx, scope_idx, check.start) {
-                                arg_type = arg_type.filter_type_with(guard_vt, &|idx| analysis.table(idx).enum_kind);
+                                arg_type = analysis.ir.filter_type(&arg_type, guard_vt);
                             }
                             if let Some(stripped_vt) = analysis.get_type_stripping_at(sym_idx, scope_idx, check.start) {
                                 let Some(stripped) = arg_type.strip_type_narrowed(stripped_vt, &|idx| analysis.table(idx).enum_kind) else { continue };

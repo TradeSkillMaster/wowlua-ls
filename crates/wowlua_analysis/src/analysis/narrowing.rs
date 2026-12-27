@@ -101,6 +101,7 @@ pub(super) struct ChainPrefixCaches {
     pub(super) and_flavor_guards: PrefixCache<u8>,
     pub(super) secret_guards: PrefixCache<(SymbolGuards, FieldGuards)>,
     pub(super) guard_call_guards: PrefixCache<(SymbolGuards, FieldGuards)>,
+    pub(super) class_guards: PrefixCache<Vec<(NarrowTarget, ValueType)>>,
     pub(super) secret_context: PrefixCache<super::secret_context::SecretContext>,
 }
 
@@ -3621,6 +3622,13 @@ impl<'a> Analysis<'a> {
                 }
                 Expr::StripFalsy(inner) | Expr::StripNil(inner) => { current = *inner; }
                 Expr::AssignNarrow { inner, .. } => { current = *inner; }
+                // In a class guard's scope: the guard's class, or a subclass the
+                // value is known to be.
+                Expr::TypeFilter(inner, ValueType::Table(Some(class))) => {
+                    return self.resolve_expr_to_table_depth(*inner, depth)
+                        .filter(|&known| self.ir.is_subclass_of(known, *class))
+                        .or(Some(*class));
+                }
                 Expr::SymbolRef(sym_idx, ver) => {
                     let ver_data = self.sym(*sym_idx).versions.get(*ver)?;
                     match ver_data.type_source {
@@ -4061,17 +4069,68 @@ impl<'a> Analysis<'a> {
         })
     }
 
+    /// The type a class guard naming `class_name` proves; `None` for an unknown class.
+    fn class_guard_type(&self, class_name: &str) -> Option<ValueType> {
+        let table_idx = self.ir.classes.get(class_name).or_else(|| self.ir.ext.classes.get(class_name))?;
+        Some(ValueType::Table(Some(*table_idx)))
+    }
+
+    /// The type of the field chain `chain` of `sym` where a class guard in `scope`
+    /// proves `class` on top of the guards already in effect there.
+    pub(super) fn field_narrowed_further(&self, sym: SymbolIndex, chain: &[String], class: &ValueType, scope: ScopeIndex) -> ValueType {
+        match self.get_field_type_narrowing(sym, chain, scope) {
+            Some(known) => self.ir.filter_type(known, class),
+            None => class.clone(),
+        }
+    }
+
+    /// The classes that class guards (`@type-narrows` calls, comparisons of a
+    /// `@returns-class-name` call) on the left of an `and` chain (each operand
+    /// truthy) or an `or` chain (each falsy) prove for its right operand.
+    pub(super) fn class_chain_guards(&self, lhs: &Expression<'_>, scope: ScopeIndex, op: Operator) -> Vec<(NarrowTarget, ValueType)> {
+        let truthy = op == Operator::And;
+        let cache = &self.chain_prefixes.class_guards;
+        let (earlier, operands) = cached_chain_operands(cache, *lhs, op, scope, truthy);
+        let mut guards = earlier.unwrap_or_default();
+        for operand in &operands {
+            if let Some((target, class_name)) = self.class_guard_fact(operand, scope, truthy)
+                && let Some(class) = self.class_guard_type(&class_name) {
+                push_guard(&mut guards, (target, class));
+            }
+        }
+        cache.set(lhs, scope, truthy, &guards);
+        guards
+    }
+
+    /// The class `expr` proves a value to be when it is `truthy`.
+    fn class_guard_fact(&self, expr: &Expression<'_>, scope: ScopeIndex, truthy: bool) -> Option<(NarrowTarget, String)> {
+        match expr {
+            Expression::GroupedExpression(g) => {
+                ensure_sufficient_stack(|| self.class_guard_fact(&g.get_expression()?, scope, truthy))
+            }
+            Expression::UnaryExpression(u) if u.kind() == Operator::Not => {
+                ensure_sufficient_stack(|| self.class_guard_fact(u.get_terms().first()?, scope, !truthy))
+            }
+            Expression::FunctionCall(call) if truthy => self.extract_type_narrows_guard(call, scope),
+            Expression::BinaryExpression(bin)
+                if bin.kind() == if truthy { Operator::Equals } else { Operator::NotEquals } =>
+            {
+                let terms = bin.get_terms();
+                let [lhs, rhs] = terms.as_slice() else { return None };
+                self.extract_returns_class_name_guard(lhs, rhs, scope)
+            }
+            _ => None,
+        }
+    }
+
     /// Apply type-narrows narrowing: record scope-level narrowing of `target` to
     /// `class_name`. Returns true if narrowing was applied.
     fn apply_type_narrows(&mut self, target: NarrowTarget, class_name: &str, scope: ScopeIndex) -> bool {
-        let table_idx = if let Some(&ti) = self.ir.classes.get(class_name) {
-            ti
-        } else if let Some(&ti) = self.ir.ext.classes.get(class_name) {
-            ti
-        } else {
-            return false;
-        };
-        let narrowed = ValueType::Table(Some(table_idx));
+        let Some(mut narrowed) = self.class_guard_type(class_name) else { return false };
+        // A variable's guards stack as versions; a field has this one entry.
+        if let NarrowTarget::Field(sym, chain) = &target {
+            narrowed = self.field_narrowed_further(*sym, chain, &narrowed, scope);
+        }
         // Don't push a symbol version eagerly — due to LIFO block processing,
         // sibling branches can add versions that bury this one.  Instead, the
         // version is pushed lazily when the symbol is actually referenced within

@@ -504,7 +504,7 @@ fn resolve_expr_type_uncleared(
         }
         Expr::TypeFilter(inner, guard_type) => {
             resolve_expr_type_impl(ir, resolved_expr_cache, *inner, visited, depth + 1)
-                .map(|vt| vt.filter_type_with(guard_type, &|idx| ir.table(idx).enum_kind))
+                .map(|vt| ir.filter_type(&vt, guard_type))
         }
         _ => None,
     }
@@ -874,9 +874,9 @@ impl AnalysisResult {
         // Start from a type-narrowed base if one exists (e.g. type(x) == "string")
         let base = if narrowing_active {
             if let Some(narrowed_vt) = self.get_type_narrowing_at(symbol_idx, scope_idx, offset) {
-                Some(narrowed_vt.clone())
+                Some(self.ir.narrowed_read_type(resolved, narrowed_vt))
             } else if let Some(guard_vt) = self.get_type_filtering_at(symbol_idx, scope_idx, offset) {
-                Some(resolved.filter_type_with(guard_vt, &|idx| self.table(idx).enum_kind))
+                Some(self.ir.filter_type(resolved, guard_vt))
             } else {
                 self.get_type_stripping_at(symbol_idx, scope_idx, offset).and_then(|stripped_vt| {
                     resolved.strip_type_narrowed(stripped_vt, &|idx| self.table(idx).enum_kind)

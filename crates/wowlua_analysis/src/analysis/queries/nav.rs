@@ -1121,12 +1121,19 @@ impl AnalysisResult {
             let root_name = first.text().to_string();
             let scope_idx = self.scope_at_offset(scope_offset)?;
             let symbol_idx = self.get_symbol_at(&SymbolIdentifier::Name(root_name), scope_idx, u32::from(scope_offset))?;
-            let ver = self.sym(symbol_idx).versions.last()?;
-            let resolved = ver.resolved_type.as_ref()?;
+            // The version this name reads, which a guard earlier in the condition
+            // narrows for it alone (`x:IsObjectType("Button") and x:`). A plain table
+            // there may be one of several the local is given in turn (reset to a new
+            // `{}`), which the last version stands for.
+            let resolved = self.symbol_version_at.get(&u32::from(first.text_range().start()))
+                .and_then(|&ver| self.sym(symbol_idx).versions.get(ver)?.resolved_type.as_ref())
+                .filter(|vt| !matches!(vt.strip_nil(), ValueType::Union(_))
+                    && Self::extract_table_idx(vt).is_some_and(|idx| self.table(idx).class_name.is_some()))
+                .or_else(|| self.sym(symbol_idx).versions.last()?.resolved_type.as_ref())?;
             // Apply type narrowing (e.g. from @type-narrows guards) so field lookups
             // use the narrowed type instead of the base type.
             let mut idx = self.get_type_narrowing_at(symbol_idx, scope_idx, u32::from(scope_offset))
-                .and_then(Self::extract_table_idx)
+                .and_then(|narrowed| Self::extract_table_idx(&self.ir.narrowed_read_type(resolved, narrowed)))
                 .or_else(|| Self::extract_table_idx(resolved))?;
             for name_token in &child_names[1..] {
                 let name = name_token.text().to_string();
@@ -1138,7 +1145,7 @@ impl AnalysisResult {
         };
         match self.field_chain_narrowing_at(node, scope_offset) {
             Some(guard) => Self::extract_table_idx(
-                &ValueType::Table(Some(table_idx)).filter_type_with(guard, &|idx| self.table(idx).enum_kind)),
+                &self.ir.filter_type(&ValueType::Table(Some(table_idx)), guard)),
             None => Some(table_idx),
         }
     }
@@ -1231,9 +1238,11 @@ impl AnalysisResult {
         // receiver root tokens (NameRef in a DotAccess/MethodCall) always
         // have an entry.
         let root_token_start: u32 = root_names[0].text_range().start().into();
-        let mut current_type = self.get_type_narrowing_at(symbol_idx, scope_idx, root_token_start)
-            .cloned()
-            .or_else(|| self.symbol_resolved_type_at(symbol_idx, root_token_start).cloned())?;
+        let read = self.symbol_resolved_type_at(symbol_idx, root_token_start);
+        let mut current_type = match (self.get_type_narrowing_at(symbol_idx, scope_idx, root_token_start), read) {
+            (Some(narrowed), Some(read)) => self.ir.narrowed_read_type(read, narrowed),
+            (narrowed, read) => narrowed.or(read)?.clone(),
+        };
 
         // Walk from root outward through each intermediate node's Name tokens.
         for ancestor in chain.iter().rev().skip(1) {
@@ -1255,7 +1264,7 @@ impl AnalysisResult {
                 current_type = self.resolve_field_type(fi)?;
             }
             if let Some(guard) = self.field_chain_narrowing_at(ancestor, scope_offset) {
-                current_type = current_type.filter_type_with(guard, &|idx| self.table(idx).enum_kind);
+                current_type = self.ir.filter_type(&current_type, guard);
             }
         }
 

@@ -545,3 +545,108 @@ local function testDynamicIndexReceiver(pets, i)
         --    ^ hover: (local) all: Creature[]
     end
 end
+
+-- ── Later operands of the same condition ─────────────────────────────────────
+
+---@param x Animal
+local function testLaterOperand(x)
+    local b = TypeChecker.IsType(x, "Dog") and x.breed
+    --                                           ^ hover: (field) breed: string  comp: breed, name
+    local after = x
+    --    ^ hover: (local) after: Animal
+end
+
+-- A table assigned anew: the first one's elements are unknown, the second's aren't.
+local function testReassignedTable(unknown)
+    local kennels = {}
+    kennels[unknown.key] = unknown.kennel
+    local function read(key)
+        return kennels[key].size
+        --                  ^ hover: (field) size: number
+    end
+    kennels = {}
+    kennels.a = { size = 1 }
+    kennels[unknown.key] = { size = 1 }
+    return read
+end
+
+-- A guard whose method resolves only through its receiver's type (two classes
+-- declare one of that name).
+
+---@class Machine
+local Machine = {}
+---@param kind string
+---@type-narrows 0 1
+---@return boolean
+function Machine:IsA(kind) return self ~= kind end
+
+---@class Vessel : Machine
+---@field crew number
+---@class Rocket : Vessel
+---@field stages number
+---@class Crane : Machine
+---@field reach number
+
+---@class Plant
+local Plant = {}
+---@param kind string
+---@type-narrows 0 1
+---@return boolean
+function Plant:IsA(kind) return self ~= kind end
+
+-- A guarded read in a branch isn't a write: a later guard still narrows.
+---@param machine Vessel | Crane
+---@param other { name: string? }
+local function testGuardAfterBranch(machine, other)
+    if other.name then
+        local a = machine:IsA("Rocket") and machine.stages
+    end
+    if machine:IsA("Rocket") then
+        local b = machine.stages
+        --    ^ hover: (local) b: number
+    end
+end
+
+-- However many guarded reads come first.
+---@param machine Machine
+local function testManyGuards(machine)
+    local a0 = machine:IsA("Rocket") and machine.stages
+    local a1 = machine:IsA("Rocket") and machine.stages
+    local a2 = machine:IsA("Rocket") and machine.stages
+    local a3 = machine:IsA("Rocket") and machine.stages
+    local a4 = machine:IsA("Rocket") and machine.stages
+    local a5 = machine:IsA("Rocket") and machine.stages
+    local a6 = machine:IsA("Rocket") and machine.stages
+    local a7 = machine:IsA("Rocket") and machine.stages
+    local a8 = machine:IsA("Rocket") and machine.stages
+    local a9 = machine:IsA("Rocket") and machine.stages
+    local a10 = machine:IsA("Rocket") and machine.stages
+    local a11 = machine:IsA("Rocket") and machine.stages
+    local a12 = machine:IsA("Rocket") and machine.stages
+    local a13 = machine:IsA("Rocket") and machine.stages
+    local a14 = machine:IsA("Rocket") and machine.stages
+    local a15 = machine:IsA("Rocket") and machine.stages
+    local long = machine:IsA("Rocket") and machine.stages and machine.stages ~= 1 and machine.stages ~= 2
+        and machine.stages ~= 3 and machine.stages ~= 4 and machine.stages ~= 5 and machine.stages ~= 6
+    if machine:IsA("Rocket") then
+        local b = machine.stages
+        --    ^ hover: (local) b: number
+    end
+end
+
+-- Nested guards: the inner one's method is found on the class the outer one proved.
+---@param machine Machine
+local function testNestedGuards(machine)
+    if machine:IsA("Vessel") then
+        if machine:IsA("Rocket") then
+            local b = machine.stages
+            --    ^ hover: (local) b: number
+        end
+    end
+    if machine:IsA("Rocket") then
+        if machine:IsA("Vessel") then
+            local b = machine.stages
+            --    ^ hover: (local) b: number
+        end
+    end
+end

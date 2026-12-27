@@ -377,3 +377,35 @@ local function test_field_bool_neq_early_exit(h)
     if h.id ~= false then return end
     takesFalse(h.id)
 end
+
+-- One member of the union extends the other: the method still tells them apart.
+---@class ParentRow
+---@field parentName string
+local ParentRow = {}
+---@return false
+function ParentRow:IsNested() return false end
+
+---@class NestedRow : ParentRow
+---@field nestedName string
+local NestedRow = {}
+---@return true
+function NestedRow:IsNested() return true end
+
+---@param row ParentRow | NestedRow
+---@param holder { row: ParentRow | NestedRow }
+local function testNestedRows(row, holder)
+    if row:IsNested() then
+        local r = row
+        --    ^ hover: (local) r: NestedRow
+    else
+        local r = row
+        --    ^ hover: (local) r: ParentRow
+    end
+    if holder.row:IsNested() then
+        local r = holder.row
+        --    ^ hover: (local) r: NestedRow
+    else
+        local r = holder.row
+        --    ^ hover: (local) r: ParentRow
+    end
+end

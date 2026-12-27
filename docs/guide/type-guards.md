@@ -120,6 +120,21 @@ function example(row)
 end
 ```
 
+## Within one condition
+
+A type guard also narrows the rest of the condition it's in:
+
+```lua
+---@param frame Frame
+function example(frame)
+    if frame:IsObjectType("Button") and frame:IsEnabled() then -- frame is Button after `and`
+    end
+    if not frame:IsObjectType("Button") or not frame:IsEnabled() then -- and after `or` here
+        return
+    end
+end
+```
+
 ## Return-value class guard (`@returns-class-name`) {#returns-class-name}
 
 Some methods return a *string naming the receiver's runtime class* rather than a boolean, like WoW's `FrameScriptObject:GetObjectType()`, which returns `"Button"`, `"FontString"`, etc. Mark such a method with `@returns-class-name` and comparing its result to a class-name literal narrows the receiver:

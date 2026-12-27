@@ -287,6 +287,42 @@ impl<'a> Analysis<'a> {
                             None
                         }
                     });
+                    // Classes proven by `x:IsObjectType("Button") and ...`, on top of
+                    // what the other guards say. A read consults the recorded
+                    // narrowing before the version, so one that already applies to
+                    // the target (an enclosing `if`'s) gives way to this one too.
+                    let class_guards = if is_and_chain {
+                        self.class_chain_guards(lhs, scope_idx, Operator::And)
+                    } else if is_or_chain {
+                        self.class_chain_guards(lhs, scope_idx, Operator::Or)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut class_pre_narrow: Vec<(SymbolIndex, usize)> = Vec::new();
+                    let mut replaced_narrows: Vec<(NarrowTarget, Option<ValueType>, Option<usize>)> = Vec::new();
+                    for (target, mut class) in class_guards {
+                        let mut replaced_version = None;
+                        match &target {
+                            &NarrowTarget::Symbol(si) => {
+                                if si.is_external() { continue; }
+                                let v = self.ir.version_for_scope(si, scope_idx);
+                                self.push_type_filter_version(si, class.clone(), scope_idx, false);
+                                self.ir.mark_class_guard_version(si);
+                                class_pre_narrow.push((si, v));
+                                if self.get_type_narrowing(si, scope_idx).is_none() { continue; }
+                                let narrowed_ver = self.sym(si).versions.len() - 1;
+                                replaced_version = self.narrowing.type_narrows_version_cache.insert((scope_idx, si), narrowed_ver);
+                            }
+                            NarrowTarget::Field(si, chain) => {
+                                class = self.field_narrowed_further(*si, chain, &class, scope_idx);
+                                let r = rhs.syntax().text_range();
+                                self.narrowing.condition_narrowed.entry(target.clone()).or_default()
+                                    .push((u32::from(r.start()), u32::from(r.end()), class.clone()));
+                            }
+                        }
+                        let replaced = self.narrowing.type_narrowed.entry(scope_idx).or_default().insert(target.clone(), class);
+                        replaced_narrows.push((target, replaced, replaced_version));
+                    }
                     // Multi-return sibling narrowing via return-only overloads.
                     // Populate scope-level tracking maps for the guard symbols so
                     // `narrow_siblings` picks up the guard kind via `narrow_kind_for`,
@@ -407,6 +443,21 @@ impl<'a> Analysis<'a> {
                         for eid in expr_start..self.ir.exprs.len() {
                             self.conditionally_reached_exprs.insert(ExprId(eid));
                         }
+                    }
+                    // Restore the narrowings the class guards replaced
+                    for (target, narrowed, version) in replaced_narrows.into_iter().rev() {
+                        if let NarrowTarget::Symbol(si) = target {
+                            let cache = &mut self.narrowing.type_narrows_version_cache;
+                            match version {
+                                Some(v) => cache.insert((scope_idx, si), v),
+                                None => cache.remove(&(scope_idx, si)),
+                            };
+                        }
+                        let map = self.narrowing.type_narrowed.entry(scope_idx).or_default();
+                        match narrowed {
+                            Some(vt) => map.insert(target, vt),
+                            None => map.remove(&target),
+                        };
                     }
                     // Restore the suppressed narrowing metadata
                     if let (Some(sym_idx), Some((cached_ver, narrowed))) = (guard_sym, saved_narrowing) {
@@ -546,6 +597,13 @@ impl<'a> Analysis<'a> {
                     // Restore or-coalesce derived narrowings first (reverse order)
                     for (sym_idx, ver) in coalesce_pre_narrow.iter().rev() {
                         self.ir.push_alias_version(*sym_idx, *ver, scope_idx);
+                    }
+                    // Restore class guards (reverse order). Not a write: a branch
+                    // that only guards `x` for one condition leaves `x` as it was.
+                    for (sym_idx, ver) in class_pre_narrow.iter().rev() {
+                        self.ir.push_alias_version(*sym_idx, *ver, scope_idx);
+                        let restored = self.sym(*sym_idx).versions.len() - 1;
+                        self.ir.mark_narrowing_only_version(*sym_idx, restored);
                     }
                     // Restore extra chain guards (reverse order)
                     for (sym_idx, ver) in extra_pre_narrow.iter().rev() {
@@ -897,25 +955,22 @@ impl<'a> Analysis<'a> {
                 let narrowed = self.get_type_narrowing(symbol_idx, scope_idx).cloned();
                 let filtered = self.get_type_filtering(symbol_idx, scope_idx).cloned();
                 match (narrowed, filtered) {
-                    (Some(narrowed), Some(guard)) => {
+                    (Some(narrowed), filtered) => {
                         let cache_key = (scope_idx, symbol_idx);
                         if let Some(&cached_ver) = self.narrowing.type_narrows_version_cache.get(&cache_key) {
                             (cached_ver, None)
                         } else {
-                            let combined = narrowed.filter_type_with(&guard, &|idx| self.table(idx).enum_kind);
-                            self.push_type_narrowed_version(symbol_idx, combined, scope_idx);
-                            let ver = self.sym(symbol_idx).versions.len() - 1;
-                            self.ir.mark_narrowing_only_version(symbol_idx, ver);
-                            self.narrowing.type_narrows_version_cache.insert(cache_key, ver);
-                            (ver, None)
-                        }
-                    }
-                    (Some(narrowed), None) => {
-                        let cache_key = (scope_idx, symbol_idx);
-                        if let Some(&cached_ver) = self.narrowing.type_narrows_version_cache.get(&cache_key) {
-                            (cached_ver, None)
-                        } else {
-                            self.push_type_narrowed_version(symbol_idx, narrowed, scope_idx);
+                            let narrowed = match filtered {
+                                Some(guard) => self.ir.filter_type(&narrowed, &guard),
+                                None => narrowed,
+                            };
+                            if matches!(narrowed, ValueType::Table(Some(_))) {
+                                // A class guard: the value may already be a subclass.
+                                self.push_type_filter_version(symbol_idx, narrowed, scope_idx, false);
+                                self.ir.mark_class_guard_version(symbol_idx);
+                            } else {
+                                self.push_type_narrowed_version(symbol_idx, narrowed, scope_idx);
+                            }
                             let ver = self.sym(symbol_idx).versions.len() - 1;
                             self.ir.mark_narrowing_only_version(symbol_idx, ver);
                             self.narrowing.type_narrows_version_cache.insert(cache_key, ver);

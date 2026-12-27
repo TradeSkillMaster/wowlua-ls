@@ -238,6 +238,36 @@ fn intersection_tables(ir: &Ir, t: &ValueType, out: &mut Vec<TableIndex>) -> boo
     }
 }
 
+/// Whether the intersection `receiver` holds is a class guard's class
+/// (`row:IsObjectType("Button")` on a `Row : Frame`) beside a type whose reads are
+/// checked without the guard.
+fn guard_adds_to_checked_type(ir: &Ir, receiver: ExprId) -> bool {
+    let source = |e: ExprId| match ir.expr(super::unwrap_to_inner_expr(ir, e)) {
+        Expr::SymbolRef(sym, ver) => ir.sym(*sym).versions.get(*ver).map(|v| (*sym, v)),
+        _ => None,
+    };
+    let mut current = receiver;
+    let mut guarded = false;
+    while let Some((sym, version)) = source(current) {
+        match version.type_source.map(|ts| ir.expr(ts)) {
+            Some(Expr::TypeFilter(inner, ValueType::Table(Some(_)))) => {
+                guarded = true;
+                current = *inner;
+            }
+            // Restored after another guard, or stripped of `nil` by one.
+            Some(Expr::SymbolRef(s, _)) if *s == sym => current = version.type_source.unwrap_or(current),
+            Some(Expr::StripNil(inner) | Expr::StripFalsy(inner))
+                if matches!(ir.expr(*inner), Expr::SymbolRef(s, _) if *s == sym) => current = *inner,
+            _ => return guarded && match version.resolved_type.as_ref().map(|t| t.strip_nil()) {
+                Some(ValueType::Table(_)) => true,
+                Some(t @ ValueType::Intersection(_)) => ir.declares_intersection(sym, &t),
+                _ => false,
+            },
+        }
+    }
+    false
+}
+
 /// The tables a read of a global's object is checked against, where files define
 /// functions on that global (`PreResolvedGlobals::call_global_instances`): the table
 /// holding those, and the one class its call returns (`MyFrame = CreateFrame("Frame")`),
@@ -336,7 +366,7 @@ pub fn receiver_tables(ir: &Ir, t: &ValueType, receiver: ExprId, is_call: impl F
             let declared = matches!(*ir.expr(super::unwrap_to_inner_expr(ir, receiver)),
                 Expr::SymbolRef(sym, _) if ir.declares_intersection(sym, t));
             let call_object = members.iter().any(|m| matches!(m, ValueType::Table(Some(idx)) if ir.is_call_object_members(*idx)));
-            if declared || call_object {
+            if declared || call_object || guard_adds_to_checked_type(ir, receiver) {
                 if !intersection_tables(ir, t, &mut tables) { return None; }
             } else {
                 tables.extend(named_instance_tables(ir, members)?);

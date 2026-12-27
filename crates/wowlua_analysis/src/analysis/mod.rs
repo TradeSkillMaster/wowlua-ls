@@ -508,6 +508,11 @@ pub struct NarrowingState {
     /// which is all `AnalysisResult` exposes. Facts without an offset cover their
     /// whole scope.
     pub narrow_from_offset: HashMap<ScopeIndex, HashMap<(NarrowMap, NarrowTarget), u32>>,
+    /// Field types a class guard proves for the rest of its own condition only
+    /// (`t.f:IsObjectType("Button") and t.f:…`), by the byte range they hold in, an
+    /// enclosing range before the ranges in it. Lowering has them in `type_narrowed`
+    /// for the time it lowers that range.
+    pub condition_narrowed: HashMap<NarrowTarget, Vec<(u32, u32, ValueType)>>,
     /// Symbols whose type-narrowing was overridden by a reassignment in a given scope.
     /// Checked (with scope-chain walk) to skip stale narrowing after assignment.
     /// Maps to the byte offset of the reassignment node.
@@ -588,6 +593,11 @@ impl NarrowingState {
     /// asking about; skips entries that only take effect later in the scope.
     pub fn get_field_type_narrowing_at(&self, scopes: &[Scope], sym_idx: SymbolIndex, chain: &[String], scope_idx: ScopeIndex, at_offset: u32) -> Option<&ValueType> {
         let key = NarrowTarget::Field(sym_idx, chain.to_vec());
+        if let Some((.., vt)) = self.condition_narrowed.get(&key).and_then(|ranges| {
+            ranges.iter().rev().find(|(from, to, _)| (*from..=*to).contains(&at_offset))
+        }) {
+            return Some(vt);
+        }
         ancestor_scopes(scopes, scope_idx).find_map(|si| {
             let vt = self.type_narrowed.get(&si)?.get(&key)?;
             (!self.narrow_pending_at(si, NarrowMap::TypeNarrowed, &key, at_offset)).then_some(vt)
@@ -784,6 +794,14 @@ pub struct Ir {
     /// [`Self::is_narrowing_only_version`] can't classify them; without this a guard
     /// narrowing made inside a branch looks like a reassignment and escapes it.
     narrowing_only_versions: HashSet<(SymbolIndex, usize)>,
+    /// `(symbol, version)` pairs whose version restores an earlier one after a
+    /// narrowed `and`/`or` operand ([`Self::push_alias_version`]).
+    restored_versions: HashSet<(SymbolIndex, usize)>,
+    /// `TypeFilter` expressions a class guard (`x:IsObjectType("Button")`) put on a
+    /// variable: where nothing types the variable, the guard's class is its type. An
+    /// equality with a class-typed value isn't one — it proves the class, but not
+    /// that the value has nothing more.
+    class_guard_filters: HashSet<ExprId>,
     /// Versions writing a global a built-in stub declares, with the stub's
     /// symbol. See [`Self::stub_global_write`].
     stub_global_writes: HashMap<(SymbolIndex, usize), SymbolIndex>,
@@ -2145,6 +2163,14 @@ impl Ir {
         &mut self, sym_idx: SymbolIndex, base_ver: usize, scope_idx: ScopeIndex,
     ) {
         if sym_idx.is_external() { return; }
+        // Restoring a restored version refers to what that one restored: a chain of
+        // them would grow with every guard, past what the phase-1 lookups follow.
+        let restored = match self.symbols[sym_idx.val()].versions[base_ver].type_source.map(|ts| self.expr(ts)) {
+            Some(Expr::SymbolRef(s, v)) if *s == sym_idx && self.restored_versions.contains(&(sym_idx, base_ver)) => Some(*v),
+            _ => None,
+        };
+        let base_ver = restored.unwrap_or(base_ver);
+        self.restored_versions.insert((sym_idx, self.symbols[sym_idx.val()].versions.len()));
         let node = self.symbols[sym_idx.val()].versions[base_ver].def_node;
         let ref_expr = self.push_expr(Expr::SymbolRef(sym_idx, base_ver));
         let order = self.next_order();
@@ -4505,6 +4531,106 @@ impl Ir {
         false
     }
 
+    /// The type a value of type `vt` has where a guard proves it matches `guard`.
+    /// A class guard keeps what is already known of the value: a subclass stays
+    /// itself, a base class becomes the guard's class, and a class beside it under a
+    /// common base (an addon's `MyFrame : Frame` that is a `Button`) is both, the
+    /// guard's class first: a member is read from the first part that has it, and
+    /// `MyFrame` has `Frame`'s version of what `Button` types more closely
+    /// (`SetScript`). A
+    /// union naming the class itself has it picked out, as a discriminated one does
+    /// (`Row | SubRow` by a method telling them apart). Any other guard filters by
+    /// shape (`ValueType::filter_type_with`).
+    pub fn filter_type(&self, vt: &ValueType, guard: &ValueType) -> ValueType {
+        let by_shape = || vt.filter_type_with(guard, &|idx| self.table(idx).enum_kind);
+        let ValueType::Table(Some(class)) = guard else { return by_shape() };
+        if self.table(*class).class_name.is_none() || self.table(*class).enum_kind.is_enum() {
+            return by_shape();
+        }
+        let value = vt.strip_nil();
+        let members = match &value {
+            ValueType::Union(members) => members.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        if members.iter().any(|m| matches!(m, ValueType::Table(Some(t)) if self.same_class(*t, *class))) {
+            return by_shape();
+        }
+        let narrowed: Vec<ValueType> = members.iter().filter_map(|m| self.narrow_to_class(m, *class)).collect();
+        if !narrowed.is_empty() {
+            return ValueType::make_union(narrowed);
+        }
+        let parts = match members {
+            [ValueType::Intersection(parts)] => parts.as_slice(),
+            [single] => std::slice::from_ref(single),
+            _ => return by_shape(),
+        };
+        if parts.iter().any(|p| matches!(p, ValueType::Table(Some(t)) if self.share_base_class(*t, *class))) {
+            return ValueType::Intersection([guard].into_iter().chain(parts).cloned().collect());
+        }
+        by_shape()
+    }
+
+    /// Whether some class is a base of both `a` and `b`.
+    fn share_base_class(&self, a: TableIndex, b: TableIndex) -> bool {
+        let mut seen = HashSet::default();
+        let mut pending = vec![a];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) { continue; }
+            if self.table(class).class_name.is_some() && self.is_subclass_of(b, class) { return true; }
+            pending.extend(&self.table(class).parent_classes);
+        }
+        false
+    }
+
+    /// The type of a value read as `read` in a scope a guard narrowed it to
+    /// `narrowed` in. The read can be narrower than an enclosing class guard says,
+    /// by one in its own condition (`x:IsObjectType("Button") and f(x)`).
+    pub fn narrowed_read_type(&self, read: &ValueType, narrowed: &ValueType) -> ValueType {
+        match narrowed {
+            ValueType::Table(Some(_)) => self.filter_type(read, narrowed),
+            _ => narrowed.clone(),
+        }
+    }
+
+    /// Record that the `TypeFilter` typing the last version of `sym` is a class
+    /// guard's. See `Self::class_guard_filters`.
+    pub(super) fn mark_class_guard_version(&mut self, sym: SymbolIndex) {
+        if sym.is_external() { return; }
+        if let Some(filter) = self.symbols[sym.val()].versions.last().and_then(|v| v.type_source) {
+            self.class_guard_filters.insert(filter);
+        }
+    }
+
+    /// Whether `expr` is a class guard's narrowing of a variable
+    /// (`Self::mark_class_guard_version`).
+    pub(super) fn is_class_guard_filter(&self, expr: ExprId) -> bool {
+        self.class_guard_filters.contains(&expr)
+    }
+
+    /// `member` as an instance of `class`: itself when it already is one, `class`
+    /// in place of the base classes it names, `None` when it names neither.
+    fn narrow_to_class(&self, member: &ValueType, class: TableIndex) -> Option<ValueType> {
+        let parts = match member {
+            ValueType::Intersection(parts) => parts.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let table_of = |t: &ValueType| if let ValueType::Table(Some(i)) = t { Some(*i) } else { None };
+        if parts.iter().filter_map(table_of).any(|t| self.is_subclass_of(t, class)) {
+            return Some(member.clone());
+        }
+        let rest: Vec<ValueType> = parts.iter()
+            .filter(|p| !table_of(p).is_some_and(|t| self.is_subclass_of(class, t)))
+            .cloned().collect();
+        if rest.len() == parts.len() {
+            return None;
+        }
+        let class = ValueType::Table(Some(class));
+        if rest.is_empty() {
+            return Some(class);
+        }
+        Some(ValueType::Intersection([class].into_iter().chain(rest).collect()))
+    }
+
     /// The class whose own table the variable `sym` (named `name`) is: the class a
     /// `---@class` declares on it, whatever its name (a widget constructor's
     /// `---@class MyWidget : AceGUIFrame` / `local widget = ...`), else a class this
@@ -5622,6 +5748,8 @@ impl<'a> Analysis<'a> {
                 exprs: Vec::new(),
                 block_scopes: Vec::new(),
                 narrowing_only_versions: HashSet::default(),
+                restored_versions: HashSet::default(),
+                class_guard_filters: HashSet::default(),
                 stub_global_writes: HashMap::default(),
                 hidden_versions: None,
                 classes,

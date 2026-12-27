@@ -4785,8 +4785,14 @@ impl<'a> Analysis<'a> {
             Expr::TypeFilter(inner, guard_type) => {
                 let inner = *inner;
                 let guard_type = guard_type.clone();
-                let resolved = self.resolve_expr(inner);
-                return resolved.map(|vt| vt.filter_type_with(&guard_type, &|idx| self.table(idx).enum_kind));
+                let Some(resolved) = self.resolve_expr(inner) else {
+                    // Nothing types the variable yet: a class guard on it is all that's
+                    // known, until something does.
+                    if !self.ir.is_class_guard_filter(expr_id) { return None; }
+                    if !self.elements_settled { self.placeholder_waits += 1; }
+                    return Some(guard_type);
+                };
+                return Some(self.ir.filter_type(&resolved, &guard_type));
             }
             Expr::BranchMerge(exprs) => {
                 let exprs = exprs.clone();
