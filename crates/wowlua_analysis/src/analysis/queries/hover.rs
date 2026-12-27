@@ -119,7 +119,7 @@ impl AnalysisResult {
             if let Some(resolved) = resolved_type {
                 let type_args = self.get_type_args_for_expr(expr_id);
                 let formatted = self.format_type(&resolved);
-                let formatted = self.append_type_args_to_class(&formatted, &resolved, &type_args);
+                let formatted = self.append_type_args_to_class(&formatted, &resolved, &type_args, Some(offset));
                 let label = if is_g_env { "global" } else { "field" };
                 let mut type_str = format!("({}) {}: {}", label, field_name, formatted);
                 let doc = self.doc_for_type(&resolved);
@@ -297,7 +297,7 @@ impl AnalysisResult {
                         let own_class = self.variable_own_class(symbol_idx, &name);
                         let f = self.format_type_accessible(type_to_format, &[enclosing_class, own_class]);
                         let type_args = self.get_symbol_type_args(symbol_idx, token_start);
-                        self.append_type_args_to_class(&f, type_to_format, &type_args)
+                        self.append_type_args_to_class(&f, type_to_format, &type_args, Some(token_start))
                     });
                 let mut type_str = format!("({}) {}: {}{}{}", kind, name, formatted, optional_suffix, value_suffix);
                 let doc = if let ValueType::Table(Some(table_idx)) = type_to_format {
@@ -393,7 +393,7 @@ impl AnalysisResult {
                         .map(|(eid, _)| self.get_type_args_for_expr(eid))
                         .find(|args| !args.is_empty())
                         .unwrap_or_default();
-                    (self.append_type_args_to_class(&formatted, ann, &type_args), Some(ann.clone()), true)
+                    (self.append_type_args_to_class(&formatted, ann, &type_args, access.map(|(_, offset)| offset)), Some(ann.clone()), true)
                 }
             } else if let Some(written) = access
                 .and_then(|(tree, offset)| SyntaxNode::new_root(tree).token_at_offset(TextSize::from(offset)).right_biased())
@@ -450,7 +450,7 @@ impl AnalysisResult {
                 }
             }
             if let Some(ref rt) = effective_type {
-                self.append_type_args_to_class(&formatted, rt, &type_args)
+                self.append_type_args_to_class(&formatted, rt, &type_args, access.map(|(_, offset)| offset))
             } else {
                 formatted
             }

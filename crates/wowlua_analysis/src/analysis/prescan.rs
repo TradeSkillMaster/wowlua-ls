@@ -528,7 +528,14 @@ impl<'a> Analysis<'a> {
                         e.insert(fi);
                     }
                 }
-                // Import parent_classes from the external class
+                // Import parent_classes from the external class, with the type args they
+                // are inherited with
+                for (parent_idx, bindings) in self.ir.table(ext_idx).parent_type_bindings.clone() {
+                    let table = &mut self.ir.tables[local_idx.val()];
+                    if !table.parent_type_bindings.iter().any(|(p, _)| *p == parent_idx) {
+                        table.parent_type_bindings.push((parent_idx, bindings));
+                    }
+                }
                 let ext_parents = self.ir.table(ext_idx).parent_classes.clone();
                 for parent_idx in ext_parents {
                     if !self.ir.tables[local_idx.val()].parent_classes.contains(&parent_idx) {
@@ -2266,6 +2273,11 @@ impl<'a> Analysis<'a> {
                     }
                     return;
                 }
+                // A value of the class binds through its type args
+                // (`class_argument_bindings`), not what it holds.
+                if base != "table" && self.type_args_as_class(arg_expr_id, base).is_some() {
+                    return;
+                }
                 // table<K, V> — infer K and V from table field types
                 if args.len() == 2
                     && let (AnnotationType::Simple(k_name), AnnotationType::Simple(v_name)) = (&args[0], &args[1]) {
@@ -2671,7 +2683,7 @@ impl<'a> Analysis<'a> {
     /// The body of the parameterized `@alias` `base` (local first, then external,
     /// unless `annotation_names_ext_first`) with `args` substituted for its type
     /// params, when the arity matches.
-    fn expand_parameterized_alias(&self, base: &str, args: &[AnnotationType]) -> Option<AnnotationType> {
+    pub(super) fn expand_parameterized_alias(&self, base: &str, args: &[AnnotationType]) -> Option<AnnotationType> {
         let (local, ext) = (&self.ir.parameterized_aliases, &self.ir.ext.parameterized_aliases);
         let (first, second) = if self.annotation_names_ext_first { (ext, local) } else { (local, ext) };
         let (type_params, body) = first.get(base).or_else(|| second.get(base))?;

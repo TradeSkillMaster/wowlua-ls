@@ -154,7 +154,7 @@ impl AnalysisResult {
 
             // Append bound generic type args (e.g. Schema → Schema<string>)
             let type_args = self.get_symbol_type_args(symbol_idx, token_start);
-            let formatted = self.append_type_args_to_class(&formatted, resolved, &type_args);
+            let formatted = self.append_type_args_to_class(&formatted, resolved, &type_args, Some(token_start));
 
             hints.push(InlayHintData {
                 position: token_end,
@@ -240,7 +240,7 @@ impl AnalysisResult {
             let formatted = self.format_type_for_hint(resolved);
 
             let type_args = self.get_symbol_type_args(sym_idx, token_start);
-            let formatted = self.append_type_args_to_class(&formatted, resolved, &type_args);
+            let formatted = self.append_type_args_to_class(&formatted, resolved, &type_args, Some(token_start));
 
             let token_end = u32::from(token.text_range().end());
             hints.push(InlayHintData {
@@ -304,7 +304,7 @@ impl AnalysisResult {
             if formatted == "?" { continue; }
 
             let type_args = self.get_symbol_type_args(symbol_idx, token_start);
-            let formatted = self.append_type_args_to_class(&formatted, resolved, &type_args);
+            let formatted = self.append_type_args_to_class(&formatted, resolved, &type_args, Some(token_start));
 
             hints.push(InlayHintData {
                 position: token_end,
@@ -359,7 +359,7 @@ impl AnalysisResult {
             }
 
             let type_args = self.get_type_args_for_expr(expr_id);
-            let formatted = self.append_type_args_to_class(&formatted, &resolved, &type_args);
+            let formatted = self.append_type_args_to_class(&formatted, &resolved, &type_args, Some(call_range.0));
 
             hints.push(InlayHintData {
                 position: call_range.1,

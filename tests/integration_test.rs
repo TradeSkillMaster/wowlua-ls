@@ -1737,6 +1737,22 @@ fn keyof_variadic_crossfile() {
     }
 }
 
+// `Table<U>` given a `Table<Row>` binds `U` to `Row`, in every type argument position
+// and through inheritance; `self<T & U>` joins row types, whose fields are all keys.
+#[test]
+fn generic_class_argument() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/generic-class-argument/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/generic-class-argument"),
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/generic-class-argument/local.lua",
+        with_stubs: false,
+        scan_dir: None,
+    });
+}
+
 #[test]
 fn document_highlight() {
     run_annotation_tests(&TestConfig {

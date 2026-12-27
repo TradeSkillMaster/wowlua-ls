@@ -4439,6 +4439,29 @@ impl Ir {
         best.map(|(_, idx)| idx)
     }
 
+    /// Whether `ty` names a generic of a function around `offset`.
+    pub fn names_enclosing_generic(&self, ty: &ValueType, offset: u32) -> bool {
+        let Some(scope) = self.scope_at_offset(offset) else { return false };
+        self.local_functions().any(|(_, func)| {
+            func.generic_constraints_raw.iter().any(|(name, _)| ty.mentions_type_variable(name))
+                && self.is_scope_eq_or_descendant(scope, func.scope)
+        })
+    }
+
+    /// The constraint of the generic `name` of the innermost function around `offset`
+    /// that declares it. `None` for one without, or constrained to keys (`keyof X`).
+    pub fn enclosing_generic_constraint(&self, name: &str, offset: u32) -> Option<ValueType> {
+        let scope = self.scope_at_offset(offset)?;
+        self.local_functions()
+            .filter_map(|(_, func)| {
+                let (_, constraint) = func.generics.iter().find(|(generic, _)| generic == name)?;
+                self.is_scope_eq_or_descendant(scope, func.scope).then_some((func.scope, constraint))
+            })
+            .reduce(|best, other| if self.is_scope_eq_or_descendant(other.0, best.0) { other } else { best })
+            .and_then(|(_, constraint)| constraint.clone())
+            .filter(|constraint| !matches!(constraint, ValueType::KeyOf(_)))
+    }
+
     pub fn function_name(&self, func_idx: FunctionIndex) -> Option<String> {
         for sym in &self.symbols {
             if let SymbolIdentifier::Name(name) = &sym.id {

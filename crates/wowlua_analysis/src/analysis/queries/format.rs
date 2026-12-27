@@ -1295,13 +1295,18 @@ impl AnalysisResult {
             .join(", ")
     }
 
-    pub(super) fn append_type_args_to_class(&self, formatted: &str, vt: &ValueType, type_args: &[ValueType]) -> String {
+    /// `formatted`, the text of the type `vt`, with the type args a value of it read at
+    /// `offset` has.
+    pub(super) fn append_type_args_to_class(&self, formatted: &str, vt: &ValueType, type_args: &[ValueType], offset: Option<u32>) -> String {
         if type_args.is_empty() {
             return formatted.to_string();
         }
-        // Don't display unresolved generic type variables (e.g. "R" from @generic R).
+        // Don't display unresolved generic type variables (e.g. "R" from @generic R),
+        // other than those of the function the value is read in.
         // Show just the class name without type args instead of "ClassName<R>".
-        if type_args.iter().any(|a| matches!(a, ValueType::TypeVariable(_))) {
+        if type_args.iter().any(|a| matches!(a, ValueType::TypeVariable(_))
+            && !offset.is_some_and(|offset| self.ir.names_enclosing_generic(a, offset)))
+        {
             return formatted.to_string();
         }
         if let ValueType::Table(Some(idx)) = vt
@@ -2460,12 +2465,24 @@ impl AnalysisResult {
         if subs.is_empty() {
             return self.param_annotation_text(func, param_idx);
         }
-        let ann = func.param_annotations.get(param_idx)?;
-        let ann = self.substitute_annotation_type_vars(ann, subs);
+        let raw = func.param_annotations.get(param_idx)?;
+        let ann = self.substitute_annotation_type_vars(raw, subs);
         match &ann {
             crate::annotations::AnnotationType::Simple(s) if s.is_empty() => None,
             _ => {
-                if self.annotation_has_unresolvable(&ann, &func.generics) {
+                // A bound `boolean?` or `A & B` is no type name, but the resolved type
+                // the caller falls back to lacks a class's type args, so those of a
+                // class are checked before substituting, as a return's are
+                // (`return_annotation_text_subst`).
+                let is_class = raw.parameterized().is_some_and(|(base, _)| base != "table");
+                let unresolvable = if is_class {
+                    let mut gen_ctx: Vec<(String, Option<ValueType>)> = func.generics.clone();
+                    gen_ctx.extend(subs.keys().map(|k| (k.clone(), None)));
+                    self.annotation_has_unresolvable(raw, &gen_ctx)
+                } else {
+                    self.annotation_has_unresolvable(&ann, &func.generics)
+                };
+                if unresolvable {
                     return None;
                 }
                 let effective = match &ann {
@@ -2503,8 +2520,9 @@ impl AnalysisResult {
 
     /// Format a single `@return self<X>` type argument, substituting type
     /// variables from `subs`. Handles `Simple("T")` (bare type variables),
-    /// `NonNil(Simple("T"))` (stripping nil from the substituted type), and
-    /// `Union(members)` (recursively formatting each member with dedup).
+    /// `NonNil(Simple("T"))` (stripping nil from the substituted type),
+    /// `Union(members)` (recursively formatting each member with dedup), and
+    /// `Intersection(members)`.
     /// More complex annotation types containing type variables
     /// (e.g. `Parameterized("Foo", [Simple("T")])`) fall through to raw
     /// formatting without substitution.
@@ -2536,6 +2554,15 @@ impl AnalysisResult {
                 }
                 parts.join(" | ")
             }
+            AnnotationType::Intersection(members) => join_intersection(members.iter().flat_map(|member| {
+                // One bound to an intersection adds the members it has, as in the call's type.
+                if let AnnotationType::Simple(name) = member
+                    && let Some(ValueType::Intersection(bound)) = subs.get(name.as_str())
+                {
+                    return bound.iter().map(|ty| self.format_type_depth(ty, 1)).collect();
+                }
+                vec![ensure_sufficient_stack(|| self.format_self_return_arg(member, subs))]
+            })),
             _ => crate::annotations::format_annotation_type(arg),
         }
     }

@@ -497,7 +497,7 @@ impl<'a> Analysis<'a> {
         // at its precise intersection.
         let mut array_bound_generics: HashSet<String> = HashSet::default();
         let outer_awaits = std::mem::replace(&mut self.binding_awaits_elements, false);
-        let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
+        let waits_on_variadic = self.infer_call_generic_subs(func_idx, func, func_expr_id, args, arg_ranges, &func_args, &param_annotations, &generics, &defclass, self_offset, is_method_call, call_func_table_idx, &mut generic_subs, &mut generic_arg_indices, &mut substitutable_generic_names, &mut constraint_fallback_names, &mut array_bound_generics);
         let awaits_elements = std::mem::replace(&mut self.binding_awaits_elements, outer_awaits);
 
         // Type event-callback params from a literal event name. For:
@@ -761,6 +761,7 @@ impl<'a> Analysis<'a> {
         func: &ExprId,
         func_expr_id: ExprId,
         args: &[ExprId],
+        arg_ranges: &[(u32, u32)],
         func_args: &[SymbolIndex],
         param_annotations: &[crate::annotations::AnnotationType],
         generics: &[(String, Option<ValueType>)],
@@ -812,6 +813,32 @@ impl<'a> Analysis<'a> {
                     // declared TypeVariable on the declaration, while later
                     // versions hold the reassigned concrete type.
                     let param_type = self.ir.param_decl_type(self.ir.func(func_idx), i + self_offset).cloned();
+                    // `Table<U>` given a `Table<Row>` binds `U` to `Row`. Before a bare `U`
+                    // beside it (`U | Table<U>`), which takes any other argument.
+                    let class_bindings = param_annotations.get(i + self_offset)
+                        .map(|annotation| self.class_argument_bindings(annotation, &generic_names, *arg_expr_id))
+                        .unwrap_or_default();
+                    for (name, mut bound) in class_bindings {
+                        // One the call creating the argument left unbound says nothing.
+                        let unbound = bound.contains_type_variable()
+                            && !arg_ranges.get(i).is_some_and(|&(start, _)| self.ir.names_enclosing_generic(&bound, start));
+                        if unbound || generic_subs.contains_key(&name) {
+                            continue;
+                        }
+                        // The calling function's own generic has no fields to read. Those of
+                        // its constraint, or else of the callee's, which it satisfies, are
+                        // known.
+                        if let ValueType::TypeVariable(own) = bound.strip_nil()
+                            && let Some((_, Some(constraint))) = generics.iter().find(|(generic, _)| *generic == name)
+                        {
+                            bound = arg_ranges.get(i)
+                                .and_then(|&(start, _)| self.ir.enclosing_generic_constraint(&own, start))
+                                .unwrap_or_else(|| constraint.clone());
+                        }
+                        generic_arg_indices.insert(name.clone(), i);
+                        substitutable_generic_names.insert(name.clone());
+                        generic_subs.insert(name, bound);
+                    }
                     // `T[K]` binds neither: the call types it from what binds them.
                     let binds = |name: &str| split_indexed_access(name).is_none();
                     if let Some(ValueType::TypeVariable(ref name)) = param_type {
@@ -4421,6 +4448,137 @@ impl<'a> Analysis<'a> {
         decl.map(|(_, subs)| subs).unwrap_or_default()
     }
 
+    /// What an argument binds the generics `names` to where its parameter's
+    /// `annotation` takes a generic class naming them: `Table<U>` given a value of
+    /// `Table<Row>`, or of a class inheriting one, binds `U` to `Row`. A generic the
+    /// argument says nothing about is left out.
+    fn class_argument_bindings(
+        &mut self,
+        annotation: &crate::annotations::AnnotationType,
+        names: &[String],
+        arg: ExprId,
+    ) -> Vec<(String, ValueType)> {
+        use crate::annotations::AnnotationType;
+        match annotation {
+            AnnotationType::Parameterized(base, args) => {
+                if let Some(substituted) = self.expand_parameterized_alias(base, args) {
+                    if !self.instantiations.enter(base, args) {
+                        return Vec::new();
+                    }
+                    let bindings = ensure_sufficient_stack(|| self.class_argument_bindings(&substituted, names, arg));
+                    self.instantiations.exit();
+                    return bindings;
+                }
+                if !annotation_type_references_type_params(annotation, names) {
+                    return Vec::new();
+                }
+                let mut bindings = Vec::new();
+                if let Some(type_args) = self.type_args_as_class(arg, base) {
+                    for (annotation, ty) in args.iter().zip(type_args) {
+                        if let Some(ty) = ty {
+                            self.bind_type_argument(annotation, ty, names, &mut bindings);
+                        }
+                    }
+                }
+                bindings
+            }
+            AnnotationType::NonNil(inner) => ensure_sufficient_stack(|| self.class_argument_bindings(inner, names, arg)),
+            AnnotationType::Union(members) | AnnotationType::Intersection(members) => {
+                members.iter().flat_map(|member| ensure_sufficient_stack(|| self.class_argument_bindings(member, names, arg))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Bind the generics `annotation`, a type argument of a parameter's class, names
+    /// from `ty`, the argument's in its place: `U`, `U?`, `U[]` or `table<K, V>`.
+    fn bind_type_argument(
+        &mut self,
+        annotation: &crate::annotations::AnnotationType,
+        ty: ValueType,
+        names: &[String],
+        bindings: &mut Vec<(String, ValueType)>,
+    ) {
+        use crate::annotations::AnnotationType;
+        match annotation {
+            AnnotationType::Simple(name) => {
+                if names.contains(name) && !bindings.iter().any(|(bound, _)| bound == name) {
+                    bindings.push((name.clone(), ty));
+                }
+            }
+            AnnotationType::NonNil(inner) => ensure_sufficient_stack(|| self.bind_type_argument(inner, ty, names, bindings)),
+            AnnotationType::Union(members) => {
+                let is_nil = |member: &AnnotationType| matches!(member, AnnotationType::Simple(name) if name == "nil");
+                let mut others = members.iter().filter(|member| !is_nil(member));
+                let stripped = ty.strip_nil();
+                if let (Some(member), None) = (others.next(), others.next())
+                    && !matches!(&stripped, ValueType::Nil)
+                    && !matches!(&stripped, ValueType::Union(types) if types.is_empty())
+                {
+                    ensure_sufficient_stack(|| self.bind_type_argument(member, stripped, names, bindings));
+                }
+            }
+            AnnotationType::Array(element) => {
+                if let ValueType::Table(Some(idx)) = ty
+                    && let Some(ty) = self.ir.element_under(idx, KeyKinds::LIST)
+                {
+                    ensure_sufficient_stack(|| self.bind_type_argument(element, ty, names, bindings));
+                }
+            }
+            AnnotationType::Parameterized(base, args) if base == "table" && args.len() == 2 => {
+                if let ValueType::Table(Some(idx)) = ty {
+                    let (key, value) = self.iterated_types(idx);
+                    for (annotation, ty) in args.iter().zip([key, value]) {
+                        if let Some(ty) = ty {
+                            ensure_sufficient_stack(|| self.bind_type_argument(annotation, ty, names, bindings));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The type args the value of `expr` has as a `class`, by position, `None` for one
+    /// nothing gives: its own, or those the class it is of inherits `class` with
+    /// (`---@class PriceTable : Table<PriceRow>`). `None` for a value of another class,
+    /// or of one of several (`Table<A> | Table<B>`), whose args aren't known.
+    pub(super) fn type_args_as_class(&mut self, expr: ExprId, class: &str) -> Option<Vec<Option<ValueType>>> {
+        let ty = self.resolve_expr(expr)?.strip_nil();
+        let (tables, type_args) = match ty {
+            ValueType::Table(Some(idx)) => (vec![idx], self.get_expr_type_args(expr)),
+            // A member's own args aren't kept, only those it inherits with.
+            ValueType::Intersection(members) => (members.iter().filter_map(|member| match member {
+                ValueType::Table(Some(idx)) => Some(*idx),
+                _ => None,
+            }).collect(), Vec::new()),
+            _ => return None,
+        };
+        let mut visited: HashSet<TableIndex> = HashSet::default();
+        let mut work: std::collections::VecDeque<(TableIndex, Vec<ValueType>)> =
+            tables.into_iter().map(|idx| (idx, type_args.clone())).collect();
+        while let Some((idx, args)) = work.pop_front() {
+            if !visited.insert(idx) { continue; }
+            for (table, bindings) in self.class_param_bindings(idx, &args) {
+                visited.insert(table);
+                let info = self.table(table);
+                if info.class_name.as_deref() == Some(class) {
+                    return Some(info.class_type_params.iter()
+                        .map(|param| bindings.get(param).cloned())
+                        .collect());
+                }
+                // A parent named without args may inherit `class` with some. That of a
+                // map class's instantiation (`instantiate_map_class`) is the class.
+                for &parent in &info.parent_classes {
+                    let instance = self.table(parent).class_name == info.class_name;
+                    let args = if instance && table == idx { args.clone() } else { Vec::new() };
+                    work.push_back((parent, args));
+                }
+            }
+        }
+        None
+    }
+
     fn bind_receiver_type_args(
         &mut self,
         func_idx: FunctionIndex,
@@ -4594,7 +4752,12 @@ impl<'a> Analysis<'a> {
 
     /// The intersection of `members`, substituted for generics: nested intersections
     /// flattened (a variadic generic's binding), and one member for each class.
-    fn intersection_of(&self, members: Vec<ValueType>) -> ValueType {
+    fn intersection_of(&self, mut members: Vec<ValueType>) -> ValueType {
+        // A member bound to `nil` (`Mixin(f, mixin)`'s `T1` from a call
+        // passing `nil`) adds no members to the others.
+        if members.iter().any(|t| !matches!(t, ValueType::Nil)) {
+            members.retain(|t| !matches!(t, ValueType::Nil));
+        }
         let flat: Vec<_> = members.into_iter()
             .flat_map(|t| match t {
                 ValueType::Intersection(inner) => inner,
@@ -4698,17 +4861,12 @@ impl<'a> Analysis<'a> {
                 // unbound degrades to just `U`. Only an unbound one: a member bound
                 // to a type variable of the calling function (`Mixin(f, mixin)` with
                 // `mixin: T1`) is that function's generic, which its own callers bind.
-                let mut subst: Vec<_> = types.iter()
+                let subst: Vec<_> = types.iter()
                     .filter_map(|t| match t {
                         ValueType::TypeVariable(name) if !subs.contains_key(name) => self.indexed_access_type(name, subs),
                         _ => Some(self.substitute_generics_within(t, subs, keys, in_progress)),
                     })
                     .collect();
-                // A member bound to `nil` (`Mixin(f, mixin)`'s `T1` from a call
-                // passing `nil`) adds no members to the others.
-                if subst.iter().any(|t| !matches!(t, ValueType::Nil)) {
-                    subst.retain(|t| !matches!(t, ValueType::Nil));
-                }
                 self.intersection_of(subst)
             }
             ValueType::Function(Some(func_idx)) => {

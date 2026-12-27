@@ -123,6 +123,60 @@ Every non-nil member of a union type argument must be compatible:
 `Container<boolean?>` passes as a `Container<boolean>`, but
 `Container<boolean | number>` warns.
 
+### Inferring from a type argument
+
+A `@generic` used as a type argument of a parameter's class is inferred from the argument's own type argument, in any position:
+
+```lua
+---@class PriceRow
+---@field itemString string
+---@field price number
+
+---@class Table<T>
+---@class Map<K, V>
+
+---@generic U
+---@param tbl Table<U>
+---@return U
+local function FirstRow(tbl) end
+
+---@generic V
+---@param map Map<any, V>
+---@return V
+local function AnyValue(map) end
+
+---@type Table<PriceRow>
+local prices
+---@type Map<string, number>
+local counts
+
+local row = FirstRow(prices)   -- row: PriceRow
+local count = AnyValue(counts) -- count: number
+```
+
+It also works for a class that inherits the parameter's class, such as `---@class PriceTable : Table<PriceRow>`.
+
+With `@return self<...>`, a method can combine the type it infers with its receiver's:
+
+```lua
+---@class BagRow
+---@field itemString string
+---@field quantity number
+
+---@class Query<T>
+local Query = {}
+
+---@generic U
+---@param other Table<U>
+---@param field string
+---@return self<T & U>
+function Query:InnerJoin(other, field) end
+
+---@type Query<BagRow>
+local query
+local joined = query:InnerJoin(prices, "itemString") -- joined: Query<BagRow & PriceRow>
+```
+
 ### Parameterized inheritance
 
 A subclass that forwards its type parameters to a parameterized parent inherits the
@@ -186,6 +240,8 @@ getField(cfg, "bogus")  -- generic-constraint-mismatch: "bogus" is not a field o
 ```
 
 The LS also provides string literal completions for keyof-constrained parameters - typing `getField(cfg, "")` will suggest `enabled`, `name`, `value`.
+
+When `T` is an intersection (`A & B`), the fields of every member are valid keys.
 
 This pattern is useful for WoW addon code that needs to safely access fields by name:
 
