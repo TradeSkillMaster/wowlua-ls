@@ -692,3 +692,21 @@ local function BadAnnotations(unit, value) end
 ---@return secret<number, string>
 local function BadSecretArity() return 1 end
 -- ^ diag: malformed-annotation ~secret<...> expects exactly one type argument
+
+-- A class inside `secret<...>` isn't its own type argument, and keeps those it has.
+---@class SecretBox<T>
+local SecretBox = {}
+---@return T
+---@diagnostic disable-next-line: missing-return
+function SecretBox:Get() end
+---@class SecretRow
+---@field n number
+---@return secret<SecretRow>
+---@return secret<SecretRow>
+---@return secret<SecretBox<number>>
+---@diagnostic disable-next-line: missing-return
+local function SecretClasses() end
+local firstRow, laterRow, laterBox = SecretClasses()
+--    ^ hover: (local) firstRow: SecretRow {
+--               ^ hover: (local) laterRow: SecretRow {
+--                         ^ hover: (local) laterBox: SecretBox<number>

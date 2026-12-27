@@ -3851,6 +3851,17 @@ fn crossfile_self_ref_schema() {
 }
 
 #[test]
+fn built_type_arg() {
+    for lua_file in ["tests/built-type-arg/defs.lua", "tests/built-type-arg/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/built-type-arg"),
+        });
+    }
+}
+
+#[test]
 fn crossfile_built_name_wrapper() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/crossfile/built_name_user.lua",

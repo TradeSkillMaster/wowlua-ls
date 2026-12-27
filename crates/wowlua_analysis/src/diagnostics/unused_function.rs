@@ -351,10 +351,12 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
             let ValueType::String(Some(key)) = bound_type else {
                 continue;
             };
-            let Some(table_idx) = cr.resolve_keyof_target(ref_name) else {
+            let Some(tables) = cr.resolve_keyof_target(ref_name) else {
                 continue;
             };
-            record_keyof_handler_ref(&mut collector, table_idx, key);
+            for table_idx in tables {
+                record_keyof_handler_ref(&mut collector, table_idx, key);
+            }
         }
     }
 
@@ -369,10 +371,12 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
             continue;
         }
         let Expr::FunctionCall { args, .. } = analysis.ir.expr(call_expr_id) else { continue };
-        for (&arg_idx, &target) in &cr.keyof_arg_targets {
+        for (&arg_idx, targets) in &cr.keyof_arg_targets {
             let Some(&arg_expr) = args.get(arg_idx) else { continue };
             let Some(key) = analysis.ir.string_literals.get(&arg_expr) else { continue };
-            record_keyof_handler_ref(&mut collector, target, key);
+            for &target in targets {
+                record_keyof_handler_ref(&mut collector, target, key);
+            }
         }
     }
 

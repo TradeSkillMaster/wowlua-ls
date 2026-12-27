@@ -107,3 +107,7 @@ pub enum Visibility {
 /// receiver table rather than another bound generic. See
 /// `CallResolution::resolve_keyof_target`.
 pub const KEYOF_SELF_TARGET: &str = "self";
+
+/// The type variable `built` is inside a `@return` type (`Table<built>`): one of the
+/// function's generics, which each call binds to its receiver's built type.
+pub const BUILT_GENERIC: &str = "built";

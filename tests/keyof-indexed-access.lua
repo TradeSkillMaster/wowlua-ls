@@ -880,3 +880,78 @@ local p1, p2, p3 = columns:Get("first", "second", "first")
 local columnsRow
 _ = columnsRow.first
 --             ^ refs: 874:11, 878:33, 878:52, 881:16
+
+-- An intersection's keys are those of all its members; with one whose keys aren't
+-- known, any key goes.
+---@class Extras
+---@field note string
+
+---@type Rows<Config & Extras>
+local merged = {}
+local mValue, mNote = merged:Get("value", "note")
+--    ^ hover: (local) mValue: number
+--            ^ hover: (local) mNote: string
+merged:Get("bogus")
+--         ^ diag: generic-constraint-mismatch
+merged:Get("")
+--          ^ comp: enabled, name, note, value  diag: generic-constraint-mismatch
+---@type Rows<Config & table>
+local openRows = {}
+openRows:Get("value", "bogus")
+---@type Extras
+local extras
+_ = extras.note
+--         ^ refs: 887:11, 891:44, 903:12
+
+-- A dictionary's keys are those of its key type, beside the named fields.
+---@class Counters : table<string, number>
+---@field total number
+
+---@type Rows<Counters>
+local counters = {}
+counters:Get("anything")
+---@type Rows<Config & table<string, number>>
+local mixedKeys = {}
+local mxValue, mxAny = mixedKeys:Get("value", "anything")
+--    ^ hover: (local) mxValue: number
+--             ^ hover: (local) mxAny: number
+---@type Rows<Config & number[]>
+local listed = {}
+listed:Get("bogus")
+--         ^ diag: generic-constraint-mismatch
+
+---@class KeyChecker<T>
+local KeyChecker = {}
+---@param field keyof T
+function KeyChecker:Has(field) end
+---@type KeyChecker<Counters>
+local counterKeys
+counterKeys:Has("anything")
+---@type KeyChecker<Extras & table<string, number>>
+local extraKeys
+extraKeys:Has("anything")
+---@type KeyChecker<Extras & number[]>
+local listKeys
+listKeys:Has(1)
+listKeys:Has("bogus")
+--           ^ diag: type-mismatch
+
+-- A table filled by key, whose key type comes from the writes.
+local handlers = {}
+---@param event string
+local function addHandler(event)
+    handlers[event] = function() return event end
+end
+---@generic T
+---@param target T
+---@param method keyof T | function
+local function registerHandler(target, method) end
+registerHandler(handlers, "OnFoo")
+---@generic A, B
+---@param a A
+---@param b B
+---@return A & B
+local function mixed(a, b) return a end
+registerHandler(mixed(extras, handlers), "OnFoo")
+registerHandler(mixed(extras, {}), "OnFoo")
+--                                 ^ diag: type-mismatch

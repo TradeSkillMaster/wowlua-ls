@@ -10,14 +10,15 @@ use super::hover::join_docs;
 
 impl AnalysisResult {
     /// If the String `token` is an argument whose parameter type is (or contains)
-    /// `keyof X`, return `X`'s table and the referenced key name.
+    /// `keyof X`, return the table of `X` holding the key it names, and the name.
     fn keyof_string_target(&self, token: &SyntaxToken) -> Option<(TableIndex, String)> {
         let (arg_index, _param_index, call_res) = self.call_resolution_for_arg(token)?;
-        let &target = call_res.keyof_arg_targets.get(&arg_index)?;
+        let targets = call_res.keyof_arg_targets.get(&arg_index)?;
         let name = keyof_string_value(token.text())?;
         if name.is_empty() {
             return None;
         }
+        let &target = targets.iter().find(|&&idx| self.get_field(idx, &name).is_some()).or(targets.first())?;
         Some((target, name))
     }
 

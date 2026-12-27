@@ -132,3 +132,59 @@ local state = Schema:AddString("name"):CreateState()
 state.name             -- string (from builder)
 state:GetValue("name") -- inherited from State
 ```
+
+## Containers of the built type
+
+`built` can also be used inside another type in `@return`, for a builder whose final call returns something that holds rows of the built type:
+
+```lua
+---@class Table<T>
+local Table = {}
+
+---@generic K: keyof T
+---@param ... K
+---@return ...T[K]
+function Table:GetMany(...) end
+
+---@return Table<built>
+function Schema:Commit() end
+
+local db = Schema.Create("BagRow"):AddString("itemString"):AddNumber("quantity"):Commit()
+-- db has type Table<BagRow>
+local item, quantity = db:GetMany("itemString", "quantity") -- string, number?
+db:GetMany("quantty") -- generic-constraint-mismatch
+```
+
+The fields belong to the row, not the table: `db.itemString` is an [`undefined-field`](/reference/diagnostics). (`@return built : Table` would put them on the table itself.) Any type works around it, such as `built[]`, `table<string, built>`, `built?` or `fun(): built`. A built type without a `@built-name` is shown by its fields: `Table<{itemString: string}>`.
+
+A builder that differs between branches (`if x then schema = schema:AddString("a") else … end`) has the fields of all of them. One that may have fields the file doesn't show, such as a parameter, what a helper function returns, or one given a field whose name isn't a string literal, gives `Table<{itemString: string} & table>`: its known fields are typed, and other names are accepted.
+
+### Adding to a row type
+
+In `self<...>`, `built` lets a method add a field to an object that already has a row type. It includes the field the call itself adds:
+
+```lua
+---@class Query<T>
+local Query = {}
+
+---@generic K: keyof T
+---@param ... K
+---@return ...T[K]
+function Query:First(...) end
+
+---@generic V
+---@param name string
+---@param fieldType `V`
+---@builds-field 1 V
+---@return self<T & built>
+function Query:WithField(name, fieldType) end
+
+---@type Query<BagRow>
+local query
+
+local withTotal = query:WithField("total", "number")
+-- withTotal has type Query<BagRow & {total: number}>
+local item, total = withTotal:First("itemString", "total") -- string, number
+```
+
+Chained calls keep adding fields, and `query` itself keeps its original row type.

@@ -4067,6 +4067,7 @@ impl<'a> Analysis<'a> {
                 effective_generics.push((tp.clone(), constraint));
             }
         }
+        effective_generics.extend(crate::annotations::built_generic(&annotations.returns));
         // Shadow so all downstream code (resolve, validation) sees class type params.
         let generics = &effective_generics;
 

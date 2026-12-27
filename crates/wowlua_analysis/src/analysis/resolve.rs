@@ -3526,8 +3526,8 @@ impl<'a> Analysis<'a> {
             return Vec::new();
         }
         self.ir.call_resolutions.iter()
-            .filter(|(_, cr)| cr.keyof_arg_targets.values().any(|&t| {
-                self.ir.keyof_source_tables(t).iter().any(|src| extended.contains(src))
+            .filter(|(_, cr)| cr.keyof_arg_targets.values().any(|tables| {
+                self.ir.keyof_source_tables(tables).iter().any(|src| extended.contains(src))
             }))
             .map(|(&id, _)| id)
             .collect()
@@ -4851,6 +4851,7 @@ impl<'a> Analysis<'a> {
                     if has_none {
                         self.decay_placeholder_functions(&mut types);
                     }
+                    self.merge_builders(&mut types);
                     Some(self.ir.dedupe_union_tables(ValueType::make_union(types)))
                 };
             }
@@ -4881,7 +4882,12 @@ impl<'a> Analysis<'a> {
                     lhs_type
                 };
                 return match (lhs_type, rhs_type) {
-                    (Some(l), Some(r)) => self.resolve_binary_op(op, l, r),
+                    (Some(mut l), Some(mut r)) => {
+                        if op == Operator::Or {
+                            self.merge_or_builders(&mut l, &mut r);
+                        }
+                        self.resolve_binary_op(op, l, r)
+                    }
                     // When RHS is guaranteed falsy, returning it alone ignores
                     // the unknown LHS and causes false-positive redundant-and
                     // downstream (e.g. `local info = ctx.f and ctx.f() or nil`).

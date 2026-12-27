@@ -63,6 +63,8 @@ Quick reference for every annotation wowlua-ls supports. For detailed usage and 
 | `@builds-field idx type` | Builder method adds a field. | [Builder Pattern](/guide/builder-pattern) |
 | `@return built` | Return the accumulated built type. | [Builder Pattern](/guide/builder-pattern) |
 | `@return built : Parent` | Built type with parent class. | [Builder Pattern](/guide/builder-pattern) |
+| `@return Table<built>` | The built type inside another type: a type argument, `built[]`, `built?`, … | [Builder Pattern](/guide/builder-pattern#containers-of-the-built-type) |
+| `@return self<T & built>` | The receiver, with the built fields added to its type argument. | [Builder Pattern](/guide/builder-pattern#adding-to-a-row-type) |
 | `@built-name idx` | Name the built type from a string argument. | [Builder Pattern](/guide/builder-pattern) |
 | `@built-extends` | Built type inherits from receiver's built type. | [Builder Pattern](/guide/builder-pattern) |
 | `@return self` | Method returns the receiver (for chaining). | [Builder Pattern](/guide/builder-pattern) |
@@ -353,7 +355,7 @@ The built-in WoW types the game resolves without regard to case are declared thi
 | `A & B` | Intersection |
 | `T[]` | Array |
 | `T[K]` | Indexed access: field type of K on T. A variadic return `...T[K]` with `@param ... K` gives [one value per key](/guide/generics#variadic-keys) |
-| `keyof T` | A string that is one of `T`'s field/method names (see below) |
+| `keyof T` | A string that is one of `T`'s field/method names, for an intersection those of all its members (see below). For a dictionary (`table<string, V>`), any key of its key type |
 | `secret<T>` | A `T` that may be a [secret value](/guide/secrets) (retail); `T\|secret<T>` means the same. As a parameter type with a generic `T`, it binds `T` to the argument's type without its secrecy (`secretunwrap`) |
 | `[T1, T2]` | Tuple: fixed-shape table (`{ [1]: T1, [2]: T2 }`) |
 | `T?` | Optional (`T \| nil`) |

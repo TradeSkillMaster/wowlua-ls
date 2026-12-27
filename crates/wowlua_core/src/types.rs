@@ -1145,6 +1145,22 @@ impl ValueType {
         }
     }
 
+    /// The tables whose fields are the keys of `keyof` this type: a table, or each
+    /// member of an intersection of tables. `None` where a member isn't one, whose
+    /// keys aren't known.
+    pub fn keyof_tables(&self) -> Option<Vec<TableIndex>> {
+        match self {
+            ValueType::Table(Some(idx)) => Some(vec![*idx]),
+            ValueType::Intersection(members) => members.iter()
+                .map(|member| match member {
+                    ValueType::Table(Some(idx)) => Some(*idx),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
     /// Check if this type contains any type variables (shallow — doesn't look inside Function/Table indices).
     pub fn contains_type_variable(&self) -> bool {
         match self {
@@ -2214,10 +2230,10 @@ pub struct CallResolution {
     /// those callers before repurposing this field.
     pub receiver_table_idx: Option<TableIndex>,
     /// For arguments whose parameter type is (or contains) `keyof X`, the resolved
-    /// target table keyed by 0-based argument index (excluding `self`). Populated in
+    /// target tables keyed by 0-based argument index (excluding `self`). Populated in
     /// `record_call_resolution` when the keyof is flattened to its key union, so
     /// go-to-definition and hover on the string literal can jump to the named field.
-    pub keyof_arg_targets: crate::collections::HashMap<usize, TableIndex>,
+    pub keyof_arg_targets: crate::collections::HashMap<usize, Vec<TableIndex>>,
 }
 
 impl CallResolution {
@@ -2235,25 +2251,22 @@ impl CallResolution {
         bindings
     }
 
-    /// Resolve the table whose fields define the valid keys for a `keyof X`
+    /// Resolve the tables whose fields define the valid keys for a `keyof X`
     /// generic constraint at this call site:
     /// - `keyof self` returns `receiver_table_idx` (populated for method calls only)
-    /// - `keyof T` looks up T's binding in `generic_subs`, returning its
-    ///   `Table` index when bound
+    /// - `keyof T` looks up T's binding in `generic_subs`
+    ///   (`ValueType::keyof_tables`)
     ///
-    /// Returns `None` when the target isn't bound to a class table — which the
-    /// three keyof check sites (validation, completion, references) treat as
+    /// Returns `None` when the target isn't bound to tables — which the
+    /// keyof check sites (validation, completion, references) treat as
     /// "no constraint to enforce" (graceful no-op).
-    pub fn resolve_keyof_target(&self, ref_name: &str) -> Option<TableIndex> {
+    pub fn resolve_keyof_target(&self, ref_name: &str) -> Option<Vec<TableIndex>> {
         if ref_name == crate::annotations::KEYOF_SELF_TARGET {
-            self.receiver_table_idx
+            self.receiver_table_idx.map(|idx| vec![idx])
         } else {
             self.generic_subs.iter()
                 .find(|(n, _, _)| n == ref_name)
-                .and_then(|(_, vt, _)| match vt {
-                    ValueType::Table(Some(idx)) => Some(*idx),
-                    _ => None,
-                })
+                .and_then(|(_, vt, _)| vt.keyof_tables())
         }
     }
 }

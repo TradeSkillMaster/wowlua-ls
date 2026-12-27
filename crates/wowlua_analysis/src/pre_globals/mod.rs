@@ -5825,6 +5825,7 @@ impl PreResolvedGlobals {
                 effective_generic_annotations.push((tp.clone(), constraint));
             }
         }
+        effective_generic_annotations.extend(crate::annotations::built_generic(returns));
         let generic_annotations = effective_generic_annotations.as_slice();
         let mut arg_symbols = Vec::new();
         // Inject implicit self param for colon-defined methods, matching
