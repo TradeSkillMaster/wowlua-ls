@@ -115,7 +115,7 @@ impl DiagnosticPass for CallArity {
             let projected_f_idx: Option<FunctionIndex> = if let Some(crate::types::ProjectionKind::Params(ref proj_name)) = func.vararg_projection {
                 if *is_method_call {
                     if let Expr::FieldAccess { table: receiver_expr, .. } = analysis.ir.expr(*callee) {
-                        let type_args = analysis.get_check_time_type_args(*receiver_expr);
+                        let type_args = analysis.get_type_args_for_expr(*receiver_expr);
                         let param0 = func.param_annotations.first();
                         if let Some(crate::annotations::AnnotationType::Parameterized(_, type_arg_anns)) = param0 {
                             if type_args.len() == type_arg_anns.len() {

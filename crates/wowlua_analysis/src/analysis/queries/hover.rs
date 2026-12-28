@@ -437,17 +437,7 @@ impl AnalysisResult {
         let formatted = if !has_annotation {
             let mut type_args = self.get_type_args_for_expr(expr_id);
             if type_args.is_empty() {
-                if let Some(args) = self.call_type_args.get(&field_info.expr) {
-                    type_args = args.clone();
-                }
-                if type_args.is_empty() {
-                    for &extra in &field_info.extra_exprs {
-                        if let Some(args) = self.call_type_args.get(&extra) {
-                            type_args = args.clone();
-                            break;
-                        }
-                    }
-                }
+                type_args = self.ir.written_type_args(field_info, &self.call_type_args).cloned().unwrap_or_default();
             }
             if let Some(ref rt) = effective_type {
                 self.append_type_args_to_class(&formatted, rt, &type_args, access.map(|(_, offset)| offset))

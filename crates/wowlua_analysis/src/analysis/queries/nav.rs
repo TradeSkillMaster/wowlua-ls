@@ -111,26 +111,32 @@ impl AnalysisResult {
     ///
     /// This is the version-tracking logic shared by `type_definition_at` and `hover_at`.
     pub fn symbol_resolved_type_at(&self, symbol_idx: SymbolIndex, token_start: u32) -> Option<&ValueType> {
-        let symbol = self.sym(symbol_idx);
-        let is_param = self.is_param_symbol(symbol_idx);
+        let versions = &self.sym(symbol_idx).versions;
+        if symbol_idx.is_external() && !self.symbol_version_at.contains_key(&token_start) {
+            return versions.iter().rev().find_map(|v| v.resolved_type.as_ref());
+        }
+        versions.get(self.shown_version_at(symbol_idx, token_start))
+            .and_then(|v| v.resolved_type.as_ref())
+    }
+
+    /// The version of `symbol_idx` the name at `token_start` shows: the one a use
+    /// reads, or a declaration or assignment gives.
+    pub(super) fn shown_version_at(&self, symbol_idx: SymbolIndex, token_start: u32) -> usize {
         if let Some(&ver_idx) = self.symbol_version_at.get(&token_start) {
-            symbol.versions.get(ver_idx).and_then(|v| v.resolved_type.as_ref())
-        } else if is_param {
+            ver_idx
+        } else if self.is_param_symbol(symbol_idx) {
             // Always use the declaration version for params (the type from @param),
             // not a later version from reassignment in the body. That is version 0
             // unless the name repeats an earlier one in the parameter list.
-            let ver_idx = self.ir.repeated_param_versions.get(&token_start).copied().unwrap_or(0);
-            symbol.versions.get(ver_idx).and_then(|v| v.resolved_type.as_ref())
-        } else if !symbol_idx.is_external() {
+            self.ir.repeated_param_versions.get(&token_start).copied().unwrap_or(0)
+        } else if symbol_idx.is_external() {
+            0
+        } else {
             // Declaration site fallback: find the version whose def_node contains this
             // token. For redefined locals (`local x = 1; local x = ""`), each
             // redefinition creates a new version with its own def_node, so we must
             // match the token offset to the correct version rather than always using v0.
-            self.version_at_def_site(symbol_idx, token_start)
-                .or_else(|| symbol.versions.first())
-                .and_then(|v| v.resolved_type.as_ref())
-        } else {
-            symbol.versions.iter().rev().find_map(|v| v.resolved_type.as_ref())
+            self.version_index_at_def_site(symbol_idx, token_start).unwrap_or(0)
         }
     }
 
@@ -1448,10 +1454,15 @@ impl AnalysisResult {
     /// same `def_node` — we want the original declaration version, not a narrowed one
     /// (nor a global's entry version, ahead of the write it copies its node from).
     pub(super) fn version_at_def_site(&self, symbol_idx: SymbolIndex, token_start: u32) -> Option<&SymbolVersion> {
+        self.version_index_at_def_site(symbol_idx, token_start)
+            .map(|i| &self.sym(symbol_idx).versions[i])
+    }
+
+    fn version_index_at_def_site(&self, symbol_idx: SymbolIndex, token_start: u32) -> Option<usize> {
         self.sym(symbol_idx).versions.iter().enumerate()
             .find(|&(i, v)| v.def_node.start <= token_start && token_start < v.def_node.end
                 && !self.ir.is_marked_narrowing_only(symbol_idx, i))
-            .map(|(_, v)| v)
+            .map(|(i, _)| i)
     }
 
 }

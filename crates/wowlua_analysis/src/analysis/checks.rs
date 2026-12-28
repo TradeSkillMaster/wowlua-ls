@@ -339,34 +339,6 @@ impl AnalysisResult {
         None
     }
 
-    pub fn get_check_time_type_args(&self, expr_id: ExprId) -> Vec<ValueType> {
-        if let Some(args) = self.call_type_args.get(&expr_id) {
-            return args.clone();
-        }
-        match self.ir.expr(expr_id) {
-            Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::Grouped(inner) => {
-                ensure_sufficient_stack(|| self.get_check_time_type_args(*inner))
-            }
-            Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_check_time_type_args(*inner)),
-            Expr::SymbolRef(sym_idx, ver) => {
-                let sym = self.sym(*sym_idx);
-                if let Some(version) = sym.versions.get(*ver) {
-                    if !version.type_args.is_empty() {
-                        return version.type_args.clone();
-                    }
-                    if let Some(src_expr) = version.type_source
-                        && let Some(args) = self.call_type_args.get(&src_expr)
-                    {
-                        return args.clone();
-                    }
-                }
-                Vec::new()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-
     /// Check if a field with an annotation exists on a class table, its built table, or parents.
     pub fn class_has_annotated_field(&self, table_idx: TableIndex, field_name: &str) -> bool {
         let mut to_check = vec![table_idx];

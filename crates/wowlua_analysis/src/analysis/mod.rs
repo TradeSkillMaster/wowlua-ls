@@ -425,6 +425,28 @@ pub enum NarrowTarget {
     Field(SymbolIndex, Vec<String>),
 }
 
+/// Where a value a local can hold gets its type args
+/// ([`Ir::copied_type_arg_sources`]).
+pub enum TypeArgSource {
+    /// The args a `---@type` or `@param` declares for the local it was copied from.
+    Declared(Vec<ValueType>),
+    /// A field read or call, which carries its own.
+    Read(ExprId),
+}
+
+/// The type args every value of a local has, given each one's (`None` for a value
+/// that is read from the local itself): none when two differ or one has none.
+fn agreed_type_args(each: impl Iterator<Item = Option<Vec<ValueType>>>) -> Vec<ValueType> {
+    let mut agreed: Vec<ValueType> = Vec::new();
+    for args in each.flatten() {
+        if args.is_empty() || !(agreed.is_empty() || agreed == args) {
+            return Vec::new();
+        }
+        agreed = args;
+    }
+    agreed
+}
+
 /// What nil guards prove about the value read at one site
 /// (`AnalysisResult::nil_guard_at`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4330,6 +4352,85 @@ impl Ir {
         }
     }
 
+    /// What each value the version `ver` of `sym_idx` can hold gets its type args
+    /// from, where `version_type_args` finds none: the reads, calls and declared
+    /// locals it was copied from (`local q = self.q`, `local r = q`), one per
+    /// branch or operand where several may have given it (`a or b`, the writes an
+    /// upvalue can see). A `nil` says nothing. `None` when a value has no args to
+    /// give, or the version doesn't hold a generic class.
+    pub fn copied_type_arg_sources(
+        &self,
+        sym_idx: SymbolIndex,
+        ver: usize,
+        call_type_args: &HashMap<ExprId, Vec<ValueType>>,
+    ) -> Option<Vec<TypeArgSource>> {
+        let ty = self.sym(sym_idx).versions.get(ver)?.resolved_type.as_ref()?;
+        if !self.holds_generic_class(ty) {
+            return None;
+        }
+        let mut sources = Vec::new();
+        let mut seen: HashSet<(SymbolIndex, usize)> = HashSet::from_iter([(sym_idx, ver)]);
+        let mut pending = vec![self.sym(sym_idx).versions[ver].type_source?];
+        while let Some(expr) = pending.pop() {
+            if call_type_args.contains_key(&expr) {
+                sources.push(TypeArgSource::Read(expr));
+                continue;
+            }
+            match self.expr(expr) {
+                Expr::SymbolRef(s, v) => {
+                    if !seen.insert((*s, *v)) {
+                        continue;
+                    }
+                    let version = self.sym(*s).versions.get(*v)?;
+                    if !version.type_args.is_empty() {
+                        sources.push(TypeArgSource::Declared(version.type_args.clone()));
+                    } else if let Some(source) = version.type_source {
+                        pending.push(source);
+                    } else if !self.local_decl_symbols.contains(s) {
+                        return None;
+                    }
+                }
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
+                | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) | Expr::AssignNarrow { inner, .. } => pending.push(*inner),
+                Expr::BranchMerge(values) => pending.extend(values),
+                Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => pending.extend([*lhs, *rhs]),
+                Expr::BinaryOp { op: crate::ast::Operator::And, rhs, .. } => pending.push(*rhs),
+                Expr::Literal(ValueType::Nil | ValueType::Boolean(Some(false))) => {}
+                Expr::FieldAccess { .. } => sources.push(TypeArgSource::Read(expr)),
+                _ => return None,
+            }
+        }
+        Some(sources)
+    }
+
+    /// The type args the calls written to a field (`self.pool = NewPool("Button")`)
+    /// give its value: none where two writes give different ones, since a read may see
+    /// either. A write whose args aren't known says nothing.
+    pub fn written_type_args<'a>(
+        &'a self,
+        field: &FieldInfo,
+        call_type_args: &'a HashMap<ExprId, Vec<ValueType>>,
+    ) -> Option<&'a Vec<ValueType>> {
+        let writes = || std::iter::once(field.expr).chain(field.extra_exprs.iter().copied());
+        let args = writes().find_map(|write| call_type_args.get(&write))?;
+        writes()
+            .filter_map(|write| call_type_args.get(&write).or_else(|| match self.expr(write) {
+                Expr::SymbolRef(sym, ver) => self.version_type_args(*sym, *ver, call_type_args),
+                _ => None,
+            }))
+            .all(|other| other == args)
+            .then_some(args)
+    }
+
+    /// Whether `ty` is a class with type params, or has one among its members.
+    fn holds_generic_class(&self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Table(Some(idx)) => !self.table(*idx).class_type_params.is_empty(),
+            ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| self.holds_generic_class(m)),
+            _ => false,
+        }
+    }
+
     /// The type args a value typed by `at` carries for its class's params:
     /// `[number]` for `Box<number>`, `Box<number>?` or `Box<number>!`, and for a parameterized
     /// `@alias` the args of the class it stands for, in that class's order
@@ -5458,6 +5559,13 @@ pub struct Analysis<'a> {
     /// carry type arguments from a call's return to the assigned receiver, so
     /// that subsequent method calls on that receiver can re-substitute T.
     pub call_type_args: HashMap<ExprId, Vec<ValueType>>,
+    /// The arguments that had no type yet when a call's generics were bound, where the
+    /// parameter names a generic (keyed by func_expr): it has its constraint there, or
+    /// nothing.
+    untyped_generic_args: HashMap<ExprId, Vec<ExprId>>,
+    /// The calls resolved again once such an argument had a type
+    /// (`Analysis::take_calls_of_typed_arguments`).
+    retyped_argument_calls: HashSet<ExprId>,
     /// Generic substitutions computed at each call site (keyed by func_expr).
     /// Used by `resolve_overload_narrow` to substitute implicit generics
     /// (pass-through param TypeVariables) during sibling narrowing.
@@ -5472,6 +5580,17 @@ pub struct Analysis<'a> {
     /// re-materialize a fresh `Function(Some(idx))` per call site. Transient
     /// (per-Analysis), not serialized — dies with IR rebuild.
     pub field_type_args_cache: HashMap<(TableIndex, String), Vec<ValueType>>,
+    /// The type args of the reads a local was copied from, while
+    /// `copied_version_type_args` works out one local's: `None` for a read being
+    /// worked out, which may be read through the local (`node = node.next`), and for
+    /// one whose args only such a read has (`copied_args_pending`).
+    /// Without it, `node = c and node.left or node.right` a few times over would
+    /// visit every path. Emptied after each local, as a read's args may refine.
+    copied_read_args: HashMap<ExprId, Option<Vec<ValueType>>>,
+    /// Set by `copied_version_type_args` when a local was copied only from reads
+    /// still being worked out (`b = a.next`, asked for while working out `a = b.next`):
+    /// it has no args to give yet, rather than none.
+    copied_args_pending: bool,
     /// Class-level type-param substitutions (e.g. `T → string`) computed at each
     /// method call site, keyed by the method-name token's byte range. Carried to
     /// `AnalysisResult` so hover can show concrete bound types in the method
@@ -5927,9 +6046,13 @@ impl<'a> Analysis<'a> {
             merged_builders: HashMap::default(),
             nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
+            untyped_generic_args: HashMap::default(),
+            retyped_argument_calls: HashSet::default(),
             call_site_generic_subs: HashMap::default(),
             projected_calls: HashMap::default(),
             field_type_args_cache: HashMap::default(),
+            copied_read_args: HashMap::default(),
+            copied_args_pending: false,
             method_decl_subs: HashMap::default(),
             multi_return_siblings: HashMap::default(),
             chain_prefixes: narrowing::ChainPrefixCaches::default(),

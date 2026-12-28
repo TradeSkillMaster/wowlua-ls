@@ -223,6 +223,25 @@ fn long_chains_in_conditions_analyze_whole() {
     }
 }
 
+/// A walk over a generic class's fields, whose type args each step takes from the
+/// one before, works each step out once rather than once per path to it.
+#[test]
+fn branching_walks_of_a_generic_class_analyze_whole() {
+    let class = "---@class Tree<T>\n---@field left Tree<T>\n---@field right Tree<T>\n---@field value T\n\
+        ---@type Tree<number>\nlocal n\nlocal c, m = 1\n";
+    let walks = [
+        ("walk-if", "if c then n = n.left else n = n.right end\n"),
+        ("walk-or", "n = c and n.left or n.right\n"),
+        ("walk-upvalue", "local function f() n = n.left or n.right end\nf()\n"),
+        ("walk-mutual", "local function f() m = n.left n = m.right end\nf()\n"),
+    ];
+    for (name, step) in walks {
+        let outcome = analyze_on_small_stack(name, format!("{class}{}local x = n.value\n", step.repeat(40)));
+        assert!(outcome.safety_limits().is_empty(), "{name}: {:?}", outcome.safety_limits());
+        assert_eq!(outcome.x_type.as_deref(), Some("number"), "{name}");
+    }
+}
+
 /// Past the parser's limit the rest of a chain is left out, and `safety-limit`
 /// reports it on the chain's line, not at the top of the file; the code before
 /// and after still analyzes.

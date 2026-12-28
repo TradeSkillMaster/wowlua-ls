@@ -2088,6 +2088,18 @@ fn lateinit() {
     });
 }
 
+// A local copied from a field, call, parameter or other local keeps its type args.
+#[test]
+fn copied_type_args() {
+    for lua_file in ["tests/copied-type-args/defs.lua", "tests/copied-type-args/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/copied-type-args"),
+        });
+    }
+}
+
 // The type args of a generic class behind `!` (`Query<Row>!`), read in the file
 // declaring the field and from another.
 #[test]

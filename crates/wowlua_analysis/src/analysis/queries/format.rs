@@ -1263,9 +1263,7 @@ impl AnalysisResult {
                 ensure_sufficient_stack(|| self.get_type_args_for_expr(inner))
             }
             Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_type_args_for_expr(inner)),
-            Expr::SymbolRef(sym_idx, ver) => {
-                self.ir.version_type_args(sym_idx, ver, &self.call_type_args).cloned().unwrap_or_default()
-            }
+            Expr::SymbolRef(sym_idx, ver) => self.get_version_type_args(sym_idx, ver),
             Expr::FieldAccess { table, field, .. } => {
                 if let Some(args) = self.ir.bound_field_type_args.get(&expr_id) {
                     return args.clone();
@@ -1277,25 +1275,32 @@ impl AnalysisResult {
                 if let Some(cached) = self.field_type_args_cache.get(&(table_idx, field.clone())) {
                     return cached.clone();
                 }
-                if let Some(fi) = self.table(table_idx).fields.get(&field) {
-                    if let Some(args) = self.call_type_args.get(&fi.expr) {
-                        return args.clone();
-                    }
-                    for &extra in &fi.extra_exprs {
-                        if let Some(args) = self.call_type_args.get(&extra) {
-                            return args.clone();
-                        }
-                    }
-                }
-                Vec::new()
+                self.table(table_idx).fields.get(&field)
+                    .and_then(|fi| self.ir.written_type_args(fi, &self.call_type_args))
+                    .cloned()
+                    .unwrap_or_default()
             }
             _ => Vec::new(),
         }
     }
 
     pub(super) fn get_symbol_type_args(&self, sym_idx: SymbolIndex, token_start: u32) -> Vec<ValueType> {
-        let ver_idx = self.symbol_version_at.get(&token_start).copied().unwrap_or(0);
-        self.ir.version_type_args(sym_idx, ver_idx, &self.call_type_args).cloned().unwrap_or_default()
+        self.get_version_type_args(sym_idx, self.shown_version_at(sym_idx, token_start))
+    }
+
+    fn get_version_type_args(&self, sym_idx: SymbolIndex, ver: usize) -> Vec<ValueType> {
+        if let Some(args) = self.ir.version_type_args(sym_idx, ver, &self.call_type_args) {
+            return args.clone();
+        }
+        let Some(sources) = self.ir.copied_type_arg_sources(sym_idx, ver, &self.call_type_args) else {
+            return Vec::new();
+        };
+        crate::analysis::agreed_type_args(sources.into_iter().map(|source| Some(match source {
+            crate::analysis::TypeArgSource::Declared(args) => args,
+            // A read's own args are found, not worked out through its receiver, so
+            // this doesn't come back to the local.
+            crate::analysis::TypeArgSource::Read(read) => self.get_type_args_for_expr(read),
+        })))
     }
 
     pub(super) fn format_type_args(&self, type_args: &[ValueType]) -> String {

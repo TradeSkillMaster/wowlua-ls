@@ -844,8 +844,16 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            let mut untyped: Vec<ExprId> = Vec::new();
             for (i, arg_expr_id) in args.iter().enumerate() {
-                if let Some(arg_type) = self.resolve_expr(*arg_expr_id) {
+                let arg_type = self.resolve_expr(*arg_expr_id);
+                if arg_type.is_none()
+                    && param_annotations.get(i + self_offset)
+                        .is_some_and(|ann| crate::pre_globals::annotation_type_references_type_params(ann, &generic_names))
+                {
+                    untyped.push(*arg_expr_id);
+                }
+                if let Some(arg_type) = arg_type {
                     // Check if this param's type is a TypeVariable. Use the
                     // parameter's declaration version rather than the last: a param
                     // reassigned in the body (`msg = gsub(msg, ...)`) has its
@@ -986,6 +994,11 @@ impl<'a> Analysis<'a> {
                         }
                     }
                 }
+            }
+            if untyped.is_empty() {
+                self.untyped_generic_args.remove(&func_expr_id);
+            } else {
+                self.untyped_generic_args.insert(func_expr_id, untyped);
             }
             // Receiver binding now runs before the arg-inference loop above.
 
@@ -2679,6 +2692,42 @@ impl<'a> Analysis<'a> {
         }
         let fn_generics = func.generic_constraints_raw.clone();
         self.cache_parameterized_return_type_args(expr_id, &raw, &fn_generics, generic_subs, context);
+    }
+
+    /// The calls returning a generic class whose type args were worked out before an
+    /// argument binding one had the type it has by now, each once: a function reading
+    /// `private.manager` above the one that writes `private.manager =
+    /// Manager.Create(state)` resolves that call before `state`.
+    pub(super) fn take_calls_of_typed_arguments(&mut self) -> Vec<ExprId> {
+        if self.untyped_generic_args.is_empty() {
+            return Vec::new();
+        }
+        let mut calls: Vec<ExprId> = self.call_type_args.keys().copied()
+            .filter(|call| !self.retyped_argument_calls.contains(call))
+            .collect();
+        calls.sort_by_key(|call| call.val());
+        calls.retain(|&call| {
+            let Expr::FunctionCall { func, .. } = *self.expr(call) else { return false };
+            let Some(args) = self.untyped_generic_args.get(&func).cloned() else { return false };
+            args.into_iter().any(|arg| self.resolve_expr(arg).is_some())
+                && self.resolve_expr(call).is_some_and(|ty| self.ir.holds_generic_class(&ty))
+        });
+        self.retyped_argument_calls.extend(&calls);
+        calls
+    }
+
+    /// Resolve `calls` again, once the expression cache is cleared, then every other
+    /// call with type args, which may come from theirs (`Create(state):Suppress()`):
+    /// before the calls that read any of them.
+    pub(super) fn retype_calls_of_typed_arguments(&mut self, calls: &[ExprId]) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut others: Vec<ExprId> = self.call_type_args.keys().copied().collect();
+        others.sort_by_key(|call| call.val());
+        for call in calls.iter().chain(&others) {
+            self.resolve_expr(*call);
+        }
     }
 
     /// Compute the final call return type from `@return` annotations, synthesized
@@ -4879,17 +4928,18 @@ impl<'a> Analysis<'a> {
             }
             Expr::AssignNarrow { inner, .. } => ensure_sufficient_stack(|| self.get_expr_type_args(inner)),
             Expr::SymbolRef(sym_idx, ver) => {
-                self.ir.version_type_args(sym_idx, ver, &self.call_type_args).cloned().unwrap_or_default()
+                if let Some(args) = self.ir.version_type_args(sym_idx, ver, &self.call_type_args) {
+                    return args.clone();
+                }
+                self.copied_version_type_args(sym_idx, ver)
             }
             Expr::FieldAccess { table, field, .. } => {
                 if let Some(ValueType::Table(Some(table_idx))) = self.resolve_expr(table) {
                     if let Some(cached) = self.field_type_args_cache.get(&(table_idx, field.clone())) {
                         return cached.clone();
                     }
-                    let fi_info = self.table(table_idx).fields.get(&field).map(|fi| {
-                        (fi.annotation_type_raw.clone(), fi.expr, fi.extra_exprs.clone())
-                    });
-                    if let Some((raw_ann, field_expr, extra_exprs)) = fi_info {
+                    let raw_ann = self.table(table_idx).fields.get(&field).map(|fi| fi.annotation_type_raw.clone());
+                    if let Some(raw_ann) = raw_ann {
                         if let Some(type_arg_anns) = raw_ann.as_ref().and_then(|r| self.ir.class_type_arg_anns(r, self.annotation_names_ext_first)) {
                             // The params of the receiver's class and its ancestors, one
                             // of which declares the field.
@@ -4907,7 +4957,9 @@ impl<'a> Analysis<'a> {
                             if resolved.iter().any(ValueType::contains_type_variable) {
                                 let subs = self.field_class_param_subs(table, table_idx, &field);
                                 if subs.is_empty() {
-                                    self.ir.bound_field_type_args.remove(&expr_id);
+                                    if !self.copied_args_pending {
+                                        self.ir.bound_field_type_args.remove(&expr_id);
+                                    }
                                     return resolved;
                                 }
                                 let bound: Vec<ValueType> = resolved.iter().map(|a| self.substitute_generics_deep(a, &subs)).collect();
@@ -4922,13 +4974,10 @@ impl<'a> Analysis<'a> {
                         // generic bound from a builder-built argument resolves from the
                         // base class to the precise built subtype only late), so caching
                         // an early value poisons every later read. Re-read each time.
-                        if let Some(args) = self.call_type_args.get(&field_expr) {
+                        if let Some(args) = self.table(table_idx).fields.get(&field)
+                            .and_then(|fi| self.ir.written_type_args(fi, &self.call_type_args))
+                        {
                             return args.clone();
-                        }
-                        for extra in &extra_exprs {
-                            if let Some(args) = self.call_type_args.get(extra) {
-                                return args.clone();
-                            }
                         }
                     }
                     // Deferred constructor self-field: the coarse cross-file scan
@@ -4954,6 +5003,38 @@ impl<'a> Analysis<'a> {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The type args a local's value copied from others has: the ones they agree on
+    /// (`Ir::copied_type_arg_sources`).
+    fn copied_version_type_args(&mut self, sym_idx: SymbolIndex, ver: usize) -> Vec<ValueType> {
+        let Some(sources) = self.ir.copied_type_arg_sources(sym_idx, ver, &self.call_type_args) else {
+            return Vec::new();
+        };
+        let outermost = self.copied_read_args.is_empty();
+        let outer_pending = self.copied_args_pending;
+        let mut only_pending = !sources.is_empty();
+        let args = super::agreed_type_args(sources.into_iter().map(|source| match source {
+            super::TypeArgSource::Declared(args) => Some(args),
+            super::TypeArgSource::Read(read) => {
+                if let Some(known) = self.copied_read_args.get(&read) {
+                    return known.clone();
+                }
+                self.copied_read_args.insert(read, None);
+                self.copied_args_pending = false;
+                let args = ensure_sufficient_stack(|| self.get_expr_type_args(read));
+                if self.copied_args_pending && !args.iter().any(|a| !a.contains_type_variable()) {
+                    return None;
+                }
+                self.copied_read_args.insert(read, Some(args.clone()));
+                Some(args)
+            }
+        }).inspect(|args| only_pending &= args.is_none()));
+        self.copied_args_pending = !outermost && (outer_pending || only_pending);
+        if outermost {
+            self.copied_read_args.clear();
+        }
+        args
     }
 
     // ── Generic substitution ─────────────────────────────────────────────────

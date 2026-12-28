@@ -438,6 +438,10 @@ impl<'a> Analysis<'a> {
                 if self.propagate_passthrough_return_overloads() {
                     new_resolution = true;
                 }
+                let retyped_calls = self.take_calls_of_typed_arguments();
+                if !retyped_calls.is_empty() {
+                    new_resolution = true;
+                }
                 if !new_resolution {
                     // Last, reads waiting on element types that never resolved
                     // settle; only those still pending need another pass.
@@ -461,6 +465,7 @@ impl<'a> Analysis<'a> {
                 // Builder chain call results are preserved via `builder_call_memo` so
                 // re-resolution doesn't duplicate the built tables.
                 self.resolved_expr_cache.fill(None);
+                self.retype_calls_of_typed_arguments(&retyped_calls);
                 // Repopulate pending_calls and symbol-backed FunctionCalls so call-site
                 // diagnostics (type-mismatch, need-check-nil) re-emit against the refreshed
                 // param types. Without this, calls drained on their first resolution
@@ -511,6 +516,13 @@ impl<'a> Analysis<'a> {
                                 | Expr::BranchMerge(_))
                                 || self.narrows_own_version(SymbolIndex(si), expr_id)
                                 || case_readers.contains(&(SymbolIndex(si), vi))
+                                // A read of what a call resolved again gave.
+                                || !retyped_calls.is_empty() && matches!(self.ir.exprs[expr_id.val()],
+                                    Expr::FieldAccess { .. }
+                                    | Expr::BracketIndex { .. }
+                                    | Expr::ForInVar { .. }
+                                    | Expr::SymbolRef(..)
+                                    | Expr::Grouped(_))
                             {
                                 pending.push((SymbolIndex(si), vi));
                             }
