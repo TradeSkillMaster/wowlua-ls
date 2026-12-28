@@ -2350,6 +2350,33 @@ pub enum Expr {
     Unknown,
 }
 
+impl Expr {
+    /// Add the expressions this one's type is computed from to `out`. A table
+    /// constructor's or function's are its fields' and returns', read from it.
+    pub fn push_operands(&self, out: &mut Vec<ExprId>) {
+        match self {
+            Expr::Literal(_) | Expr::SymbolRef(..) | Expr::FunctionDef(_) | Expr::TableConstructor(_)
+            | Expr::VarArgs(..) | Expr::Unknown => {}
+            Expr::BinaryOp { lhs, rhs, .. } => out.extend([*lhs, *rhs]),
+            Expr::UnaryOp { operand: inner, .. } | Expr::Grouped(inner) | Expr::FieldAccess { table: inner, .. }
+            | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
+            | Expr::CastAdd(inner, _) | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) => out.push(*inner),
+            Expr::FunctionCall { func, args, .. } => {
+                out.push(*func);
+                out.extend(args);
+            }
+            Expr::BracketIndex { table, key, .. } => out.extend([*table, *key]),
+            Expr::AssignNarrow { inner, rhs } => out.extend([*inner, *rhs]),
+            Expr::OverloadNarrow { inner, func_expr, .. } => out.extend([*inner, *func_expr]),
+            Expr::ForInVar { iterator_call, state_expr, .. } => {
+                out.push(*iterator_call);
+                out.extend(state_expr);
+            }
+            Expr::BranchMerge(values) => out.extend(values),
+        }
+    }
+}
+
 /// Narrowing direction for a multi-return sibling, used by `Expr::OverloadNarrow`
 /// to filter return-only overloads at a given return position.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2389,6 +2416,9 @@ pub struct DeferredSiblingNarrowing {
     pub siblings: Vec<(usize, SymbolIndex)>,
     pub scope: ScopeIndex,
     pub narrowed: Vec<(usize, NarrowKind)>,
+    /// The first expression lowered after the guard. A read lowered before it, in the
+    /// scope an early exit narrows the rest of, comes before the guard.
+    pub guarded_from: ExprId,
 }
 
 #[cfg(test)]

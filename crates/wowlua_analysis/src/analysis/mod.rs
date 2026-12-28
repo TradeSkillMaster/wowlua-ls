@@ -4319,7 +4319,7 @@ impl Ir {
                 Expr::SymbolRef(..) => src,
                 Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::StripTruthy(inner)
                 | Expr::CastRemove(inner, _) | Expr::TypeFilter(inner, _) => *inner,
-                Expr::AssignNarrow { inner, .. } => *inner,
+                Expr::AssignNarrow { inner, .. } | Expr::OverloadNarrow { inner, .. } => *inner,
                 _ => return None,
             };
             // Each step goes to an earlier version, so the walk ends.
@@ -5462,6 +5462,9 @@ pub struct Analysis<'a> {
     /// Used by `resolve_overload_narrow` to substitute implicit generics
     /// (pass-through param TypeVariables) during sibling narrowing.
     pub call_site_generic_subs: HashMap<ExprId, HashMap<String, ValueType>>,
+    /// The call whose values a call's `returns<F>` stands for, by the outer call's callee
+    /// expression (one per call site, shared by its return slots).
+    projected_calls: HashMap<ExprId, resolve_call::ProjectedCall>,
     /// Cache of materialized field type args (Gap 1). Keyed by (enclosing
     /// table, field name); value is the resolved type-argument list.
     /// Populated lazily in `get_expr_type_args`'s FieldAccess branch so that
@@ -5516,7 +5519,8 @@ pub struct Analysis<'a> {
     binding_awaits_elements: bool,
     /// The calls that waited on a variadic generic's argument with no type yet
     /// (`Mixin(f, M)` before `M` resolves), or on the field a `T[K]` they return
-    /// names (`indexed_access_waits`): the fixpoint and the deferred field
+    /// names (`indexed_access_waits`), or on what the unannotated function a
+    /// `returns<F>` stands for returns: the fixpoint and the deferred field
     /// writes go first, then they resolve again with `variadic_settled`, giving
     /// what never resolved `any`.
     variadic_waiting_calls: HashSet<ExprId>,
@@ -5924,6 +5928,7 @@ impl<'a> Analysis<'a> {
             nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
             call_site_generic_subs: HashMap::default(),
+            projected_calls: HashMap::default(),
             field_type_args_cache: HashMap::default(),
             method_decl_subs: HashMap::default(),
             multi_return_siblings: HashMap::default(),

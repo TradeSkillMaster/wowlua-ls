@@ -1682,6 +1682,15 @@ fn generics_projections_e2e() {
 }
 
 #[test]
+fn projected_calls() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/projected-calls.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn event_register_by_name() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/event-register-by-name/handler.lua",

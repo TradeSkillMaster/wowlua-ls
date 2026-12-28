@@ -12,6 +12,22 @@ pub(super) struct CallSiteInfo {
     pub(super) is_method_call: bool,
 }
 
+/// A call another call makes or takes the values of, for its `returns<F>`: `q.List(q,
+/// "name")` of `pcall(q.List, q, "name")`, `q:List("name")` of `select(1, q:List("name"))`.
+#[derive(Clone)]
+pub(super) struct ProjectedCall {
+    func: ExprId,
+    args: Vec<ExprId>,
+    arg_ranges: Vec<(u32, u32)>,
+    is_method_call: bool,
+    /// How many values it returns, where that is one for each key it passes (`...T[K]`),
+    /// and whether the last stands for any number of them.
+    pub(super) keyed_arity: Option<(usize, bool)>,
+    /// The expression each value asked for resolves under: what a call's resolution
+    /// records is kept by its expression, which only a call written out has.
+    slots: Vec<(usize, ExprId)>,
+}
+
 /// Outcome of resolving a generic, non-overload return type (`try_generic_return_type`).
 enum GenericReturn {
     /// The call result is this value.
@@ -677,6 +693,12 @@ impl<'a> Analysis<'a> {
             self.ir.unbound_access_calls.remove(&expr_id);
         }
 
+        // Whichever case it returns, where only one gives a value with type args.
+        let cases = self.func(func_idx).overloads.iter().filter(|o| o.is_return_only).count();
+        if cases > 0 {
+            self.cache_case_type_args(expr_id, func_idx, slot, &vec![true; cases], &generic_subs, context);
+        }
+
         // Extract receiver expression once for both overload self<R> and primary @return self.
         let receiver_expr_id = if let Expr::FieldAccess { table: receiver_expr, .. } = self.expr(*func).clone() {
             Some(receiver_expr)
@@ -717,8 +739,9 @@ impl<'a> Analysis<'a> {
         }
 
         // returns<F> projection for this return slot.
+        self.note_projected_call(func_idx, *func, args, arg_ranges, &param_annotations, self_offset, &generic_subs);
         if let Some(vt) = self.try_returns_projection(func_idx, ret_index, matching_overload, &generic_subs, &func_args, self_offset, args, func, expr_id) {
-            return Some(vt);
+            return vt;
         }
 
         // Check if any return-only overload implies nil at this return position.
@@ -2203,7 +2226,7 @@ impl<'a> Analysis<'a> {
         args: &[ExprId],
         func: &ExprId,
         expr_id: ExprId,
-    ) -> Option<ValueType> {
+    ) -> Option<Option<ValueType>> {
         let last_proj_index = self.func(func_idx).return_projections.keys().max().copied();
         // Slots past the projection carry F's later values only when the projection
         // is the last `@return`: `@return returns<F>` then `@return string` is
@@ -2261,7 +2284,21 @@ impl<'a> Analysis<'a> {
                             ret_index
                         };
                         let effective_index = (ret_index - proj_base) + offset;
-                        let vt = f_returns.get(effective_index).cloned()
+                        let of_call = self.projected_call_value(*func, f_idx, effective_index, Some(expr_id));
+                        if let Some(None) = of_call {
+                            // What an unannotated function returns may never have a type:
+                            // the call resolves again once nothing can give it one, to the
+                            // types beside it (`pcall`'s message).
+                            let inferred = f_returns.is_empty();
+                            if !inferred || !self.call_arguments_settled() {
+                                if inferred {
+                                    self.variadic_waiting_calls.insert(expr_id);
+                                }
+                                return Some(None);
+                            }
+                        }
+                        let vt = of_call.flatten()
+                            .or_else(|| f_returns.get(effective_index).cloned())
                             .or_else(|| {
                                 if f_has_vararg && !f_returns.is_empty() {
                                     f_returns.last().cloned()
@@ -2320,9 +2357,115 @@ impl<'a> Analysis<'a> {
                             self.call_site_generic_subs.entry(*func)
                                 .or_insert_with(|| generic_subs.clone());
                         }
-                        return Some(vt);
+                        return Some(Some(vt));
                     }
         None
+    }
+
+    /// Record the call the `returns<F>` of a call to `func_idx` stands for
+    /// (`Analysis::projected_calls`), where its arguments show it: the last one, a call
+    /// `... returns<F>` takes the values of, or the function passed for `F` and the
+    /// arguments `... params<F>` passes it.
+    #[allow(clippy::too_many_arguments)] // threads call-resolution state from resolve_function_call; bundling adds indirection
+    fn note_projected_call(
+        &mut self,
+        func_idx: FunctionIndex,
+        callee: ExprId,
+        args: &[ExprId],
+        arg_ranges: &[(u32, u32)],
+        param_annotations: &[crate::annotations::AnnotationType],
+        self_offset: usize,
+        generic_subs: &HashMap<String, ValueType>,
+    ) {
+        use crate::types::ProjectionKind;
+        let outer = self.func(func_idx);
+        let Some(name) = outer.return_projections.values().find_map(|p| match p {
+            ProjectionKind::Return(name, _) => Some(name),
+            _ => None,
+        }) else { return };
+        let Some(&ValueType::Function(Some(f_idx))) = generic_subs.get(name) else { return };
+        let passed = outer.args.len().saturating_sub(self_offset);
+        let mut call = match &outer.vararg_projection {
+            Some(ProjectionKind::Return(of, _)) if of == name && args.len() > passed => {
+                let Some(&last) = args.last() else { return };
+                let Expr::FunctionCall { func, args, arg_ranges, ret_index: 0, is_method_call, .. } = self.expr(last) else { return };
+                ProjectedCall {
+                    func: *func, args: args.clone(), arg_ranges: arg_ranges.clone(),
+                    is_method_call: *is_method_call, keyed_arity: None, slots: vec![(0, last)],
+                }
+            }
+            Some(ProjectionKind::Params(of)) if of == name => {
+                let is_f = |at: &crate::annotations::AnnotationType| matches!(at, crate::annotations::AnnotationType::Simple(n) if n == name);
+                let Some(&func) = param_annotations.iter().position(is_f)
+                    .and_then(|pos| args.get(pos.checked_sub(self_offset)?)) else { return };
+                ProjectedCall {
+                    func, args: args.get(passed..).unwrap_or_default().to_vec(),
+                    arg_ranges: arg_ranges.get(passed..).unwrap_or_default().to_vec(),
+                    is_method_call: false, keyed_arity: None, slots: Vec::new(),
+                }
+            }
+            _ => return,
+        };
+        if let Some(known) = self.projected_calls.remove(&callee) {
+            call.slots = known.slots;
+        }
+        call.keyed_arity = self.call_key_arguments(f_idx, &call.args, 0)
+            .filter(|_| !call.is_method_call)
+            .and_then(|(keys, _)| Some((self.ir.keyed_call_arity(self.func(f_idx), &keys)?, keys.open)));
+        self.projected_calls.insert(callee, call);
+    }
+
+    /// The value at `index` of the call the `returns<F>` of the call through `callee`
+    /// stands for, `F` being `f_idx`, where what `F` returns depends on its call: `Some(None)`
+    /// while (or where) that call gives it no type. `None` where `F`'s declared returns
+    /// are the values' types as they are, or the arguments don't show the call. The type
+    /// args the value carries become `carrier`'s.
+    pub(super) fn projected_call_value(&mut self, callee: ExprId, f_idx: FunctionIndex, index: usize, carrier: Option<ExprId>) -> Option<Option<ValueType>> {
+        let f = self.func(f_idx);
+        let slot = f.effective_return_index(index);
+        if !f.return_annotations.is_empty() && slot >= f.return_annotations.len() {
+            return None;
+        }
+        let depends = !f.generics.is_empty()
+            || f.return_annotations.is_empty()
+            || (index == 0 && (f.returns_self || f.returns_built))
+            || f.return_annotations.get(slot).is_some_and(|ty| self.ir.names_type_variable(ty, &|_| true))
+            || f.return_annotations_raw.get(slot).is_some_and(|raw| raw.parameterized().is_some());
+        if !depends {
+            return None;
+        }
+        let call = self.projected_calls.get(&callee)?.clone();
+        let written = call.slots.iter().find(|(i, _)| *i == index).map(|(_, expr)| *expr);
+        let expr = written.unwrap_or_else(|| {
+            let expr = self.ir.push_expr(Expr::Unknown);
+            if let Some(call) = self.projected_calls.get_mut(&callee) {
+                call.slots.push((index, expr));
+            }
+            expr
+        });
+        let value = if matches!(self.expr(expr), Expr::Unknown) {
+            let value = ensure_sufficient_stack(|| self.resolve_function_call(expr, &call.func, &call.args, &call.arg_ranges, &index, CallSiteInfo {
+                is_method_call: call.is_method_call,
+            }));
+            // The call isn't written out, so what reads the calls of the file (the
+            // diagnostics, the usages) has the outer one alone.
+            self.ir.call_resolutions.remove(&expr);
+            value
+        } else {
+            self.resolve_expr(expr)
+        };
+        if let Some(carrier) = carrier {
+            if let Some(type_args) = self.call_type_args.get(&expr).cloned() {
+                self.call_type_args.insert(carrier, type_args);
+            }
+            if self.ir.unbound_access_calls.contains(&expr) {
+                self.ir.unbound_access_calls.insert(carrier);
+            }
+            if self.variadic_waiting_calls.contains(&expr) {
+                self.variadic_waiting_calls.insert(carrier);
+            }
+        }
+        Some(value)
     }
 
     /// Return type from a matched / ambiguous overload, merging union-alternative
@@ -2506,6 +2649,36 @@ impl<'a> Analysis<'a> {
         if !substituted_args.is_empty() {
             self.call_type_args.insert(expr_id, substituted_args);
         }
+    }
+
+    /// [`Self::cache_parameterized_return_type_args`] for the value at `slot` of a call to
+    /// `func_idx` returning one of the cases of its tuple-union `@return` that `possible`
+    /// marks, where one annotation of those has type args.
+    pub(super) fn cache_case_type_args(
+        &mut self,
+        expr_id: ExprId,
+        func_idx: FunctionIndex,
+        slot: usize,
+        possible: &[bool],
+        generic_subs: &HashMap<String, ValueType>,
+        context: ReturnContext,
+    ) {
+        let func = self.func(func_idx);
+        // A column of a tuple-union is the union of what its cases have there, in order.
+        let Some(crate::annotations::AnnotationType::Union(column)) = func.return_annotations_raw.get(slot) else { return };
+        // What `returns<F>` gives carries the args of the call it stands for.
+        if column.len() != possible.len() || func.return_projections.contains_key(&slot) {
+            return;
+        }
+        let mut parameterized = column.iter().zip(possible)
+            .filter(|(raw, possible)| **possible && raw.parameterized().is_some())
+            .map(|(raw, _)| raw);
+        let Some(raw) = parameterized.next().cloned() else { return };
+        if parameterized.any(|other| *other != raw) {
+            return;
+        }
+        let fn_generics = func.generic_constraints_raw.clone();
+        self.cache_parameterized_return_type_args(expr_id, &raw, &fn_generics, generic_subs, context);
     }
 
     /// Compute the final call return type from `@return` annotations, synthesized
@@ -2731,6 +2904,21 @@ impl<'a> Analysis<'a> {
                     self.call_type_args.insert(expr_id, args);
                     break;
                 }
+            }
+        }
+        // Likewise for the slots of correlated cases (`return pcall(f)`), where every
+        // return with type args there has the same.
+        if synthesized_return_only && !self.call_type_args.contains_key(&expr_id) {
+            let sources: Vec<ExprId> = self.func(func_idx).rets.iter()
+                .map(|&ret| self.sym(ret))
+                .filter(|sym| matches!(sym.id, SymbolIdentifier::FunctionRet(_, slot) if slot == ret_index))
+                .filter_map(|sym| sym.versions.first()?.type_source)
+                .collect();
+            let mut args: Vec<Vec<ValueType>> = sources.into_iter().map(|source| self.get_expr_type_args(source)).collect();
+            args.retain(|args| !args.is_empty());
+            args.dedup();
+            if let [args] = args.as_slice() {
+                self.call_type_args.insert(expr_id, args.clone());
             }
         }
         // If this function has generics and the return type still holds one this

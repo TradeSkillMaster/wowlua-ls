@@ -478,6 +478,19 @@ impl<'a> Analysis<'a> {
                 // Field writes drained on their first resolution lost their cached
                 // type with the clear above; nothing else re-resolves them.
                 pending_field_exprs = self.collect_pending_field_exprs(&symbol_exprs);
+                // One value of several a call gives, whose cases may only now be known, and
+                // its narrowings: what reads them follows.
+                let case_versions = self.ir.symbols.iter().enumerate()
+                    .flat_map(|(si, sym)| (0..sym.versions.len()).map(move |vi| (SymbolIndex(si), vi)))
+                    .filter(|&(si, vi)| self.ir.symbols[si.val()].versions[vi].type_source.is_some_and(|expr_id| {
+                        match self.ir.exprs[expr_id.val()] {
+                            Expr::OverloadNarrow { .. } => true,
+                            Expr::FunctionCall { .. } => self.multi_return_siblings.contains_key(&si),
+                            _ => false,
+                        }
+                    }))
+                    .collect();
+                let case_readers = self.version_readers(case_versions);
                 for (si, sym) in self.ir.symbols.iter().enumerate() {
                     for (vi, ver) in sym.versions.iter().enumerate() {
                         if let Some(expr_id) = ver.type_source {
@@ -497,6 +510,7 @@ impl<'a> Analysis<'a> {
                                 | Expr::BinaryOp { .. }
                                 | Expr::BranchMerge(_))
                                 || self.narrows_own_version(SymbolIndex(si), expr_id)
+                                || case_readers.contains(&(SymbolIndex(si), vi))
                             {
                                 pending.push((SymbolIndex(si), vi));
                             }
@@ -1237,6 +1251,55 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The versions typed by reading one of `versions` (`local n = a`, `a.x`, `a + 1`, a
+    /// call of a function returning it, and what reads those in turn), which may have
+    /// settled on the type it had before: a narrowing added, or refined, after they
+    /// resolved.
+    fn version_readers(&self, versions: Vec<(SymbolIndex, usize)>) -> HashSet<(SymbolIndex, usize)> {
+        let mut found = HashSet::default();
+        if versions.is_empty() {
+            return found;
+        }
+        let mut readers: HashMap<(SymbolIndex, usize), Vec<(SymbolIndex, usize)>> = HashMap::default();
+        let mut callers: HashMap<SymbolIndex, Vec<(SymbolIndex, usize)>> = HashMap::default();
+        for (si, sym) in self.ir.symbols.iter().enumerate() {
+            for (vi, version) in sym.versions.iter().enumerate() {
+                let reader = (SymbolIndex(si), vi);
+                let mut exprs: Vec<ExprId> = version.type_source.into_iter().collect();
+                let mut tables: HashSet<TableIndex> = HashSet::default();
+                while let Some(expr) = exprs.pop() {
+                    match self.expr(expr) {
+                        Expr::SymbolRef(read, ver) => readers.entry((*read, *ver)).or_default().push(reader),
+                        // Its own type is the table, but what reads that reads its fields.
+                        Expr::TableConstructor(table) if !table.is_external() && tables.insert(*table) => {
+                            let table = self.table(*table);
+                            exprs.extend(table.fields.values().flat_map(|f| std::iter::once(f.expr).chain(f.extra_exprs.iter().copied())));
+                            exprs.extend(&table.array_fields);
+                        }
+                        other => other.push_operands(&mut exprs),
+                    }
+                    if let Some(call) = self.ir.call_resolutions.get(&expr)
+                        && !call.func_idx.is_external()
+                    {
+                        for &ret in &self.func(call.func_idx).rets {
+                            callers.entry(ret).or_default().push(reader);
+                        }
+                    }
+                }
+            }
+        }
+        let mut queue = versions;
+        while let Some(version) = queue.pop() {
+            let reading = readers.get(&version).into_iter().chain(callers.get(&version.0)).flatten();
+            for &reader in reading {
+                if found.insert(reader) {
+                    queue.push(reader);
+                }
+            }
+        }
+        found
+    }
+
     /// Process deferred sibling narrowings from build_ir. These are multi-return siblings
     /// where the callee was a FieldAccess that couldn't be resolved at build time (cross-file).
     /// Now during the fixpoint loop, try to resolve the func_expr and check for return-only
@@ -1255,6 +1318,7 @@ impl<'a> Analysis<'a> {
         entries.sort_by_key(|e| e.narrowed.len());
         let mut remaining = Vec::new();
         let mut rewrote_any = false;
+        let mut narrowed_versions: Vec<(SymbolIndex, usize)> = Vec::new();
         for entry in entries {
             // Try to resolve the func expression to get the function type
             let func_type = self.resolve_expr(entry.func_expr);
@@ -1308,7 +1372,7 @@ impl<'a> Analysis<'a> {
                         // before this deferred narrowing ran and still point at the
                         // pre-narrow version. Redirect them to the OverloadNarrow
                         // version so downstream diagnostics see the narrowed type.
-                        if self.rewrite_sym_refs_in_subtree(sibling_idx, entry.scope, new_ver) {
+                        if self.rewrite_sym_refs_in_subtree(sibling_idx, entry.scope, new_ver, entry.guarded_from) {
                             rewrote_any = true;
                         }
                         // The post-block `BranchMerge` version was built in Phase 1
@@ -1320,6 +1384,7 @@ impl<'a> Analysis<'a> {
                             rewrote_any = true;
                         }
                         pending.push((sibling_idx, new_ver));
+                        narrowed_versions.push((sibling_idx, new_ver));
                     }
                 }
             } else if let Some(ValueType::Function(Some(func_idx))) = &func_type {
@@ -1342,6 +1407,12 @@ impl<'a> Analysis<'a> {
         // parent-pointer map in the IR.
         if rewrote_any {
             self.resolved_expr_cache.fill(None);
+            let stale = self.version_readers(narrowed_versions);
+            pending.retain(|version| !stale.contains(version));
+            // In the order they were declared, so mostly behind what they read.
+            let mut stale: Vec<_> = stale.into_iter().collect();
+            stale.sort_unstable();
+            pending.extend(stale);
         }
         self.deferred_sibling_narrowings = remaining;
     }
@@ -1500,6 +1571,8 @@ impl<'a> Analysis<'a> {
             })
             .max()
             .unwrap_or(0)
+            // `@return self` / `built` is no slot of either list.
+            .max(usize::from(func.returns_self || func.returns_built))
     }
 
     /// The trailing `returns<F>` projection of `callee` and the function the
@@ -1521,6 +1594,14 @@ impl<'a> Analysis<'a> {
         Some((slot, f_idx))
     }
 
+    /// The call `call`'s `returns<F>` stands for.
+    fn projected_call(&self, call: ExprId) -> Option<&super::resolve_call::ProjectedCall> {
+        match self.expr(call) {
+            Expr::FunctionCall { func, .. } => self.projected_calls.get(func),
+            _ => None,
+        }
+    }
+
     /// How many values the resolved call `call` returns when its callee ends in a
     /// `returns<F>` projection: the slots before the projection plus every value of
     /// the `F` this call bound. Likewise a value per key the call passes (`...T[K]`).
@@ -1529,7 +1610,8 @@ impl<'a> Analysis<'a> {
     /// `None` for a callee ending in neither.
     fn projected_call_arity(&self, call: ExprId, callee: FunctionIndex) -> Option<usize> {
         if let Some((slot, f_idx)) = self.call_projected_function(call, callee) {
-            return Some(slot + self.declared_return_arity(f_idx));
+            let keyed = self.projected_call(call).and_then(|c| c.keyed_arity);
+            return Some(slot + keyed.map_or_else(|| self.declared_return_arity(f_idx), |(arity, _)| arity));
         }
         let keys = self.ir.call_resolutions.get(&call)?.key_arguments.as_ref()?;
         self.ir.keyed_call_arity(self.func(callee), keys)
@@ -1556,16 +1638,22 @@ impl<'a> Analysis<'a> {
         if keys.is_some() {
             return self.call_cases(callee, context, &subs);
         }
+        let callee_expr = match self.expr(call) {
+            Expr::FunctionCall { func, .. } => Some(*func),
+            _ => None,
+        };
+        let keyed = self.projected_call(call).and_then(|c| c.keyed_arity);
         let projected = self.call_projected_function(call, callee).and_then(|(slot, f_idx)| {
-            let f = self.func(f_idx);
-            let f_returns = if f.return_annotations.is_empty() {
-                (0..self.declared_return_arity(f_idx))
-                    .map(|k| super::queries::return_type_at_slot(&self.ir, &f.rets, k))
-                    .collect::<Option<Vec<_>>>()?
-            } else {
-                f.return_annotations.clone()
-            };
-            Some((slot, f_returns, f.has_vararg_return))
+            let arity = keyed.map_or_else(|| self.declared_return_arity(f_idx), |(arity, _)| arity);
+            let returns = (0..arity).map(|k| {
+                let of_call = callee_expr.and_then(|callee| self.projected_call_value(callee, f_idx, k, None)).flatten();
+                let f = self.func(f_idx);
+                of_call.or_else(|| match f.return_annotations.is_empty() {
+                    true => super::queries::return_type_at_slot(&self.ir, &f.rets, k),
+                    false => f.return_annotations.get(f.effective_return_index(k)).cloned(),
+                })
+            }).collect::<Option<Vec<_>>>()?;
+            Some((slot, returns, keyed.map_or_else(|| self.func(f_idx).has_vararg_return, |(_, open)| open)))
         });
         for ovl in &mut overloads {
             if let Some((slot, f_returns, f_vararg)) = &projected
@@ -2042,7 +2130,7 @@ impl<'a> Analysis<'a> {
                     self.narrowing.narrowed.entry(scope_idx).or_default()
                         .insert(super::NarrowTarget::Symbol(sym_idx));
                     if let Some(new_ver) = self.ir.push_strip_nil_version(sym_idx, scope_idx) {
-                        self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, new_ver);
+                        self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, new_ver, ExprId(0));
                         pending.push((sym_idx, new_ver));
                     }
                 }
@@ -2072,7 +2160,7 @@ impl<'a> Analysis<'a> {
             // (the TypeFilter version was just pushed — direct the refs there).
             // Cache invalidation not needed: this runs within the standard fixpoint
             // iteration which re-resolves dependent expressions naturally.
-            self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, trigger_ver);
+            self.rewrite_sym_refs_in_subtree(sym_idx, scope_idx, trigger_ver, ExprId(0));
 
             // Propagate to multi-return siblings.
             let Some((call_func, MultiReturnGroup { members: siblings, .. })) = self.live_multi_return_group(sym_idx, scope_idx) else { continue };
@@ -2092,7 +2180,7 @@ impl<'a> Analysis<'a> {
                         if let Some(new_ver) = self.ir.push_overload_narrow_version(
                             sibling_idx, scope_idx, func_expr, ret_index, narrowed_info.clone(),
                         ) {
-                            self.rewrite_sym_refs_in_subtree(sibling_idx, scope_idx, new_ver);
+                            self.rewrite_sym_refs_in_subtree(sibling_idx, scope_idx, new_ver, ExprId(0));
                             pending.push((sibling_idx, new_ver));
                         }
                     }
@@ -2143,7 +2231,7 @@ impl<'a> Analysis<'a> {
                 self.push_type_narrowed_version(arg_sym_idx, vt.clone(), target_scope);
                 let new_ver = self.ir.symbols[arg_sym_idx.val()].versions.len() - 1;
                 self.ir.mark_narrowing_only_version(arg_sym_idx, new_ver);
-                self.rewrite_sym_refs_in_subtree(arg_sym_idx, target_scope, new_ver);
+                self.rewrite_sym_refs_in_subtree(arg_sym_idx, target_scope, new_ver, ExprId(0));
             }
             vararg_types.drain(..named.len().min(vararg_types.len()));
 
@@ -2222,13 +2310,16 @@ impl<'a> Analysis<'a> {
     /// invalidates the resolved-expression cache for each rewritten site, and prunes stale
     /// diagnostics that were emitted based on the pre-narrowing type.
     ///
+    /// Leaves the refs lowered before `from` as they are.
+    ///
     /// Only rewrites sites whose current version is STRICTLY LESS than `new_ver` so that
     /// re-invoking this helper is idempotent and so that assignment-created reassignment
     /// versions (which are newer) aren't clobbered by a narrowing update.
-    pub fn rewrite_sym_refs_in_subtree(&mut self, sym_idx: SymbolIndex, root_scope: ScopeIndex, new_ver: usize) -> bool {
+    pub fn rewrite_sym_refs_in_subtree(&mut self, sym_idx: SymbolIndex, root_scope: ScopeIndex, new_ver: usize, from: ExprId) -> bool {
         let Some(sites) = self.sym_ref_sites.get(&sym_idx).cloned() else { return false };
         let mut rewrote = false;
         for (expr_id, offset) in sites {
+            if expr_id < from { continue; }
             let Some(site_scope) = self.ir.scope_at_offset(offset) else { continue };
             if !self.is_scope_in_subtree(site_scope, root_scope) { continue; }
             let old_ver = if let Expr::SymbolRef(s, v) = self.ir.expr(expr_id) {
@@ -2429,7 +2520,9 @@ impl<'a> Analysis<'a> {
 
     /// Resolve an OverloadNarrow expression: filter return-only overloads by narrowed
     /// siblings and compute the union of types at `ret_index` across compatible overloads.
-    fn resolve_overload_narrow(&mut self, inner: ExprId, func_expr: ExprId, ret_index: usize, narrowed: &[(usize, NarrowKind)]) -> Option<ValueType> {
+    /// The type args the value carries for its class (`(true, Box<number>) | (false,
+    /// string)`) become `expr_id`'s.
+    fn resolve_overload_narrow(&mut self, expr_id: ExprId, inner: ExprId, func_expr: ExprId, ret_index: usize, narrowed: &[(usize, NarrowKind)]) -> Option<ValueType> {
         // Try to resolve the function to get its overloads
         let func_type = self.resolve_expr(func_expr);
         let func_idx = match &func_type {
@@ -2510,6 +2603,9 @@ impl<'a> Analysis<'a> {
                         // We have concrete types from compatible overloads.
                         // Skip Any values — they represent unrefined slots that
                         // will settle on later fixpoint iterations.
+                        let compatible_cases: Vec<bool> = overloads.iter()
+                            .map(|o| compatible.iter().any(|c| std::ptr::eq(*c, o)))
+                            .collect();
                         // Substitute implicit generics from the call site's
                         // argument types (cached during resolve_function_call).
                         // Try the func_expr cache first, then fall back to
@@ -2532,16 +2628,20 @@ impl<'a> Analysis<'a> {
                         // returns<F>) | (false, string)` where the success
                         // case's position 1+ needs F's projected return types.
                         let projs = self.func(func_idx).return_projections.clone();
-                        if !projs.is_empty() {
-                            types = types.into_iter().map(|t| {
-                                if !matches!(t, ValueType::Any | ValueType::Nil) {
-                                    return t;
-                                }
-                                self.resolve_projection_for_narrow(
-                                    &projs, ret_index, subs.as_ref(),
-                                ).unwrap_or(t)
-                            }).collect();
+                        if !projs.is_empty() && types.iter().any(|t| matches!(t, ValueType::Any | ValueType::Nil)) {
+                            let projected = match self.resolve_projection_for_narrow(expr_id, func_expr, &projs, ret_index, subs.as_ref()) {
+                                // The call `F` is made with has no type (yet).
+                                Some(None) => return None,
+                                projected => projected.flatten(),
+                            };
+                            if let Some(projected) = projected {
+                                types = types.into_iter()
+                                    .map(|t| if matches!(t, ValueType::Any | ValueType::Nil) { projected.clone() } else { t })
+                                    .collect();
+                            }
                         }
+                        let subs = subs.or(keyed.map(|(_, subs)| subs)).unwrap_or_default();
+                        self.cache_case_type_args(expr_id, func_idx, ret_index, &compatible_cases, &subs, ReturnContext::new(None, &unbound));
                         return Some(ValueType::make_union(types));
                     } else if has_any_synth {
                         // All compatible synthesized overloads have Any at this
@@ -2839,11 +2939,13 @@ impl<'a> Analysis<'a> {
     /// at a given return index — the projection resolves to `Any` during generic
     /// substitution, so we look up F's concrete binding and extract its return type.
     fn resolve_projection_for_narrow(
-        &self,
+        &mut self,
+        expr_id: ExprId,
+        callee: ExprId,
         projs: &crate::collections::HashMap<usize, ProjectionKind>,
         ret_index: usize,
         subs: Option<&crate::collections::HashMap<String, ValueType>>,
-    ) -> Option<ValueType> {
+    ) -> Option<Option<ValueType>> {
         // Find the projection — direct hit at ret_index, or expansion from a lower index.
         let (proj, proj_base) = projs.get(&ret_index).map(|p| (p, ret_index))
             .or_else(|| {
@@ -2855,8 +2957,13 @@ impl<'a> Analysis<'a> {
         let ProjectionKind::Return(name, _) = proj else { return None };
         let bound = subs?.get(name)?;
         let ValueType::Function(Some(f_idx)) = bound else { return None };
-        let f = self.func(*f_idx);
         let effective_index = ret_index - proj_base;
+        if let Some(value) = self.projected_call_value(callee, *f_idx, effective_index, Some(expr_id))
+            && (value.is_some() || !self.func(*f_idx).return_annotations.is_empty() || !self.call_arguments_settled())
+        {
+            return Some(value);
+        }
+        let f = self.func(*f_idx);
         f.return_annotations.get(effective_index).cloned()
             .or_else(|| {
                 if f.has_vararg_return && !f.return_annotations.is_empty() {
@@ -2865,6 +2972,7 @@ impl<'a> Analysis<'a> {
                     None
                 }
             })
+            .map(Some)
     }
 
     /// After the fixpoint loop, resolve deep field injections (e.g. `self._plot.dot = expr`)
@@ -4775,7 +4883,7 @@ impl<'a> Analysis<'a> {
                 let func_expr = *func_expr;
                 let ret_index = *ret_index;
                 let narrowed = narrowed.clone();
-                return self.resolve_overload_narrow(inner, func_expr, ret_index, &narrowed);
+                return self.resolve_overload_narrow(expr_id, inner, func_expr, ret_index, &narrowed);
             }
             Expr::CastAdd(inner, cast_type) => {
                 let inner = *inner;

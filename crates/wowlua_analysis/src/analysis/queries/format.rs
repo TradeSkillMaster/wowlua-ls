@@ -407,13 +407,14 @@ fn resolve_expr_type_uncleared(
                         }
                         return Some(ValueType::Table(None));
                     }
-            let ty = query_return_type_at_slot(ir, &func_info.rets, ret_index)?;
+            let ty = query_return_type_at_slot(ir, &func_info.rets, ret_index);
             // A call returning a bare `T[K]` it leaves unbound has no type of its own;
             // what holds the value (a field, a table) is of any.
             if ir.unbound_access_calls.contains(&expr_id) {
-                return Some(if ty.contains_nil() { ValueType::union(ValueType::Any, ValueType::Nil) } else { ValueType::Any });
+                let nil = ty.is_some_and(|ty| ty.contains_nil());
+                return Some(if nil { ValueType::union(ValueType::Any, ValueType::Nil) } else { ValueType::Any });
             }
-            Some(ty)
+            ty
         }
         Expr::BracketIndex { table, key, .. } => {
             let (table, key) = (*table, *key);
