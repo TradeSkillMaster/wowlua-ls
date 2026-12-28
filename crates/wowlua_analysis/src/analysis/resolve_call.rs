@@ -906,7 +906,7 @@ impl<'a> Analysis<'a> {
                                 // Preserve literal value for keyof constraint validation
                                 self.ir.key_argument_type(*arg_expr_id, arg_type.clone())
                             } else {
-                                arg_type.clone()
+                                self.with_type_args(*arg_expr_id, arg_type.clone())
                             };
                             // Backtick-bound primitives (string, number, boolean)
                             // are safe for sibling substitution. Class types are
@@ -961,7 +961,7 @@ impl<'a> Analysis<'a> {
                                     {
                                         self.resolve_backtick_arg(arg_expr_id, &stripped)
                                     } else {
-                                        stripped
+                                        self.with_type_args(*arg_expr_id, stripped)
                                     };
                                     generic_subs.insert(name.clone(), inferred.clone());
                                     generic_arg_indices.insert(name.clone(), i);
@@ -1021,7 +1021,7 @@ impl<'a> Analysis<'a> {
                 let non_vararg_count = func_args.len() - self_offset;
                 let excess: Vec<Option<ValueType>> = args.iter()
                     .skip(non_vararg_count)
-                    .map(|&arg_expr_id| self.resolve_expr(arg_expr_id))
+                    .map(|&arg_expr_id| self.resolve_expr(arg_expr_id).map(|ty| self.with_type_args(arg_expr_id, ty)))
                     .collect();
                 waits = !self.call_arguments_settled() && excess.iter().any(Option::is_none);
                 let excess_types: Vec<ValueType> = if waits {
@@ -2663,7 +2663,7 @@ impl<'a> Analysis<'a> {
             return;
         };
         let mut substituted_args: Vec<ValueType> = type_arg_anns.iter()
-            .map(|ta| self.resolve_annotation_type_mut_gen(ta, fn_generics).unwrap_or(ValueType::Any))
+            .map(|ta| self.resolve_nested_annotation(ta, fn_generics).unwrap_or(ValueType::Any))
             .collect();
         // One only an argument without a type would bind is that argument's unknown type,
         // not one the call says nothing of: `CreateFramePool("Frame", nil, template)` gives
@@ -2779,7 +2779,7 @@ impl<'a> Analysis<'a> {
             if let Some(type_arg_anns) = raw_ret.as_ref().and_then(|r| self.ir.class_type_arg_anns(r, self.annotation_names_ext_first)) {
                 let substituted_args: Vec<ValueType> = type_arg_anns.iter()
                     .map(|ta| {
-                        self.resolve_annotation_type_mut_gen(ta, &[])
+                        self.resolve_nested_annotation(ta, &[])
                             .unwrap_or(ValueType::Any)
                     })
                     .collect();
@@ -3180,9 +3180,7 @@ impl<'a> Analysis<'a> {
                         } else {
                             vt
                         };
-                        if let Some(v) = self.ir.param_decl_version_mut(inline_func_idx, j) {
-                            v.resolved_type = Some(vt);
-                        }
+                        self.ir.set_param_decl_type(inline_func_idx, j, vt);
                     }
                 }
                 // Propagate return types from fun() signature into inline function
@@ -3235,10 +3233,8 @@ impl<'a> Analysis<'a> {
                 for j in 0..self.func(expected_fn_idx).args.len() {
                     if !self.param_untyped(inline_func_idx, j) { continue; }
                     let vt = self.ir.param_decl_type(self.ir.func(expected_fn_idx), j).cloned();
-                    if let Some(vt) = vt
-                        && let Some(v) = self.ir.param_decl_version_mut(inline_func_idx, j)
-                    {
-                        v.resolved_type = Some(vt);
+                    if let Some(vt) = vt {
+                        self.ir.set_param_decl_type(inline_func_idx, j, vt);
                     }
                 }
                 // Propagate return types
@@ -3300,9 +3296,7 @@ impl<'a> Analysis<'a> {
                 ) else { continue };
                 if matches!(vt, ValueType::Any | ValueType::TypeVariable(_)) { continue; }
                 let vt = if param_info.optional { ValueType::union(vt, ValueType::Nil) } else { vt };
-                if let Some(v) = self.ir.param_decl_version_mut(inline_func_idx, j) {
-                    v.resolved_type = Some(vt);
-                }
+                self.ir.set_param_decl_type(inline_func_idx, j, vt);
             }
         }
     }
@@ -3407,9 +3401,7 @@ impl<'a> Analysis<'a> {
                     if !self.param_untyped(target_func_idx, self_off + pos) { continue; }
                     if let Some(vt) = self.resolve_annotation_with_class_generics(&p.typ, &[], &HashMap::default()) {
                         let vt = if p.optional { ValueType::union(vt, ValueType::Nil) } else { vt };
-                        if let Some(v) = self.ir.param_decl_version_mut(target_func_idx, self_off + pos) {
-                            v.resolved_type = Some(vt);
-                        }
+                        self.ir.set_param_decl_type(target_func_idx, self_off + pos, vt);
                         self.event_handler_typed_params.entry(target_func_idx).or_default().insert(self_off + pos);
                     }
                 }
@@ -3418,10 +3410,8 @@ impl<'a> Analysis<'a> {
             // `function(foo)` (rather than `function(...)`) consumes the varargs through
             // named params, so map payload[j] onto the j-th param after the vararg pos.
             for (j, vt) in vararg_types.iter().enumerate() {
-                if let Some(v) = self.ir.param_decl_version_mut(target_func_idx, self_off + vararg_pos + j)
-                    && v.resolved_type.is_none()
-                {
-                    v.resolved_type = Some(vt.clone());
+                if self.ir.param_decl_version_mut(target_func_idx, self_off + vararg_pos + j).is_some_and(|v| v.resolved_type.is_none()) {
+                    self.ir.set_param_decl_type(target_func_idx, self_off + vararg_pos + j, vt.clone());
                 }
             }
             // The callback's own `...` holds what its named params left.
@@ -3807,6 +3797,11 @@ impl<'a> Analysis<'a> {
                 if tables.is_empty()
                     || !tables.iter().all(|idx| self.ir.element_type_from_writes(*idx) && !field_maps.contains(idx))
                 {
+                    for table in tables {
+                        if !self.ir.table(table).array_fields.is_empty() {
+                            self.added_elements.entry(table).or_default().calls.push((call, pos));
+                        }
+                    }
                     continue;
                 }
                 for table_idx in tables {
@@ -3859,7 +3854,7 @@ impl<'a> Analysis<'a> {
 
     /// `call_element_writes` for the table argument at `pos` of `call`, read off
     /// the signature the call resolves to: a matching `@overload`, else the primary.
-    fn call_element_writes_at(&mut self, call: ExprId, pos: usize) -> Vec<ExprId> {
+    pub(super) fn call_element_writes_at(&mut self, call: ExprId, pos: usize) -> Vec<ExprId> {
         if let Some(values) = self.call_element_write_memo.get(&(call, pos)) {
             return values.clone();
         }
@@ -4008,9 +4003,7 @@ impl<'a> Analysis<'a> {
                         {
                             vt = recv_type.clone();
                         }
-                        if let Some(v) = self.ir.param_decl_version_mut(inline_func_idx, j) {
-                            v.resolved_type = Some(vt);
-                        }
+                        self.ir.set_param_decl_type(inline_func_idx, j, vt);
                     }
                 }
                 // Propagate event_params from the expected function to the inline callback
@@ -4652,7 +4645,7 @@ impl<'a> Analysis<'a> {
         class_gen_context: &[(String, Option<String>)],
         class_type_param_subs: &HashMap<String, ValueType>,
     ) -> Option<ValueType> {
-        let vt = self.resolve_annotation_type_mut_gen(ann, class_gen_context)?;
+        let vt = self.resolve_nested_annotation(ann, class_gen_context)?;
         if class_gen_context.is_empty() {
             Some(vt)
         } else {
@@ -4755,6 +4748,13 @@ impl<'a> Analysis<'a> {
                     return Vec::new();
                 }
                 let mut bindings = Vec::new();
+                // `table<K, Table<U>>`; one of bare generics binds structurally.
+                if base == "table" && !args.iter().all(|arg| matches!(arg, AnnotationType::Simple(_))) {
+                    if let Some(ty) = self.resolve_expr(arg) {
+                        self.bind_type_argument(annotation, ty.strip_nil(), names, &mut bindings);
+                    }
+                    return bindings;
+                }
                 if let Some(type_args) = self.type_args_as_class(arg, base) {
                     for (annotation, ty) in args.iter().zip(type_args) {
                         if let Some(ty) = ty {
@@ -4768,12 +4768,22 @@ impl<'a> Analysis<'a> {
             AnnotationType::Union(members) | AnnotationType::Intersection(members) => {
                 members.iter().flat_map(|member| ensure_sufficient_stack(|| self.class_argument_bindings(member, names, arg))).collect()
             }
+            // A list of the class (`Table<U>[]`); one of `U` itself binds structurally.
+            AnnotationType::Array(element) if !matches!(**element, AnnotationType::Simple(_))
+                && annotation_type_references_type_params(element, names) =>
+            {
+                let mut bindings = Vec::new();
+                if let Some(ty) = self.infer_array_element_type(arg) {
+                    self.bind_type_argument(element, ty, names, &mut bindings);
+                }
+                bindings
+            }
             _ => Vec::new(),
         }
     }
 
-    /// Bind the generics `annotation`, a type argument of a parameter's class, names
-    /// from `ty`, the argument's in its place: `U`, `U?`, `U[]` or `table<K, V>`.
+    /// Bind the generics `annotation`, part of a parameter's type, names from `ty`, the
+    /// argument's in its place: `U`, `U?`, `U[]`, `table<K, V>` or `Table<U>`.
     fn bind_type_argument(
         &mut self,
         annotation: &crate::annotations::AnnotationType,
@@ -4817,6 +4827,14 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            AnnotationType::Parameterized(base, args) => {
+                let (ty, type_args) = self.ir.split_instance(ty);
+                for (annotation, ty) in args.iter().zip(self.args_as_class(ty, type_args, base).unwrap_or_default()) {
+                    if let Some(ty) = ty {
+                        ensure_sufficient_stack(|| self.bind_type_argument(annotation, ty, names, bindings));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -4826,9 +4844,15 @@ impl<'a> Analysis<'a> {
     /// (`---@class PriceTable : Table<PriceRow>`). `None` for a value of another class,
     /// or of one of several (`Table<A> | Table<B>`), whose args aren't known.
     pub(super) fn type_args_as_class(&mut self, expr: ExprId, class: &str) -> Option<Vec<Option<ValueType>>> {
-        let ty = self.resolve_expr(expr)?.strip_nil();
-        let (tables, type_args) = match ty {
-            ValueType::Table(Some(idx)) => (vec![idx], self.get_expr_type_args(expr)),
+        let ty = self.resolve_expr(expr)?;
+        let type_args = self.get_expr_type_args(expr);
+        self.args_as_class(ty, type_args, class)
+    }
+
+    /// [`Self::type_args_as_class`] for a value of type `ty` with `type_args`.
+    fn args_as_class(&mut self, ty: ValueType, type_args: Vec<ValueType>, class: &str) -> Option<Vec<Option<ValueType>>> {
+        let (tables, type_args) = match ty.strip_nil() {
+            ValueType::Table(Some(idx)) => (vec![idx], type_args),
             // A member's own args aren't kept, only those it inherits with.
             ValueType::Intersection(members) => (members.iter().filter_map(|member| match member {
                 ValueType::Table(Some(idx)) => Some(*idx),
@@ -4970,12 +4994,12 @@ impl<'a> Analysis<'a> {
                                 .flat_map(|t| self.table(t).class_type_params.iter().map(|p| (p.clone(), None)))
                                 .collect();
                             let resolved: Vec<ValueType> = type_arg_anns.iter()
-                                .filter_map(|ta| self.resolve_annotation_type_mut_gen(ta, &class_params))
+                                .filter_map(|ta| self.resolve_nested_annotation(ta, &class_params))
                                 .collect();
                             // Args naming the declaring class's own params (`---@field
                             // inner Inner<T>` on `Outer<T>`) are bound by this receiver
                             // (`Outer<number>`), so they aren't the field's to cache.
-                            if resolved.iter().any(ValueType::contains_type_variable) {
+                            if resolved.iter().any(|arg| self.ir.names_type_variable(arg, &|_| true)) {
                                 let subs = self.field_class_param_subs(table, table_idx, &field);
                                 if subs.is_empty() {
                                     if !self.copied_args_pending {
@@ -5462,9 +5486,22 @@ impl<'a> Analysis<'a> {
             }
             ValueType::Table(Some(table_idx)) => {
                 let table = self.table(*table_idx);
+                if let Some(instance) = table.instance_of.as_deref().filter(|_| table.value_type.is_none()) {
+                    let crate::types::ClassInstance { class, type_args } = instance.clone();
+                    if in_progress.contains(vt) || !type_args.iter().any(|arg| self.ir.names_type_variable(arg, &|_| true)) {
+                        return vt.clone();
+                    }
+                    in_progress.push(vt.clone());
+                    let context = context.nested();
+                    let type_args = type_args.iter().map(|arg| self.substitute_generics_within(arg, subs, context, in_progress)).collect();
+                    in_progress.pop();
+                    return self.class_instance(class, type_args);
+                }
                 // A class only by its members' own types: one naming a type variable
                 // deeper is mostly a function's own generic, not worth a copy.
-                let has_tv = if table.class_name.is_some() {
+                let has_tv = if let Some(instance) = &table.instance_of {
+                    instance.type_args.iter().chain(&table.value_type).chain(&table.key_type).any(|ty| self.ir.names_type_variable(ty, &|_| true))
+                } else if table.class_name.is_some() {
                     table.value_type.iter().chain(&table.key_type).any(ValueType::contains_type_variable)
                         || table.fields.values().any(|fi| fi.annotation.as_ref().is_some_and(ValueType::contains_type_variable))
                 } else {
@@ -5478,6 +5515,7 @@ impl<'a> Analysis<'a> {
                 let old_key = table.key_type.clone();
                 let old_val = table.value_type.clone();
                 let class_name = table.class_name.clone();
+                let old_instance = table.instance_of.clone();
                 let class_type_params = table.class_type_params.clone();
                 let parent_classes = table.parent_classes.clone();
                 let array_fields = table.array_fields.clone();
@@ -5508,6 +5546,12 @@ impl<'a> Analysis<'a> {
                 let new_key = old_key.as_ref().map(|t| self.substitute_generics_within(t, subs, context, in_progress));
                 let new_val = old_val.as_ref().map(|t| self.substitute_generics_within(t, subs, context, in_progress));
                 let initial_value_type = old_initial.as_ref().map(|t| self.substitute_generics_within(t, subs, context, in_progress));
+                let instance_of = old_instance.map(|mut instance| {
+                    for arg in &mut instance.type_args {
+                        *arg = self.substitute_generics_within(arg, subs, context, in_progress);
+                    }
+                    instance
+                });
                 let elements_by_key = old_by_key.map(|by_key| {
                     Box::new(ElementsByKey(by_key.0.iter()
                         .map(|(kinds, t)| (*kinds, self.substitute_generics_within(t, subs, context, in_progress)))
@@ -5540,7 +5584,7 @@ impl<'a> Analysis<'a> {
                     fields, class_name, class_type_params, parent_classes,
                     array_fields, key_type: new_key, value_type: new_val,
                     accessors, call_func, call_func_is_metamethod, metatable_index,
-                    is_explicit_map, value_type_annotated, declared_shape, initial_value_type, elements_by_key,
+                    is_explicit_map, value_type_annotated, declared_shape, initial_value_type, elements_by_key, instance_of,
                     ..Default::default()
                 });
                 in_progress.pop();
@@ -6664,11 +6708,10 @@ impl<'a> Analysis<'a> {
         // Phase 3: Apply updates
         let mut progress = false;
         for (func_idx, pos, expected_type) in param_updates {
-            if let Some(v) = self.ir.param_decl_version_mut(func_idx, pos)
-                && v.resolved_type.is_none() {
-                    v.resolved_type = Some(expected_type);
-                    progress = true;
-                }
+            if self.ir.param_decl_version_mut(func_idx, pos).is_some_and(|v| v.resolved_type.is_none()) {
+                self.ir.set_param_decl_type(func_idx, pos, expected_type);
+                progress = true;
+            }
         }
 
         progress

@@ -974,7 +974,7 @@ impl<'a> Analysis<'a> {
                     && mb.iter().all(|y| ma.iter().any(|x| x == y || self.types_structurally_match(x, y, depth + 1)))
             }
             (ValueType::Table(Some(idx_a)), ValueType::Table(Some(idx_b))) => {
-                if idx_a == idx_b { return true; }
+                if self.ir.same_type(a, b) { return true; }
                 if depth > 8 { return false; }
                 let ta = self.ir.table(*idx_a);
                 let tb = self.ir.table(*idx_b);
@@ -991,11 +991,22 @@ impl<'a> Analysis<'a> {
                 let field_pairs: Vec<_> = ta.fields.iter()
                     .map(|(k, fa)| (fa.expr, tb.fields[k].expr))
                     .collect();
+                // Lists whose element type isn't set yet differ by the type args of what
+                // they hold (`{ NewPool("Frame") }`, `{ NewPool("Button") }`).
+                if containers[1] == (None, None) {
+                    let (held_a, held_b) = (self.held_instances(*idx_a), self.held_instances(*idx_b));
+                    let within = |a: &[ValueType], b: &[ValueType]| a.iter().all(|x| b.iter().any(|y| self.ir.same_type(x, y)));
+                    if !within(&held_a, &held_b) || !within(&held_b, &held_a) {
+                        return false;
+                    }
+                }
                 // Resolve all field expressions first (needs &mut self),
                 // then compare — recursing for nested table types.
-                let resolved: Vec<_> = field_pairs.into_iter()
-                    .map(|(ea, eb)| (self.resolve_expr(ea), self.resolve_expr(eb)))
-                    .collect();
+                let mut resolved = Vec::with_capacity(field_pairs.len());
+                for (ea, eb) in field_pairs {
+                    let mut field = |e: ExprId| self.resolve_expr(e).map(|ty| self.with_type_args(e, ty));
+                    resolved.push((field(ea), field(eb)));
+                }
                 containers.into_iter().chain(resolved).all(|(ra, rb)| match (ra, rb) {
                     (Some(a), Some(b)) => a == b || self.types_structurally_match(&a, &b, depth + 1),
                     (None, None) => true,
@@ -1028,6 +1039,19 @@ impl<'a> Analysis<'a> {
             }
             _ => false,
         }
+    }
+
+    /// The classes with type args among the positional elements of `table`.
+    fn held_instances(&mut self, table: TableIndex) -> Vec<ValueType> {
+        let mut held: Vec<ValueType> = Vec::new();
+        for element in self.table(table).array_fields.clone() {
+            if let Some(ty) = self.resolve_expr(element).map(|ty| self.with_type_args(element, ty))
+                && self.ir.holds_instance(&ty) && !held.contains(&ty)
+            {
+                held.push(ty);
+            }
+        }
+        held
     }
 
     /// After the fixpoint loop, infer `key_type`/`value_type` for table constructors
@@ -1084,14 +1108,14 @@ impl<'a> Analysis<'a> {
                 let mut new_types: Vec<ValueType> = Vec::new();
                 let mut all_resolved = true;
                 for (_, val_expr) in &bracket_fields {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(*val_expr) {
+                    if let Some(vt) = self.resolve_element_type(table_idx, *val_expr) {
                         if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
                     } else {
                         all_resolved = false;
                     }
                 }
                 for val_expr in call_writes {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(val_expr) {
+                    if let Some(vt) = self.resolve_element_type(table_idx, val_expr) {
                         if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&new_types, &vt) { new_types.push(vt); }
                     } else {
                         all_resolved = false;
@@ -1100,6 +1124,7 @@ impl<'a> Analysis<'a> {
                 if all_resolved && !new_types.is_empty() {
                     let new_vt = if new_types.len() == 1 { new_types.pop().unwrap() }
                                  else { ValueType::make_union(new_types) };
+                    let new_vt = self.with_agreed_type_args(table_idx, new_vt);
                     if self.ir.tables[table_idx.val()].value_type.as_ref() != Some(&new_vt) {
                         self.ir.tables[table_idx.val()].value_type = Some(new_vt);
                         made_progress = true;
@@ -1146,7 +1171,7 @@ impl<'a> Analysis<'a> {
                     all_resolved = false;
                 }
                 keyed_by_writes |= i >= constructor_bracket_count && !self.is_append_key(table_idx, *key_expr);
-                if let Some(vt) = self.resolve_expr_to_broad_type(*val_expr) {
+                if let Some(vt) = self.resolve_element_type(table_idx, *val_expr) {
                     // Nil assignments clear a slot — don't include nil in the inferred element type
                     if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                 } else {
@@ -1160,7 +1185,7 @@ impl<'a> Analysis<'a> {
                 key_types.push(ValueType::Number);
             }
             for val_expr in call_writes {
-                if let Some(vt) = self.resolve_expr_to_broad_type(val_expr) {
+                if let Some(vt) = self.resolve_element_type(table_idx, val_expr) {
                     if let Some(vt) = Self::written_element(vt) && !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                 } else {
                     all_resolved = false;
@@ -1175,7 +1200,7 @@ impl<'a> Analysis<'a> {
                     key_types.push(ValueType::Number);
                 }
                 for af in &array_fields {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(*af) {
+                    if let Some(vt) = self.resolve_element_type(table_idx, *af) {
                         if !self.is_structurally_duplicate_type(&val_types, &vt) { val_types.push(vt); }
                     } else {
                         all_resolved = false;
@@ -1196,7 +1221,7 @@ impl<'a> Analysis<'a> {
             if !array_fields.is_empty() && has_post_construction {
                 let mut initial_types: Vec<ValueType> = Vec::new();
                 for af in &array_fields {
-                    if let Some(vt) = self.resolve_expr_to_broad_type(*af)
+                    if let Some(vt) = self.resolve_element_type(table_idx, *af)
                         && !self.is_structurally_duplicate_type(&initial_types, &vt)
                     {
                         initial_types.push(vt);
@@ -1205,6 +1230,7 @@ impl<'a> Analysis<'a> {
                 if !initial_types.is_empty() {
                     let initial_vt = if initial_types.len() == 1 { initial_types.pop().unwrap() }
                                      else { ValueType::make_union(initial_types) };
+                    let initial_vt = self.with_agreed_type_args(table_idx, initial_vt);
                     self.ir.tables[table_idx.val()].initial_value_type = Some(initial_vt);
                 }
             }
@@ -1216,6 +1242,7 @@ impl<'a> Analysis<'a> {
             if matches!(&key, ValueType::Union(types) if types.is_empty()) { continue; }
             let val = if val_types.len() == 1 { val_types.pop().unwrap() }
                       else { ValueType::make_union(val_types) };
+            let val = self.with_agreed_type_args(table_idx, val);
             self.ir.tables[table_idx.val()].key_type = Some(key);
             self.ir.tables[table_idx.val()].value_type = Some(val);
             if keyed_by_writes {
@@ -1233,7 +1260,7 @@ impl<'a> Analysis<'a> {
     fn field_map_entries_agree(&mut self, table_idx: TableIndex) -> Option<bool> {
         let mut types = self.written_value_types(table_idx)?;
         for value in self.ir.tables[table_idx.val()].array_fields.clone() {
-            let vt = self.resolve_expr_to_broad_type(value)?;
+            let vt = self.resolve_element_type(table_idx, value)?;
             if !self.is_structurally_duplicate_type(&types, &vt) {
                 types.push(vt);
             }
@@ -1254,6 +1281,59 @@ impl<'a> Analysis<'a> {
     pub(super) fn resolve_expr_to_broad_type(&mut self, expr_id: ExprId) -> Option<ValueType> {
         let resolved = self.resolve_expr(expr_id)?;
         Some(Self::broaden_type(resolved))
+    }
+
+    /// The broad type of `expr_id` as an element of `table`, which it is written into,
+    /// with the type args its value has.
+    pub(super) fn resolve_element_type(&mut self, table: TableIndex, expr_id: ExprId) -> Option<ValueType> {
+        self.resolve_expr_to_broad_type(expr_id).map(|ty| self.with_element_type_args(table, expr_id, ty))
+    }
+
+    /// [`Self::with_type_args`] for `value` written into `table`: one keeping the element
+    /// already there (`t[k] = t[k] or New()`) has those of what it is otherwise.
+    pub(super) fn with_element_type_args(&mut self, table: TableIndex, value: ExprId, ty: ValueType) -> ValueType {
+        let mut own = value;
+        if let Expr::BinaryOp { op: Operator::Or, lhs, rhs } = *self.expr(self.ir.ungrouped(value))
+            && let Expr::BracketIndex { table: read, .. } | Expr::FieldAccess { table: read, .. } = *self.expr(self.ir.ungrouped(lhs))
+            && self.ir.find_table_index(read) == Some(table)
+        {
+            own = rhs;
+        }
+        self.with_type_args(own, ty)
+    }
+
+    /// `ty`, what the elements of `table` read as from some of the writes into it, with
+    /// its classes' type args only where every write has them: a list a constructor
+    /// starts (`{ NewPool("Frame") }`) is read by its elements, whatever is added later.
+    pub(super) fn with_agreed_type_args(&mut self, table: TableIndex, ty: ValueType) -> ValueType {
+        if table.is_external() || !self.ir.holds_instance(&ty) {
+            return ty;
+        }
+        let mut writes = self.ir.tables[table.val()].array_fields.clone();
+        writes.extend(self.ir.bracket_key_fields.get(&table).into_iter().flatten().map(|&(_, value)| value));
+        writes.extend(self.call_element_writes(table));
+        if let Some(super::AddedElements { values, calls }) = self.added_elements.get(&table).cloned() {
+            writes.extend(values);
+            for (call, pos) in calls {
+                writes.extend(self.call_element_writes_at(call, pos));
+            }
+        }
+        let agree = writes.into_iter().all(|write| {
+            let Some(written) = self.resolve_element_type(table, write) else { return false };
+            let known = Self::type_members(&ty);
+            Self::type_members(&written).iter()
+                .filter(|m| matches!(m, ValueType::Table(_)))
+                .all(|m| known.iter().any(|k| self.ir.same_type(k, m)))
+        });
+        if agree { ty } else { self.ir.split_instance(ty).0 }
+    }
+
+    /// The members of a union, or the one type `ty` is.
+    fn type_members(ty: &ValueType) -> &[ValueType] {
+        match ty {
+            ValueType::Union(members) => members,
+            single => std::slice::from_ref(single),
+        }
     }
 
     /// Strip specific literal values from a type, keeping only the broad category.
@@ -4664,6 +4744,11 @@ impl<'a> Analysis<'a> {
                 let ta = self.table(*ai);
                 let tb = self.table(*bi);
                 ta.class_name == tb.class_name
+                    && match (&ta.instance_of, &tb.instance_of) {
+                        (Some(a), Some(b)) => a.type_args.len() == b.type_args.len()
+                            && a.type_args.iter().zip(&b.type_args).all(|(a, b)| self.types_equivalent_depth(a, b, depth + 1)),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }
                     && self.opt_types_equivalent_depth(&ta.value_type, &tb.value_type, depth + 1)
                     && self.opt_types_equivalent_depth(&ta.key_type, &tb.key_type, depth + 1)
             }
@@ -4754,7 +4839,7 @@ impl<'a> Analysis<'a> {
         }
         self.resolve_depth += 1;
         let waits = self.placeholder_waits;
-        let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id));
+        let result = ensure_sufficient_stack(|| self.resolve_expr_inner(expr_id)).map(|ty| self.keep_type_args(expr_id, ty));
         self.resolve_depth -= 1;
         if let Some(slot) = self.resolving_exprs.get_mut(expr_id.val()) {
             *slot = false;
@@ -4866,6 +4951,19 @@ impl<'a> Analysis<'a> {
         if !types.contains(&ValueType::Function(None)) {
             types.push(ValueType::Function(None));
         }
+    }
+
+    /// The type of the value `expr_id`, found to be `ty`, with the type args it comes
+    /// with (an element of `Query<Row>[]`) kept beside it (`Ir::split_instance`).
+    fn keep_type_args(&mut self, expr_id: ExprId, ty: ValueType) -> ValueType {
+        let (ty, args) = self.ir.split_instance(ty);
+        if !args.is_empty() {
+            self.call_type_args.insert(expr_id, args);
+            self.element_type_args.insert(expr_id);
+        } else if self.element_type_args.remove(&expr_id) {
+            self.call_type_args.remove(&expr_id);
+        }
+        ty
     }
 
     fn resolve_expr_inner(&mut self, expr_id: ExprId) -> Option<ValueType> {

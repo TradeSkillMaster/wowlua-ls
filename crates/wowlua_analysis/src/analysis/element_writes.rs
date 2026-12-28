@@ -229,7 +229,7 @@ impl Analysis<'_> {
                 continue;
             }
             let resolved = if exact { self.resolve_expr(value) } else { self.resolve_expr_to_broad_type(value) };
-            let resolved = resolved.map(|ty| if self.replaces_method(value, &ty) { ValueType::Any } else { ty });
+            let resolved = resolved.map(|ty| if self.replaces_method(value, &ty) { ValueType::Any } else { self.with_element_type_args(idx, value, ty) });
             let value = match resolved {
                 Some(ty) => match Self::written_element(ty) {
                     Some(ty) => Some(ty),
@@ -260,7 +260,7 @@ impl Analysis<'_> {
             writes.push(ElementWrite { key, value });
         }
         for value in self.call_element_writes(idx) {
-            let value = match self.resolve_expr_to_broad_type(value) {
+            let value = match self.resolve_element_type(idx, value) {
                 Some(ty) => match Self::written_element(ty) {
                     Some(ty) => Some(ty),
                     None => continue,
@@ -621,6 +621,8 @@ impl Analysis<'_> {
             for (idx, key, value) in writes {
                 if !untyped.contains(&idx) {
                     self.ir.bracket_key_fields.entry(idx).or_default().push((key, value));
+                } else if !self.table(idx).array_fields.is_empty() {
+                    self.added_elements.entry(idx).or_default().values.push(value);
                 }
             }
             if pending.is_empty() && self.deferred_field_assignments.is_empty() {

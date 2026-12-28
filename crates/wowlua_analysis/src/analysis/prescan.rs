@@ -1816,8 +1816,8 @@ impl<'a> Analysis<'a> {
         if !parent_name.contains('<') { return None; }
         let AnnotationType::Parameterized(base, args) = crate::annotations::parse_type(parent_name) else { return None };
         if base == "table" && args.len() == 2 {
-            let key_vt = self.resolve_annotation_type_mut_gen(&args[0], generics)?;
-            let value_vt = self.resolve_annotation_type_mut_gen(&args[1], generics)?;
+            let key_vt = self.resolve_nested_annotation(&args[0], generics)?;
+            let value_vt = self.resolve_nested_annotation(&args[1], generics)?;
             return Some((key_vt, value_vt));
         }
         let (_, key_vt, value_vt) = self.instantiate_map_signature(&base, &args, generics)?;
@@ -1850,8 +1850,8 @@ impl<'a> Analysis<'a> {
         if !self.instantiations.enter(base, args) {
             return Some((class_idx, None, None));
         }
-        let key_vt = self.resolve_annotation_type_mut_gen(&key, generics);
-        let value_vt = self.resolve_annotation_type_mut_gen(&value, generics);
+        let key_vt = self.resolve_nested_annotation(&key, generics);
+        let value_vt = self.resolve_nested_annotation(&value, generics);
         self.instantiations.exit();
         Some((class_idx, key_vt, value_vt))
     }
@@ -1864,23 +1864,87 @@ impl<'a> Analysis<'a> {
         if key_type.is_none() && value_type.is_none() {
             return Some(ValueType::Table(Some(class_idx)));
         }
-        let class = self.ir.table(class_idx);
-        let mut parent_classes = vec![class_idx];
-        parent_classes.extend(class.parent_classes.iter().copied());
+        let type_args = if self.instantiations.enter(base, args) {
+            let type_args = args.iter()
+                .map(|arg| self.resolve_nested_annotation(arg, generics).unwrap_or(ValueType::Any))
+                .collect();
+            self.instantiations.exit();
+            type_args
+        } else {
+            vec![ValueType::Any; args.len()]
+        };
         let instance = TableInfo {
-            class_name: class.class_name.clone(),
-            class_type_params: class.class_type_params.clone(),
-            accessors: class.accessors.clone(),
-            parent_classes,
-            metatable_index: Some(class_idx),
             value_type_annotated: value_type.is_some(),
             key_type,
             value_type,
-            ..Default::default()
+            ..self.ir.table(class_idx).instance(class_idx, type_args)
         };
         let table_idx = TableIndex(self.ir.tables.len());
         self.ir.tables.push(instance);
         Some(ValueType::Table(Some(table_idx)))
+    }
+
+    /// The type of an annotation that is part of another's (an element, a parameter, a
+    /// type argument): there `Class<args>` keeps its args (`TableInfo::instance_of`).
+    pub(super) fn resolve_nested_annotation(&mut self, at: &AnnotationType, generics: &[(String, Option<String>)]) -> Option<ValueType> {
+        self.instantiations.nesting += 1;
+        let vt = self.resolve_annotation_type_mut_gen(at, generics);
+        self.instantiations.nesting -= 1;
+        vt
+    }
+
+    /// `base<args>` for a generic class inside another type.
+    fn instantiate_nested_class(&mut self, base: &str, args: &[AnnotationType], generics: &[(String, Option<String>)]) -> Option<ValueType> {
+        if self.instantiations.nesting == 0 {
+            return None;
+        }
+        let class = self.annotation_class(base)?;
+        let params = self.ir.table(class).class_type_params.len();
+        if params == 0 || params != args.len() {
+            return None;
+        }
+        let args = args.iter()
+            .map(|arg| self.resolve_nested_annotation(arg, generics).unwrap_or(ValueType::Any))
+            .collect();
+        Some(self.class_instance(class, args))
+    }
+
+    /// The table standing for `class<args>` inside another type.
+    pub(super) fn class_instance(&mut self, class: TableIndex, args: Vec<ValueType>) -> ValueType {
+        if let Some(idx) = self.instantiations.instance(class, &args) {
+            return ValueType::Table(Some(idx));
+        }
+        let idx = TableIndex(self.ir.tables.len());
+        self.ir.tables.push(self.ir.table(class).instance(class, args.clone()));
+        self.instantiations.instances.entry(class).or_default().push((args, idx));
+        ValueType::Table(Some(idx))
+    }
+
+    /// `ty`, the type of the value `expr`, as part of another type (what a list holds, a
+    /// generic is bound to), with the type args the value has for its class.
+    pub(super) fn with_type_args(&mut self, expr: ExprId, ty: ValueType) -> ValueType {
+        if !self.ir.holds_generic_class(&ty) {
+            return ty;
+        }
+        let args = self.get_expr_type_args(expr);
+        if args.is_empty() || args.iter().any(|arg| self.ir.names_type_variable(arg, &|_| true) || matches!(arg, ValueType::Nil)) {
+            return ty;
+        }
+        let instance = |a: &mut Self, ty: ValueType| match ty {
+            ValueType::Table(Some(idx)) if {
+                let table = a.ir.table(idx);
+                table.instance_of.is_none() && table.value_type.is_none() && table.metatable.is_none()
+                    && table.class_type_params.len() == args.len()
+            } => a.class_instance(idx, args.clone()),
+            other => other,
+        };
+        match ty {
+            // The args are of the one generic class among them.
+            ValueType::Union(members) if members.iter().filter(|m| self.ir.holds_generic_class(m)).count() == 1 => {
+                ValueType::Union(members.into_iter().map(|m| instance(self, m)).collect())
+            }
+            ty => instance(self, ty),
+        }
     }
 
     pub(super) fn resolve_annotation_type(&self, at: &AnnotationType) -> Option<ValueType> {
@@ -1915,7 +1979,7 @@ impl<'a> Analysis<'a> {
 
     /// Run `resolve` with the `{field: type}` literals it materializes declared or
     /// not (see [`Self::resolve_declared_annotation`]).
-    fn with_declared_shapes<T>(&mut self, declared: bool, resolve: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn with_declared_shapes<T>(&mut self, declared: bool, resolve: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.declaring_shapes, declared);
         let out = resolve(self);
         self.declaring_shapes = outer;
@@ -1930,7 +1994,7 @@ impl<'a> Analysis<'a> {
     /// resolved here (`prescan_classes_and_aliases`), so an alias means its body.
     pub(super) fn resolve_annotation_type_mut_gen(&mut self, at: &AnnotationType, generics: &[(String, Option<String>)]) -> Option<ValueType> {
         if let AnnotationType::Array(inner) = at {
-            if let Some(elem_vt) = self.resolve_annotation_type_mut_gen(inner, generics) {
+            if let Some(elem_vt) = self.resolve_nested_annotation(inner, generics) {
                 let table_idx = TableIndex(self.ir.tables.len());
                 self.ir.tables.push(TableInfo {
                     key_type: Some(ValueType::Number),
@@ -1970,12 +2034,14 @@ impl<'a> Analysis<'a> {
                 self.instantiations.exit();
                 return vt;
             }
-            if let Some(vt) = self.instantiate_map_class(base, args, generics) {
+            if let Some(vt) = self.instantiate_map_class(base, args, generics)
+                .or_else(|| self.instantiate_nested_class(base, args, generics))
+            {
                 return Some(vt);
             }
             if base == "table" && args.len() == 2 {
-                let key_vt = self.resolve_annotation_type_mut_gen(&args[0], generics);
-                let val_vt = self.resolve_annotation_type_mut_gen(&args[1], generics);
+                let key_vt = self.resolve_nested_annotation(&args[0], generics);
+                let val_vt = self.resolve_nested_annotation(&args[1], generics);
                 if key_vt.is_some() || val_vt.is_some() {
                     let vt_annotated = val_vt.is_some();
                     let table_idx = TableIndex(self.ir.tables.len());
@@ -2029,7 +2095,7 @@ impl<'a> Analysis<'a> {
         let table_idx = TableIndex(self.ir.tables.len());
         self.ir.tables.push(TableInfo { declared_shape: self.declaring_shapes, ..TableInfo::default() });
         for (name, field_ann) in fields {
-            if let Some(vt) = self.resolve_annotation_type_mut_gen(field_ann, generics) {
+            if let Some(vt) = self.resolve_nested_annotation(field_ann, generics) {
                 if crate::annotations::is_index_entry(name) {
                     crate::annotations::apply_index_entry(&mut self.ir.tables[table_idx.val()], name, vt);
                     continue;
@@ -2079,7 +2145,7 @@ impl<'a> Analysis<'a> {
                 }
                 continue;
             }
-            let resolved = self.resolve_annotation_type_mut_gen(&p.typ, generics);
+            let resolved = self.resolve_nested_annotation(&p.typ, generics);
             let resolved = if p.optional {
                 resolved.map(|vt| ValueType::union(vt, ValueType::Nil))
             } else {
@@ -2128,13 +2194,13 @@ impl<'a> Analysis<'a> {
                 matches!(p.last().map(|tp| &tp.typ), Some(AnnotationType::VarArgs(_)))
             });
             crate::annotations::lower_tuple_form_cases(&cases, |at| {
-                self.resolve_annotation_type_mut_gen(at, generics)
+                self.resolve_nested_annotation(at, generics)
             })
         } else {
             // An unresolvable slot stays an `any` one, as an `@return` does
             // (`build_ir`): dropping it would undercount the return arity.
             let vts = returns.iter()
-                .map(|rt| self.resolve_annotation_type_mut_gen(rt, generics).unwrap_or(ValueType::Any))
+                .map(|rt| self.resolve_nested_annotation(rt, generics).unwrap_or(ValueType::Any))
                 .collect();
             (vts, returns.to_vec(), Vec::new(), Vec::new())
         };
@@ -2591,13 +2657,14 @@ impl<'a> Analysis<'a> {
 
     /// The union of a constructor's positional elements, once each table among them has
     /// its own elements typed: until then two different lists look alike.
-    fn positional_element_type(&mut self, array_fields: &[ExprId]) -> Option<ValueType> {
+    fn positional_element_type(&mut self, table: TableIndex, array_fields: &[ExprId]) -> Option<ValueType> {
         if array_fields.len() > 1
             && array_fields.iter().any(|&e| matches!(self.resolve_expr(e), Some(ValueType::Table(Some(idx))) if self.awaits_elements(idx)))
         {
             return None;
         }
-        Self::union_of(self.collect_unique_element_types(array_fields))
+        let ty = Self::union_of(self.collect_unique_element_types(array_fields))?;
+        Some(self.with_agreed_type_args(table, ty))
     }
 
     /// Compute the element type of an array-like table from its positional fields.
@@ -2606,7 +2673,7 @@ impl<'a> Analysis<'a> {
     fn collect_unique_element_types(&mut self, fields: &[ExprId]) -> Vec<ValueType> {
         let mut types: Vec<ValueType> = Vec::new();
         for &field_expr in fields {
-            if let Some(vt) = self.resolve_expr(field_expr)
+            if let Some(vt) = self.resolve_expr(field_expr).map(|vt| self.with_type_args(field_expr, vt))
                 && !self.is_structurally_duplicate_type(&types, &vt) {
                     types.push(vt);
                 }
@@ -2626,7 +2693,7 @@ impl<'a> Analysis<'a> {
         if let Some(table_idx) = self.ir.find_table_index(expr_id) {
             let array_fields: Vec<ExprId> = self.ir.table(table_idx).array_fields.clone();
             if !array_fields.is_empty() {
-                return self.positional_element_type(&array_fields);
+                return self.positional_element_type(table_idx, &array_fields);
             }
             // Fall back to annotated value_type (e.g. ---@type string[])
             if self.ir.table(table_idx).value_type.is_some() {
@@ -2640,7 +2707,7 @@ impl<'a> Analysis<'a> {
             ValueType::Table(Some(idx)) => {
                 let array_fields: Vec<ExprId> = self.ir.table(idx).array_fields.clone();
                 if !array_fields.is_empty() {
-                    return self.positional_element_type(&array_fields);
+                    return self.positional_element_type(idx, &array_fields);
                 }
                 if let Some(vt) = self.ir.element_under(idx, KeyKinds::LIST) {
                     return Some(vt);

@@ -1171,6 +1171,7 @@ impl AnalysisResult {
     pub fn resolve_expr_type(&self, expr_id: ExprId) -> Option<ValueType> {
         let mut visited = HashSet::default();
         resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut visited, 0)
+            .map(|ty| self.ir.split_instance(ty).0)
     }
 
     /// Whether the value `rhs`, written to a field, is non-nil on every path.
@@ -1276,7 +1277,10 @@ impl AnalysisResult {
                     .cloned()
                     .unwrap_or_default()
             }
-            _ => Vec::new(),
+            // An element of a list of the class (`Query<Row>[]`).
+            _ => resolve_expr_type_impl(&self.ir, &self.resolved_expr_cache, expr_id, &mut HashSet::default(), 0)
+                .map(|ty| self.ir.split_instance(ty).1)
+                .unwrap_or_default(),
         }
     }
 
@@ -1299,9 +1303,22 @@ impl AnalysisResult {
         })))
     }
 
-    pub(super) fn format_type_args(&self, type_args: &[ValueType]) -> String {
+    /// The name of the class `table` is of, with its type args where it stands for the
+    /// class with some (`TableInfo::instance_of`).
+    fn class_text(&self, table: &TableInfo, class_name: &str, depth: usize) -> String {
+        match &table.instance_of {
+            Some(instance) if !instance.type_args.iter().any(ValueType::contains_type_variable) => {
+                format!("{class_name}<{}>", self.format_type_args(&instance.type_args, depth + 1))
+            }
+            _ => class_name.to_string(),
+        }
+    }
+
+    /// `type_args` as part of a type shown at `depth - 1`. One can hold the type it is an
+    /// arg of (`rows[1] = NewNode(rows)`), so the depth has to go on counting.
+    fn format_type_args(&self, type_args: &[ValueType], depth: usize) -> String {
         type_args.iter()
-            .map(|a| self.format_type_depth(a, 1))
+            .map(|a| self.format_type_depth(a, depth))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -1324,7 +1341,7 @@ impl AnalysisResult {
             && let Some(ref class_name) = self.table(*idx).class_name
             && formatted.starts_with(class_name.as_str())
         {
-            let args_str = self.format_type_args(type_args);
+            let args_str = self.format_type_args(type_args, 1);
             return format!("{}<{}>", class_name, args_str);
         }
         // Handle nullable parameterized class: Union([Table(class), Nil]) formatted as "ClassName?"
@@ -1335,7 +1352,7 @@ impl AnalysisResult {
             && let Some(ref class_name) = self.table(*idx).class_name
             && formatted.starts_with(class_name.as_str())
         {
-            let args_str = self.format_type_args(type_args);
+            let args_str = self.format_type_args(type_args, 1);
             return format!("{}<{}>?", class_name, args_str);
         }
         formatted.to_string()
@@ -1802,7 +1819,11 @@ impl AnalysisResult {
             return "?".to_string();
         }
         let unified = ValueType::make_union(self.ir.collapse_subset_tables(types));
-        self.format_type_depth(&unified, depth + 1)
+        let text = self.format_type_depth(&unified, depth + 1);
+        match self.ir.written_type_args(field_info, &self.call_type_args) {
+            Some(args) => self.append_type_args_to_class(&text, &unified, args, None),
+            None => text,
+        }
     }
 
     /// Format the `__call` metamethod signature for a callable table.
@@ -1963,6 +1984,7 @@ impl AnalysisResult {
                         );
                     }
                 if let Some(ref class_name) = table.class_name {
+                    let class_name = &self.class_text(table, class_name, depth);
                     let has_parents = !table.parent_classes.is_empty();
                     if (!has_fields && !has_parents) || depth > 0 {
                         return class_name.clone();
@@ -2085,6 +2107,10 @@ impl AnalysisResult {
                 let shown: Vec<&ValueType> = types.iter().filter(|t| !call_object(t)).collect();
                 let shown = if shown.is_empty() { types.iter().collect() } else { shown };
                 join_intersection(shown.into_iter().map(|t| self.format_value_type_depth(t, depth + 1)))
+            }
+            ValueType::TableShape(shape) if shape.instance_of.is_some() => {
+                let (class, args) = self.ir.split_instance(vt.clone());
+                format!("{}<{}>", self.format_value_type_depth(&class, depth.max(1)), self.format_type_args(&args, depth + 1))
             }
             ValueType::TableShape(shape) => {
                 // Inline anonymous shape (cross-file overlay carrier). Format

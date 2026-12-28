@@ -495,6 +495,11 @@ pub struct TableShape {
     /// See [`TableInfo::elements_by_key`]. Runtime-only, like `value_type`.
     #[serde(skip)]
     pub elements_by_key: Option<Box<ElementsByKey>>,
+    /// The shape stands for a generic class with type args inside another type, as
+    /// [`TableInfo::instance_of`] does, and holds nothing else. Runtime-only, like
+    /// `value_type`.
+    #[serde(skip)]
+    pub instance_of: Option<Box<ClassInstance>>,
 }
 
 // Locations are navigation metadata, not part of the type's structural identity.
@@ -505,6 +510,7 @@ impl PartialEq for TableShape {
             && self.value_type == other.value_type
             && self.key_type == other.key_type
             && self.elements_by_key == other.elements_by_key
+            && self.instance_of == other.instance_of
     }
 }
 
@@ -522,7 +528,17 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None, instance_of: None }
+    }
+
+    /// The shape standing for `class<type_args>`.
+    pub fn new_instance(class: TableIndex, type_args: Vec<ValueType>) -> Self {
+        TableShape { instance_of: Some(Box::new(ClassInstance { class, type_args })), ..Self::new(Vec::new()) }
+    }
+
+    /// Whether the shape is a record: named fields alone.
+    pub fn is_record(&self) -> bool {
+        self.value_type.is_none() && self.key_type.is_none() && self.instance_of.is_none()
     }
 
     /// Build a container shape carrying an array/map element type (and optionally
@@ -868,10 +884,20 @@ impl ValueType {
         }
     }
 
+    /// The class a shape stands for with type args (`TableShape::instance_of`).
+    pub fn carried_class(&self) -> Option<ValueType> {
+        match self {
+            ValueType::TableShape(shape) => shape.instance_of.as_ref().map(|instance| ValueType::Table(Some(instance.class))),
+            _ => None,
+        }
+    }
+
     /// Check if `self` (actual type) is assignable to `expected` (parameter type).
     /// Table subclass checks require Analysis context and are handled separately.
     pub fn is_assignable_to(&self, expected: &ValueType) -> bool {
         if self == expected { return true; }
+        if let Some(class) = self.carried_class() { return class.is_assignable_to(expected); }
+        if let Some(class) = expected.carried_class() { return self.is_assignable_to(&class); }
         match (self, expected) {
             // Any is assignable to everything and everything is assignable to Any
             (ValueType::Any, _) | (_, ValueType::Any) => true,
@@ -1977,6 +2003,11 @@ pub struct TableInfo {
     /// (`ClassDecl::map_signature`), which an instantiation `Class<A, B>`
     /// substitutes its arguments into.
     pub map_signature: Option<Box<(crate::annotations::AnnotationType, crate::annotations::AnnotationType)>>,
+    /// Set on a table standing for a generic class with type args (`Query<Row>`) where
+    /// it is part of another type (`Query<Row>[]`, `fun(q: Query<Row>)`), which has
+    /// nowhere else to keep them. An expression's own type is the class, its args kept
+    /// beside it: `Ir::split_instance`.
+    pub instance_of: Option<Box<ClassInstance>>,
     /// Original element type from table constructor array fields, before bracket
     /// assignment mutation replaced value_type.  Used for display (hover/inlay
     /// hints) so declarations like `{strsplit(","  , s)}` show `string[]` even
@@ -2066,7 +2097,30 @@ pub struct TableInfo {
     pub declared_shape: bool,
 }
 
+/// A generic class with type args for its params. See [`TableInfo::instance_of`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClassInstance {
+    pub class: TableIndex,
+    pub type_args: Vec<ValueType>,
+}
+
 impl TableInfo {
+    /// `class<type_args>`, `self` being `class`: its members are the class's, found
+    /// through the parents.
+    pub fn instance(&self, class: TableIndex, type_args: Vec<ValueType>) -> TableInfo {
+        let mut parent_classes = vec![class];
+        parent_classes.extend(self.parent_classes.iter().copied());
+        TableInfo {
+            class_name: self.class_name.clone(),
+            class_type_params: self.class_type_params.clone(),
+            accessors: self.accessors.clone(),
+            parent_classes,
+            metatable_index: Some(class),
+            instance_of: Some(Box::new(ClassInstance { class, type_args })),
+            ..Default::default()
+        }
+    }
+
     /// Whether the table says no more than "a table": no class, fields, element
     /// types, parents, or metatable behavior (the workspace scan's table for a
     /// field written `{}`).

@@ -232,23 +232,7 @@ impl WrittenTypeArgs {
     /// `any` or `nil` (see [`Ir::written_type_args`]) tells other files nothing.
     fn add(&mut self, ty: &ValueType, args: &[ValueType], result: &crate::analysis::AnalysisResult, ext: &PreResolvedGlobals, path: &Path, globals: &GlobalTables) {
         let lift = |ty: &ValueType| lift_local_type_to_ext_with(ty, &result.ir, ext, result, path, globals);
-        let mut lifted: Vec<ValueType> = args.iter().map(lift).collect();
-        if lifted.iter().any(|arg| *arg == ValueType::Nil || arg.contains_any() || arg.contains_type_variable()) {
-            lifted.clear();
-        }
-        // The members the file adds to such values (`self.rows:Acquire().label = x`) are
-        // known in it alone.
-        for (arg, own) in lifted.iter_mut().zip(args) {
-            if adds_members(own, &result.ir) {
-                let mut members = match std::mem::replace(arg, ValueType::Any) {
-                    ValueType::Intersection(members) => members,
-                    other => vec![other],
-                };
-                members.push(ValueType::Any);
-                *arg = ValueType::Intersection(members);
-            }
-        }
-        let written = (lift(ty).strip_nil(), lifted);
+        let written = (lift(ty).strip_nil(), lift_type_args(args, &result.ir, lift));
         if !self.0.contains(&written) {
             self.0.push(written);
         }
@@ -274,6 +258,41 @@ impl WrittenTypeArgs {
     /// two known ones differ, `None` where none is known.
     fn beside_own(&self) -> Option<Vec<ValueType>> {
         self.0.iter().any(|(_, args)| !args.is_empty()).then(|| self.agreed().cloned().unwrap_or_default())
+    }
+}
+
+/// The type args `args` of a value the file analyzed as `ir` has, lifted to ext space by
+/// `lift`: none where one tells other files nothing.
+fn lift_type_args(args: &[ValueType], ir: &Ir, lift: impl FnMut(&ValueType) -> ValueType) -> Vec<ValueType> {
+    let mut lifted: Vec<ValueType> = args.iter().map(lift).collect();
+    if lifted.iter().any(|arg| *arg == ValueType::Nil || arg.contains_any() || arg.contains_type_variable()) {
+        return Vec::new();
+    }
+    // The members the file adds to such values (`self.rows:Acquire().label = x`) are
+    // known in it alone.
+    for (arg, own) in lifted.iter_mut().zip(args) {
+        if adds_members(own, ir) {
+            let mut members = match std::mem::replace(arg, ValueType::Any) {
+                ValueType::Intersection(members) => members,
+                other => vec![other],
+            };
+            members.push(ValueType::Any);
+            *arg = ValueType::Intersection(members);
+        }
+    }
+    lifted
+}
+
+/// `ty`, a type in ext space, with the class in it standing for one with `args`
+/// (`TableShape::instance_of`), if it is one class or `nil`.
+fn instance_in_ext(ty: ValueType, args: Vec<ValueType>) -> ValueType {
+    match ty {
+        ty if args.is_empty() => ty,
+        ValueType::Table(Some(class)) => ValueType::TableShape(Box::new(crate::types::TableShape::new_instance(class, args))),
+        ValueType::Union(members) if members.iter().filter(|m| !matches!(m, ValueType::Nil)).count() == 1 => {
+            ValueType::Union(members.into_iter().map(|m| instance_in_ext(m, args.clone())).collect())
+        }
+        ty => ty,
     }
 }
 
@@ -2093,7 +2112,7 @@ impl Ir {
 /// field any of them has, typed by the union of its types and optional where a file's
 /// record lacks it. A file writing several records writes alternatives, kept as such.
 fn merge_records(per_file: Vec<Vec<ValueType>>) -> Vec<ValueType> {
-    let is_record = |ty: &ValueType| matches!(ty, ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none());
+    let is_record = |ty: &ValueType| matches!(ty, ValueType::TableShape(shape) if shape.is_record());
     let records_per_file: Vec<usize> = per_file.iter().map(|tys| tys.iter().filter(|ty| is_record(ty)).count()).collect();
     let merged_records = records_per_file.iter().filter(|&&n| n == 1).count();
     let mut out: Vec<ValueType> = Vec::new();
@@ -3251,7 +3270,7 @@ fn with_record_fields(ty: ValueType, fields: &[(String, ValueType)]) -> ValueTyp
         return ty;
     }
     match ty {
-        ValueType::TableShape(shape) if shape.filled || (shape.value_type.is_none() && shape.key_type.is_none()) => {
+        ValueType::TableShape(shape) if shape.filled || shape.is_record() => {
             let mut shape = *shape;
             for (name, field_ty) in fields {
                 if shape.field(name).is_none() {
@@ -3280,7 +3299,7 @@ pub(crate) fn holds_elements(ty: &ValueType) -> bool {
 /// a key is one of them, not one of the record's fields.
 fn with_dynamic_elements(ty: ValueType, elements: &ValueType) -> ValueType {
     match ty {
-        ValueType::TableShape(shape) if shape.value_type.is_none() && shape.key_type.is_none() => {
+        ValueType::TableShape(shape) if shape.is_record() => {
             let mut shape = *shape;
             shape.key_type = Some(Box::new(ValueType::String(None)));
             shape.value_type = Some(Box::new(elements.clone()));
@@ -5228,6 +5247,12 @@ fn lift_local_type_to_ext_depth(
                     && ir.classes.get(name) != Some(idx)
                 {
                     lift_instance(*idx, ext_idx, ir, ext, depth, res, guard)
+                } else if let Some(instance) = &info.instance_of
+                    && depth < LIFT_MAX_DEPTH
+                    && guard.reserve(instance.type_args.len())
+                {
+                    let args = lift_type_args(&instance.type_args, ir, |arg| lift_local_type_to_ext_depth(arg, ir, ext, depth + 1, res, guard));
+                    instance_in_ext(ValueType::Table(Some(ext_idx)), args)
                 } else {
                     ValueType::Table(Some(ext_idx))
                 }
@@ -5441,7 +5466,14 @@ fn lift_field_type(
         .and_then(|r| r.resolve_field_type(fi))
         .or_else(|| fi.annotation.clone())
         .unwrap_or(ValueType::Any);
-    lift_local_type_to_ext_depth(&raw, ir, ext, depth + 1, res, guard)
+    let lifted = lift_local_type_to_ext_depth(&raw, ir, ext, depth + 1, res, guard);
+    match res.and_then(|r| r.ir.written_type_args(fi, &r.call_type_args)) {
+        Some(args) if ir.holds_generic_class(&raw) && depth < LIFT_MAX_DEPTH && guard.reserve(args.len()) => {
+            let args = lift_type_args(args, ir, |arg| lift_local_type_to_ext_depth(arg, ir, ext, depth + 1, res, guard));
+            instance_in_ext(lifted, args)
+        }
+        _ => lifted,
+    }
 }
 
 /// A `setmetatable` instance of ext class `class_idx` (`local h = setmetatable({},

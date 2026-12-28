@@ -156,6 +156,17 @@ local count = AnyValue(counts) -- count: number
 
 It also works for a class that inherits the parameter's class, such as `---@class PriceTable : Table<PriceRow>`.
 
+The class can also be part of a larger type, in the parameter (`Table<U>[]`, `table<string, Table<U>>`, `Table<Table<U>>`) and in the argument. A `Table<PriceRow>` keeps its type argument in a list, map, record or callback:
+
+```lua
+---@type Table<PriceRow>[]
+local tables
+
+local first = FirstRow(tables[1]) -- first: PriceRow
+```
+
+An element of a list holding a `Table<PriceRow>` and a `Table<BagRow>` is a plain `Table`, since it could be either.
+
 With `@return self<...>`, a method can combine the type it infers with its receiver's:
 
 ```lua

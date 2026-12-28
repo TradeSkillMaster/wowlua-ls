@@ -4201,7 +4201,7 @@ impl<'a> Analysis<'a> {
                         // Store resolved type args for parameterized param annotations
                         if let Some(type_arg_annotations) = self.ir.class_type_arg_anns(&p.typ, self.annotation_names_ext_first) {
                             let type_args: Vec<ValueType> = type_arg_annotations.iter()
-                                .filter_map(|ta| self.resolve_annotation_type_gen(ta, generics))
+                                .filter_map(|ta| self.resolve_nested_annotation(ta, generics))
                                 .collect();
                             if !type_args.is_empty()
                                 && let Some(ver) = self.ir.param_decl_version_mut(func_idx, i) {
@@ -4758,10 +4758,14 @@ impl<'a> Analysis<'a> {
             };
             if sym_idx.is_external() { continue; }
             let ann_type = crate::annotations::parse_type(type_str);
-            let Some(cast_vt) = self.resolve_declared_annotation_gen(&ann_type, &[]) else { continue };
+            let Some(cast_vt) = self.with_declared_shapes(true, |a| a.resolve_nested_annotation(&ann_type, &[])) else { continue };
+            let (cast_vt, type_args) = self.ir.split_instance(cast_vt);
             match mode {
                 CastMode::Replace => {
                     self.push_type_narrowed_version(sym_idx, cast_vt, scope_idx);
+                    if let Some(version) = self.ir.symbols[sym_idx.val()].versions.last_mut() {
+                        version.type_args = type_args;
+                    }
                 }
                 CastMode::Add => {
                     let prev_ver = self.ir.version_for_scope(sym_idx, scope_idx);
@@ -5070,7 +5074,7 @@ impl<'a> Analysis<'a> {
         // (e.g. @type Future<number> → type_args = [Number])
         if let Some(type_arg_annotations) = self.ir.class_type_arg_anns(at, self.annotation_names_ext_first) {
             let type_args: Vec<ValueType> = type_arg_annotations.iter()
-                .filter_map(|ta| self.resolve_declared_annotation_gen(ta, &[]))
+                .filter_map(|ta| self.with_declared_shapes(true, |a| a.resolve_nested_annotation(ta, &[])))
                 .collect();
             if !type_args.is_empty()
                 && let Some(ver) = self.ir.symbols[symbol_idx.val()].versions.last_mut()

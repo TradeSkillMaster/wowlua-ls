@@ -2166,6 +2166,23 @@ fn written_type_args_crossfile() {
     }
 }
 
+// The type args of a generic class inside another type (`Query<Row>[]`,
+// `fun(q: Query<Row>)`, a list another file fills).
+#[test]
+fn nested_type_args() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/nested-type-args/user.lua",
+        with_stubs: false,
+        scan_dir: Some("tests/nested-type-args"),
+    });
+    // The loops use the stubs' `ipairs` and `pairs`.
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/nested-type-args/loops.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/nested-type-args"),
+    });
+}
+
 // The type args of a generic class behind `!` (`Query<Row>!`), read in the file
 // declaring the field and from another.
 #[test]

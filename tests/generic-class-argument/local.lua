@@ -178,7 +178,7 @@ local unwrappedText = unwrap("text")
 ---@type Map<string, number>
 local otherContainer
 local unwrappedOther = unwrap(otherContainer)
---    ^ hover: (local) unwrappedOther: Map {\n  Clear: fun(self: Map<K, V>)\n}
+--    ^ hover: (local) unwrappedOther: Map<string, number>
 
 -- ── A list as the type argument ──────────────────────────────────
 

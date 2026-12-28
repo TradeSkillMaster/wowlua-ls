@@ -1,4 +1,6 @@
 use super::{AnnotationType, ParamInfo, TuplePosition};
+use crate::collections::HashMap;
+use crate::types::{TableIndex, ValueType};
 
 /// Collect the string-literal values embedded in an annotation type, unquoted
 /// (`"player"` → `player`). Used to preserve completion suggestions for "open"
@@ -130,7 +132,14 @@ pub fn format_annotation_type(at: &AnnotationType) -> String {
 /// (`---@alias Grow<T> fun(g: Grow<T[]>)`), is not expanded again: the resolver
 /// gives it its shallow type.
 #[derive(Default)]
-pub struct Instantiations(Vec<(String, Vec<AnnotationType>)>);
+pub struct Instantiations {
+    entered: Vec<(String, Vec<AnnotationType>)>,
+    /// How many types the resolver is inside of: past none, `Class<args>` is part of
+    /// another type and stands for the class with its args (`TableInfo::instance_of`).
+    pub nesting: usize,
+    /// The tables made for those, by class: one for each distinct list of args.
+    pub instances: HashMap<TableIndex, Vec<(Vec<ValueType>, TableIndex)>>,
+}
 
 impl Instantiations {
     const MAX_DEPTH: usize = 8;
@@ -138,15 +147,20 @@ impl Instantiations {
     /// Records `base<args>` as being instantiated; `false` when it may not be.
     /// Every `true` must be paired with an [`Self::exit`].
     pub fn enter(&mut self, base: &str, args: &[AnnotationType]) -> bool {
-        if self.0.len() >= Self::MAX_DEPTH || self.0.iter().any(|(b, a)| b == base && a == args) {
+        if self.entered.len() >= Self::MAX_DEPTH || self.entered.iter().any(|(b, a)| b == base && a == args) {
             return false;
         }
-        self.0.push((base.to_string(), args.to_vec()));
+        self.entered.push((base.to_string(), args.to_vec()));
         true
     }
 
     pub fn exit(&mut self) {
-        self.0.pop();
+        self.entered.pop();
+    }
+
+    /// The table standing for `class<args>`, if one was made.
+    pub fn instance(&self, class: TableIndex, args: &[ValueType]) -> Option<TableIndex> {
+        self.instances.get(&class)?.iter().find(|(held, _)| held == args).map(|(_, idx)| *idx)
     }
 }
 

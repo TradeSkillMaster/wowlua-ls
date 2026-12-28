@@ -1852,12 +1852,15 @@ impl Ir {
                 if !visited.insert(*idx) { return false; }
                 let t = self.table(*idx);
                 let with_own: Vec<String>;
+                let outer = bound;
                 let bound = if t.class_type_params.is_empty() {
                     bound
                 } else {
                     with_own = bound.iter().chain(&t.class_type_params).cloned().collect();
                     &with_own
                 };
+                // The args of a class are named where it is referred to, not by its own params.
+                if let Some(instance) = &t.instance_of && instance.type_args.iter().any(|arg| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(arg, visited, outer))) { return true; }
                 if let Some(v) = &t.value_type && ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(v, visited, bound)) { return true; }
                 if let Some(k) = &t.key_type && ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(k, visited, bound)) { return true; }
                 t.fields.values().any(|fi| fi.annotation.as_ref().is_some_and(|a| ensure_sufficient_stack(|| self.type_contains_type_variable_deep_inner(a, visited, bound))))
@@ -2072,6 +2075,7 @@ impl Ir {
                     let t = self.table(*idx);
                     if let Some(cn) = t.class_name.clone() {
                         if seen_class_names.iter().any(|n| n == &cn) {
+                            self.merge_instances(&mut result, *idx);
                             continue;
                         }
                         seen_class_names.push(cn);
@@ -2093,6 +2097,22 @@ impl Ir {
             }
         }
         ValueType::make_union(result)
+    }
+
+    /// Take `idx`, of a class `members` has, into the one of them it stands with: the
+    /// class without args unless both have the same (`TableInfo::instance_of`).
+    fn merge_instances(&self, members: &mut [ValueType], idx: TableIndex) {
+        let of = |idx: TableIndex| self.table(idx).instance_of.as_deref();
+        let held = members.iter_mut().find_map(|m| match m {
+            ValueType::Table(Some(held)) if self.same_class(*held, idx) => Some(held),
+            _ => None,
+        });
+        if let Some(held) = held
+            && let Some(class) = of(*held).or(of(idx)).map(|instance| instance.class)
+            && !self.same_type(&ValueType::Table(Some(*held)), &ValueType::Table(Some(idx)))
+        {
+            *held = class;
+        }
     }
 
     /// Returns a structural string signature for anonymous tables that carry
@@ -2127,6 +2147,9 @@ impl Ir {
     fn type_sig_str(&self, vt: Option<&ValueType>, depth: usize) -> String {
         if depth > 8 { return String::from("?"); }
         let Some(vt) = vt else { return String::from("_"); };
+        let type_args = |args: &[ValueType]| {
+            args.iter().map(|arg| self.type_sig_str(Some(arg), depth + 1)).collect::<Vec<_>>().join(",")
+        };
         match vt {
             ValueType::Any => "any".into(),
             ValueType::Nil => "nil".into(),
@@ -2158,7 +2181,10 @@ impl Ir {
             ValueType::Table(Some(idx)) => {
                 let t = self.table(*idx);
                 if let Some(ref cn) = t.class_name {
-                    return cn.clone();
+                    return match &t.instance_of {
+                        Some(instance) => format!("{cn}<{}>", type_args(&instance.type_args)),
+                        None => cn.clone(),
+                    };
                 }
                 let k = self.type_sig_str(t.key_type.as_ref(), depth + 1);
                 let v = self.type_sig_str(t.value_type.as_ref(), depth + 1);
@@ -2177,6 +2203,9 @@ impl Ir {
                 format!("I({})", parts.join("&"))
             }
             ValueType::TableShape(shape) => {
+                if let Some(instance) = &shape.instance_of {
+                    return format!("{}<{}>", self.type_sig_str(vt.carried_class().as_ref(), depth + 1), type_args(&instance.type_args));
+                }
                 let parts: Vec<String> = shape.fields.iter()
                     .map(|(n, t)| format!("{}:{}", n, self.type_sig_str(Some(t), depth + 1)))
                     .collect();
@@ -3189,7 +3218,7 @@ impl Ir {
     pub fn is_generic_table(&self, ty: &ValueType) -> bool {
         match ty {
             ValueType::Table(None) => true,
-            ValueType::TableShape(shape) => shape.fields.is_empty() && shape.value_type.is_none() && shape.key_type.is_none(),
+            ValueType::TableShape(shape) => shape.fields.is_empty() && shape.is_record(),
             ValueType::Table(Some(idx)) => idx.is_external()
                 && self.table(*idx).is_shapeless()
                 && self.overlay_fields.get(idx).is_none_or(|fields| fields.is_empty()),
@@ -3729,7 +3758,7 @@ impl Ir {
         // whose members didn't cross (`{}` beside a frame the function writes
         // fields on), whose reads stay unchecked.
         let empty_record = |m: &ValueType| {
-            matches!(m, ValueType::TableShape(shape) if shape.fields.is_empty() && shape.value_type.is_none())
+            matches!(m, ValueType::TableShape(shape) if shape.fields.is_empty() && shape.is_record())
         };
         let stripped = match ty.strip_nil() {
             ValueType::Union(members) => {
@@ -4516,6 +4545,100 @@ impl Ir {
         let Expr::SymbolRef(root, _) = *self.expr(table) else { return false };
         self.field_assignments.iter()
             .any(|fa| fa.actual_expr == write && fa.root_symbol == Some(root) && fa.field_name == field)
+    }
+
+    /// `ty` as the type of a value on its own: a generic class standing in another type
+    /// for one with its args (`TableInfo::instance_of`: an element of `Query<Row>[]`) is
+    /// the class, and its args come beside it. Members of a union of one class with
+    /// different args are the class with none, as is one beside any other table: an
+    /// object of a class inheriting it (`Ev<string> | NumberEv`) has args of its own.
+    pub fn split_instance(&self, ty: ValueType) -> (ValueType, Vec<ValueType>) {
+        // The class of an instance and its args. A map class's own key and value types
+        // are in its table, which stays.
+        let instance = |ty: &'_ ValueType| match ty {
+            ValueType::Table(Some(idx)) => {
+                let table = self.table(*idx);
+                let instance = table.instance_of.as_deref()?;
+                Some((if table.value_type.is_some() { *idx } else { instance.class }, instance.type_args.clone()))
+            }
+            ValueType::TableShape(shape) => shape.instance_of.as_deref().map(|instance| (instance.class, instance.type_args.clone())),
+            _ => None,
+        };
+        match ty {
+            ValueType::Union(ref members) | ValueType::Intersection(ref members) if members.iter().any(|m| instance(m).is_some()) => {
+                let mut args: Option<Vec<ValueType>> = None;
+                let mut agree = matches!(ty, ValueType::Union(_));
+                let mut split = Vec::with_capacity(members.len());
+                for member in members {
+                    let member = match instance(member) {
+                        Some((class, own)) => {
+                            agree &= args.as_ref().is_none_or(|args| self.same_type_args(args, &own));
+                            args = Some(own);
+                            ValueType::Table(Some(class))
+                        }
+                        None => {
+                            agree &= !matches!(member, ValueType::Table(_) | ValueType::TableShape(_) | ValueType::Intersection(_));
+                            member.clone()
+                        }
+                    };
+                    if !split.contains(&member) {
+                        split.push(member);
+                    }
+                }
+                agree &= split.iter().filter(|m| self.holds_generic_class(m)).count() == 1;
+                let args = args.filter(|_| agree).unwrap_or_default();
+                let ty = match (split.len(), &ty) {
+                    (1, _) => split.remove(0),
+                    (_, ValueType::Union(_)) => ValueType::Union(split),
+                    _ => ValueType::Intersection(split),
+                };
+                (ty, args)
+            }
+            ValueType::Secret(inner) => {
+                let (inner, args) = self.split_instance(*inner);
+                (ValueType::secret_of(inner), args)
+            }
+            ty => match instance(&ty) {
+                Some((class, args)) => (ValueType::Table(Some(class)), args),
+                None => (ty, Vec::new()),
+            },
+        }
+    }
+
+    /// Whether `a` and `b` are the same type, a generic class with the same args
+    /// standing for itself in two tables (another file's and this one's) included.
+    pub(super) fn same_type(&self, a: &ValueType, b: &ValueType) -> bool {
+        a == b || match (a, b) {
+            (ValueType::Table(Some(a)), ValueType::Table(Some(b))) => self.same_class(*a, *b)
+                && self.table(*a).instance_of.as_ref().zip(self.table(*b).instance_of.as_ref())
+                    .is_some_and(|(a, b)| self.same_type_args(&a.type_args, &b.type_args)),
+            _ => false,
+        }
+    }
+
+    fn same_type_args(&self, a: &[ValueType], b: &[ValueType]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| crate::syntax::stack::ensure_sufficient_stack(|| self.same_type(a, b)))
+    }
+
+    /// Whether `ty` is, or has as a member, a class with type args
+    /// (`TableInfo::instance_of`).
+    pub(super) fn holds_instance(&self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Table(Some(idx)) => self.table(*idx).instance_of.is_some(),
+            ValueType::TableShape(shape) => shape.instance_of.is_some(),
+            ValueType::Union(members) | ValueType::Intersection(members) => members.iter().any(|m| self.holds_instance(m)),
+            _ => false,
+        }
+    }
+
+    /// Type the parameter at `pos` of local function `func_idx` by `ty`, taken from a
+    /// `fun(...)` type.
+    pub(super) fn set_param_decl_type(&mut self, func_idx: FunctionIndex, pos: usize, ty: ValueType) {
+        let (ty, args) = self.split_instance(ty);
+        if let Some(version) = self.param_decl_version_mut(func_idx, pos) {
+            version.resolved_type = Some(ty);
+            version.type_args = args;
+        }
     }
 
     /// Whether `ty` is a class with type params, or has one among its members.
@@ -5576,6 +5699,15 @@ struct UntypedGenericArgs {
     generics: Vec<String>,
 }
 
+/// What a file adds to a list its constructor started (`Analysis::added_elements`).
+#[derive(Default, Clone)]
+struct AddedElements {
+    /// The values written in brackets.
+    values: Vec<ExprId>,
+    /// The calls passing the list, by (call, argument position).
+    calls: Vec<(ExprId, usize)>,
+}
+
 pub struct Analysis<'a> {
     pub tree: &'a SyntaxTree,
     pub ir: Ir,
@@ -5671,6 +5803,9 @@ pub struct Analysis<'a> {
     /// The calls resolved again once such an argument had a type
     /// (`Analysis::take_calls_of_typed_arguments`).
     retyped_argument_calls: HashSet<ExprId>,
+    /// The expressions whose `call_type_args` come from the type they read
+    /// (`Ir::split_instance`), not from a call's return.
+    element_type_args: HashSet<ExprId>,
     /// Generic substitutions computed at each call site (keyed by func_expr).
     /// Used by `resolve_overload_narrow` to substitute implicit generics
     /// (pass-through param TypeVariables) during sibling narrowing.
@@ -5723,6 +5858,10 @@ pub struct Analysis<'a> {
     /// table → (call, argument position). Collected when the fixpoint starts,
     /// read by `call_element_writes`.
     table_call_args: HashMap<TableIndex, Vec<(ExprId, usize)>>,
+    /// What's added later to the lists built with positional elements, which alone type
+    /// them. Only the type args of an element are checked against it
+    /// (`with_agreed_type_args`).
+    added_elements: HashMap<TableIndex, AddedElements>,
     /// The (call, argument position) of each argument indexed in `table_call_args`.
     table_arg_calls: HashMap<ExprId, (ExprId, usize)>,
     /// The calls passing each table of `table_call_args` as an argument, which may fill
@@ -6160,6 +6299,7 @@ impl<'a> Analysis<'a> {
             call_type_args: HashMap::default(),
             untyped_generic_args: HashMap::default(),
             retyped_argument_calls: HashSet::default(),
+            element_type_args: HashSet::default(),
             call_site_generic_subs: HashMap::default(),
             projected_calls: HashMap::default(),
             field_type_args_cache: HashMap::default(),
@@ -6172,6 +6312,7 @@ impl<'a> Analysis<'a> {
             deferred_sibling_narrowings: Vec::new(),
             passthrough_candidates: None,
             table_call_args: HashMap::default(),
+            added_elements: HashMap::default(),
             table_arg_calls: HashMap::default(),
             table_fill_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
@@ -6527,6 +6668,12 @@ pub fn is_table_subtype_impl(
     actual: &ValueType,
     expected: &ValueType,
 ) -> bool {
+    if let Some(class) = actual.carried_class() {
+        return is_table_subtype_impl(ir, resolved_expr_cache, &class, expected);
+    }
+    if let Some(class) = expected.carried_class() {
+        return is_table_subtype_impl(ir, resolved_expr_cache, actual, &class);
+    }
     match (actual, expected) {
         // Opaque aliases: different names are never assignable
         (ValueType::OpaqueAlias(a, _), ValueType::OpaqueAlias(b, _)) if a != b => false,

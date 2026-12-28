@@ -212,7 +212,8 @@ impl Ir {
             ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => names(inner),
             ValueType::Table(Some(idx)) => {
                 let table = self.table(*idx);
-                table.class_name.is_none() && (table.key_type.iter().chain(&table.value_type).any(&mut names)
+                table.instance_of.as_ref().is_some_and(|instance| instance.type_args.iter().any(&mut names))
+                    || table.class_name.is_none() && (table.key_type.iter().chain(&table.value_type).any(&mut names)
                     || table.fields.values().filter_map(|field| field.annotation.as_ref()).any(names))
             }
             ValueType::Function(Some(idx)) => {

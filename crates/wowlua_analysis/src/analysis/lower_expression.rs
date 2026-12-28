@@ -24,8 +24,13 @@ impl<'a> Analysis<'a> {
         // Recurses as deep as the expression nests (`stack.rs`).
         let expr_id = ensure_sufficient_stack(|| self.lower_expression_inner(expression, scope_idx));
         if let Some(as_type) = Self::extract_inline_as(expression.syntax())
-            && let Some(vt) = self.resolve_declared_annotation_gen(&as_type, &[]) {
-                return (self.ir.push_expr(Expr::Literal(vt)), Some(expr_id));
+            && let Some(vt) = self.with_declared_shapes(true, |a| a.resolve_nested_annotation(&as_type, &[])) {
+                let (vt, args) = self.ir.split_instance(vt);
+                let cast = self.ir.push_expr(Expr::Literal(vt));
+                if !args.is_empty() {
+                    self.call_type_args.insert(cast, args);
+                }
+                return (cast, Some(expr_id));
             }
         (expr_id, None)
     }
