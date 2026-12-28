@@ -2576,9 +2576,10 @@ impl AnalysisResult {
     /// class type args (they're tracked out-of-band), so a return like
     /// `Schema<string?>` would otherwise display as the bare `Schema`; the raw
     /// annotation is the only place the `<...>` survives. Returns None when
-    /// there is no raw annotation, when it is not a parameterized class type, or
-    /// when it references an unresolvable type — the caller then falls back to
-    /// the resolved return type formatting (preserving all other shapes such as
+    /// there is no raw annotation, when it is not a parameterized class type (or
+    /// one with `?`, shown, or `!`, which a return shows as non-nil), or when it
+    /// references an unresolvable type — the caller then falls back to the
+    /// resolved return type formatting (preserving all other shapes such as
     /// aliases, `fun()`, plain classes, and primitives).
     pub(super) fn return_annotation_text_subst(
         &self,
@@ -2594,9 +2595,9 @@ impl AnalysisResult {
         // Only override the resolved formatting for parameterized class types,
         // whose type args the resolved return type discards. All other shapes
         // keep their existing resolved formatting.
-        if !matches!(effective, crate::annotations::AnnotationType::Parameterized(..)) {
-            return None;
-        }
+        let (base, args) = effective.parameterized()?;
+        let optional = matches!(effective, crate::annotations::AnnotationType::Union(_));
+        let effective = &crate::annotations::AnnotationType::Parameterized(base.to_string(), args.to_vec());
         // Gate on the *raw* annotation's type references, treating the
         // substitution keys (the class type vars being bound) as resolvable.
         // We can't gate on the post-substitution annotation because that
@@ -2612,7 +2613,7 @@ impl AnalysisResult {
         if formatted.is_empty() || formatted == "?" {
             return None;
         }
-        Some(formatted)
+        Some(if optional { format!("{formatted}?") } else { formatted })
     }
 
     /// Recursively replace `Simple(name)` annotation leaves whose name is a key in

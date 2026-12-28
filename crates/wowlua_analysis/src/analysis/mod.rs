@@ -4314,7 +4314,7 @@ impl Ir {
     }
 
     /// The type args a value typed by `at` carries for its class's params:
-    /// `[number]` for `Box<number>` or `Box<number>?`, and for a parameterized
+    /// `[number]` for `Box<number>`, `Box<number>?` or `Box<number>!`, and for a parameterized
     /// `@alias` the args of the class it stands for, in that class's order
     /// (`---@alias StrStore<V> Store<string, V>`: `StrStore<number>` carries
     /// `[string, number]`). `ext_first` looks aliases up as
@@ -4334,7 +4334,7 @@ impl Ir {
                 return Some(args.to_vec());
             }
             // `secret<Box<number>>` is a `Box<number>`; its argument isn't the class's.
-            if let Some(inner) = expanded.as_ref().unwrap_or(at).secret_arg() {
+            if let ("secret", [inner]) = (base, args) {
                 expanded = Some(inner.clone());
                 continue;
             }

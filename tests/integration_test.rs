@@ -2066,6 +2066,19 @@ fn lateinit() {
     });
 }
 
+// The type args of a generic class behind `!` (`Query<Row>!`), read in the file
+// declaring the field and from another.
+#[test]
+fn lateinit_type_args() {
+    for lua_file in ["tests/lateinit-type-args/defs.lua", "tests/lateinit-type-args/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/lateinit-type-args"),
+        });
+    }
+}
+
 #[test]
 fn access_modifiers() {
     run_annotation_tests(&TestConfig {

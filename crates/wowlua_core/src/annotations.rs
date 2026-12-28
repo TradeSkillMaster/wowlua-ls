@@ -35,17 +35,21 @@ pub enum AnnotationType {
 }
 
 impl AnnotationType {
-    /// A parameterized annotation, bare or optional, as its name and type args:
-    /// `("Box", [number])` for `Box<number>`, `Box<number>?` and `Box<number> | nil`.
+    /// A parameterized annotation, bare, optional or non-nil, as its name and type
+    /// args: `("Box", [number])` for `Box<number>`, `Box<number>?`,
+    /// `Box<number> | nil` and `Box<number>!`.
     pub fn parameterized(&self) -> Option<(&str, &[AnnotationType])> {
-        match self {
-            AnnotationType::Parameterized(base, args) => Some((base, args)),
-            AnnotationType::Union(members) => match members.as_slice() {
-                [AnnotationType::Parameterized(base, args), AnnotationType::Simple(nil)]
-                | [AnnotationType::Simple(nil), AnnotationType::Parameterized(base, args)] if nil == "nil" => Some((base, args)),
-                _ => None,
-            },
-            _ => None,
+        let mut at = self;
+        loop {
+            at = match at {
+                AnnotationType::Parameterized(base, args) => return Some((base, args)),
+                AnnotationType::NonNil(inner) => inner,
+                AnnotationType::Union(members) => match members.as_slice() {
+                    [inner, AnnotationType::Simple(nil)] | [AnnotationType::Simple(nil), inner] if nil == "nil" => inner,
+                    _ => return None,
+                },
+                _ => return None,
+            };
         }
     }
 

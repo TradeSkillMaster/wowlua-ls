@@ -4631,7 +4631,8 @@ impl<'a> Analysis<'a> {
     }
 
     /// Extract parameterized class constraints from a raw parameter annotation.
-    /// For each `Class<...>` form (directly or as a union member), resolve the
+    /// For each `Class<...>` form (directly, as a union member, or as either's
+    /// `Class<...>!`), resolve the
     /// class name to its table index and resolve+substitute its type arguments.
     /// Builtin parameterized forms (`table<K,V>`, `expression<C,R>`, etc.) and
     /// non-class names are skipped. Used for generic type-argument variance checks.
@@ -4641,8 +4642,14 @@ impl<'a> Analysis<'a> {
         generic_subs: &HashMap<String, ValueType>,
     ) -> Vec<(TableIndex, Vec<ValueType>)> {
         use crate::annotations::AnnotationType;
-        let members: Vec<&AnnotationType> = match ann {
-            AnnotationType::Union(m) => m.iter().collect(),
+        fn non_nil(ann: &AnnotationType) -> &AnnotationType {
+            match ann {
+                AnnotationType::NonNil(inner) => inner,
+                other => other,
+            }
+        }
+        let members: Vec<&AnnotationType> = match non_nil(ann) {
+            AnnotationType::Union(m) => m.iter().map(non_nil).collect(),
             other => vec![other],
         };
         let mut out = Vec::new();
