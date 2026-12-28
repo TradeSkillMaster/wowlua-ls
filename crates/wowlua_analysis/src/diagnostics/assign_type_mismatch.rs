@@ -10,7 +10,9 @@ pub struct AssignTypeMismatch;
 
 impl DiagnosticPass for AssignTypeMismatch {
     fn run_inject(&self, analysis: &AnalysisResult, tree: &SyntaxTree, excess_inject: &mut Vec<InjectFieldCheck>, diags: &mut Vec<WowDiagnostic>) {
-        for (&sym_idx, expected) in &analysis.ir.symbol_type_annotations {
+        let declared = analysis.ir.symbol_type_annotations.iter().map(|(&sym, expected)| (sym, None, expected));
+        let written = analysis.ir.undeclared_written_types().map(|(sym, version, expected)| (sym, Some(version), expected));
+        for (sym_idx, written_version, expected) in declared.chain(written) {
             let sym = analysis.sym(sym_idx);
             let var_name = match &sym.id {
                 SymbolIdentifier::Name(n) => n.clone(),
@@ -19,10 +21,17 @@ impl DiagnosticPass for AssignTypeMismatch {
             };
 
             for (ver_idx, ver) in sym.versions.iter().enumerate() {
+                if written_version.is_some_and(|version| version != ver_idx) { continue; }
                 let Some(original_expr) = ver.original_type_source else { continue };
                 let Some(node_id) = ver.def_node.node_id else { continue };
 
-                let (start, end) = if ver_idx == 0 {
+                // As on a declaration, an empty table is filled in later.
+                if written_version.is_some() && analysis.ir.find_table_index(original_expr).is_some_and(|idx| {
+                    let table = analysis.ir.table(idx);
+                    table.fields.is_empty() && table.array_fields.is_empty()
+                }) { continue; }
+
+                let (start, end) = if ver_idx == 0 && written_version.is_none() {
                     let Some(table_idx) = analysis.ir.find_table_index(original_expr) else { continue };
                     if analysis.ir.table(table_idx).fields.is_empty() { continue; }
                     let Some(&(s, e)) = analysis.ir.table_ranges.iter()
@@ -34,8 +43,13 @@ impl DiagnosticPass for AssignTypeMismatch {
                     range
                 };
 
-                let Some(actual) = analysis.resolve_expr_type(original_expr) else { continue };
-                let actual = super::literal_checked_type(analysis, original_expr, actual, expected);
+                // A write's own `---@type` types the value, but a table literal still has to
+                // hold what the type declares.
+                let written = ver.type_source
+                    .filter(|_| analysis.ir.find_table_index(original_expr).is_none())
+                    .unwrap_or(original_expr);
+                let Some(actual) = analysis.resolve_expr_type(written) else { continue };
+                let actual = super::literal_checked_type(analysis, written, actual, expected);
                 if actual.is_assignable_to(expected) {
                     continue;
                 }

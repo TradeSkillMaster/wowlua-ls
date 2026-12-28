@@ -87,6 +87,9 @@ impl DiagnosticPass for FieldTypeMismatch {
                 analysis.check_excess_structural_fields(excess_inject, &actual, expected, fa.expr_start as usize, fa.expr_end as usize);
                 continue;
             }
+            if super::correlated_return_may_fit(analysis, fa.actual_expr, &actual, expected) {
+                continue;
+            }
             let expected_str = analysis.format_value_type_depth(expected, 1);
             let actual_str = analysis.format_value_type_depth(&actual, 1);
             let mut message = format!("expected `{}` for field '{}', got `{}`", expected_str, fa.field_name, actual_str);

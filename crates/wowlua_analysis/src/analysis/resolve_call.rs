@@ -6437,13 +6437,16 @@ impl<'a> Analysis<'a> {
         let mut tc_pairs: Vec<(TableIndex, TableIndex)> = Vec::new();
         let mut intersection_ctors: Vec<TableIndex> = Vec::new();
 
-        // Case 1: @type X on a local variable
-        for (&sym_idx, expected_type) in &self.ir.symbol_type_annotations {
+        // Case 1: @type X on a local variable, or on an assignment to an undeclared one
+        let declared = self.ir.symbol_type_annotations.iter()
+            .map(|(&sym_idx, expected_type)| (self.ir.symbols[sym_idx.val()].versions.as_slice(), expected_type));
+        let written = self.ir.undeclared_written_types()
+            .map(|(sym_idx, version, expected_type)| (&self.ir.symbols[sym_idx.val()].versions[version..=version], expected_type));
+        for (versions, expected_type) in declared.chain(written) {
             let mut class_indices = Vec::new();
             extract_all_table_indices_from_type(expected_type, &mut class_indices);
             if class_indices.is_empty() { continue; }
-            let sym = &self.ir.symbols[sym_idx.val()];
-            for ver in &sym.versions {
+            for ver in versions {
                 // original_type_source holds the table constructor when type_source was overwritten by @type
                 let tc_expr = ver.original_type_source.or(ver.type_source);
                 let Some(tc_expr) = tc_expr else { continue };

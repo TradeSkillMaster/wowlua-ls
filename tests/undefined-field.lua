@@ -633,3 +633,20 @@ end
 
 local _ce = cfgRec.missingField ~= nil
 --                 ^ diag: undefined-field
+
+-- Classes declared one above the other: the table below them is the last one's.
+---@class StackedFirst
+---@field a number
+---@class StackedSecond
+---@field b number
+local StackedTable = { b = 1, extra = 2 }
+
+---@param first StackedFirst
+---@param second StackedSecond
+local function readStacked(first, second)
+    _consume(first.extra, StackedTable)
+    --             ^ diag: undefined-field
+    _consume(second.extra)
+    --              ^ hover: (field) extra: number
+end
+readStacked({ a = 1 }, { b = 1, extra = 2 })

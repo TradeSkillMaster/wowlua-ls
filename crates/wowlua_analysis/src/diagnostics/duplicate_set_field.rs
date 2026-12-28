@@ -174,6 +174,9 @@ impl DiagnosticPass for DuplicateSetField {
             if let Some(&first_idx) = seen.get(&key) {
                 let has_intervening = sites[first_idx + 1..i].iter().any(|s| {
                     s.table_idx == site.table_idx && s.scope_idx == site.scope_idx && s.field_name != site.field_name
+                        // The other targets of either write (`self.a, self.b = f()`).
+                        && s.block_stmt_index != sites[first_idx].block_stmt_index
+                        && s.block_stmt_index != site.block_stmt_index
                 });
                 let Some(stmt_gap) = (site.block_stmt_index as usize).checked_sub(sites[first_idx].block_stmt_index as usize) else {
                     seen.insert(key, i);

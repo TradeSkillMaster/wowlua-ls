@@ -202,8 +202,12 @@ pub fn resolve_primitive_type_name(name: &str) -> Option<ValueType> {
 ///   identity-forward the child's own params. Renamed/reordered/concrete args
 ///   link too; soundness of type-arg comparisons is provided by the recorded
 ///   `parent_type_bindings` rather than positional name matching.
-/// - `table<K, V>` parents return `None` (handled separately via key/value types).
+/// - `table<K, V>` parents return `None` (handled separately via key/value types), and
+///   so does `table`: the type any class's values are, not the `table` library.
 pub fn parent_link_with_bindings(parent_name: &str) -> Option<(String, Vec<AnnotationType>)> {
+    if parent_name == "table" {
+        return None;
+    }
     if !parent_name.contains('<') {
         return Some((parent_name.to_string(), Vec::new()));
     }
@@ -1180,6 +1184,16 @@ pub struct AnnotationBlock {
 
 // ── Comment extraction ───────────────────────────────────────────────────────
 
+/// Whether the `@type` body `typed`, written below the `@class` declaring `class` in
+/// one comment block, is of another value: the statement under them is then not the
+/// class's definition. What a definition's table is besides the class (a bare `table`,
+/// a parent such as `Frame`) names no other value.
+fn types_another_value(typed: &str, class: &str, parents: &[String]) -> bool {
+    let name = leading_type(typed).trim_matches(['?', '!']);
+    let base = |ty: &str| ty.split('<').next().unwrap_or("").trim().to_string();
+    name != "table" && base(name) != class && !parents.iter().any(|parent| base(parent) == base(name))
+}
+
 /// Extract LuaLS-style annotations from comments preceding a syntax node.
 ///
 /// Walks backward through the token stream from the node's start position,
@@ -1194,6 +1208,7 @@ pub fn extract_annotations(node: SyntaxNode<'_>) -> AnnotationBlock {
     let mut annotation_lines = Vec::new();
     let mut doc_lines = Vec::new();
     let mut class_comment_start: Option<u32> = None;
+    let mut type_below_class: Option<&str> = None;
     let mut tok = first_token.prev_token();
     let mut newlines_since_comment = 0u32;
     while let Some(token) = tok {
@@ -1241,6 +1256,11 @@ pub fn extract_annotations(node: SyntaxNode<'_>) -> AnnotationBlock {
                     && class_comment_start.is_none() {
                     class_comment_start = Some(u32::from(token.text_range().start()));
                 }
+                if class_comment_start.is_none()
+                    && let Some(typed) = stripped.strip_prefix("@type ")
+                {
+                    type_below_class.get_or_insert(typed);
+                }
                 annotation_lines.push(text.to_string());
                 tok = token.prev_token();
                 continue;
@@ -1273,6 +1293,13 @@ pub fn extract_annotations(node: SyntaxNode<'_>) -> AnnotationBlock {
 
     let mut block = parse_annotation_lines(&annotation_lines);
     block.class_comment_start = class_comment_start;
+    if let Some(typed) = type_below_class
+        && !block.is_enum
+        && block.class.as_deref().is_some_and(|class| types_another_value(typed, class, &block.class_parents))
+    {
+        block.class = None;
+        block.class_comment_start = None;
+    }
     block.doc = doc_text(&doc_lines);
 
     block
@@ -1533,6 +1560,7 @@ fn enrich_classes_with_constructor_fields(root: SyntaxNode<'_>, result: &mut Sca
         // Stop at blank lines (two consecutive newlines) or non-comment/non-whitespace tokens.
         let mut class_name_in_comments: Option<String> = None;
         let mut class_comment_start: Option<u32> = None;
+        let mut declared_type: Option<&str> = None;
         let mut tok: Option<SyntaxToken<'_>> = stmt.syntax().first_token()
             .and_then(|t| t.prev_token());
         while let Some(t) = tok {
@@ -1546,7 +1574,9 @@ fn enrich_classes_with_constructor_fields(root: SyntaxNode<'_>, result: &mut Sca
                 }
             } else if kind == SyntaxKind::Comment {
                 let text = t.text();
-                if let Some(rest) = text.strip_prefix("---@class ")
+                if let Some(typed) = text.trim_start_matches('-').trim_start().strip_prefix("@type ") {
+                    declared_type.get_or_insert(typed);
+                } else if let Some(rest) = text.strip_prefix("---@class ")
                     .or_else(|| text.strip_prefix("---@enum "))
                     .or_else(|| text.strip_prefix("--- @class "))
                     .or_else(|| text.strip_prefix("--- @enum "))
@@ -1555,8 +1585,11 @@ fn enrich_classes_with_constructor_fields(root: SyntaxNode<'_>, result: &mut Sca
                     let name = rest.split([':', '<', ' ', '('])
                         .next().unwrap_or("").trim();
                     if !name.is_empty() {
+                        // The nearest one: classes declared above it in the same
+                        // block have declarations of their own.
                         class_name_in_comments = Some(name.to_string());
                         class_comment_start = Some(u32::from(t.text_range().start()));
+                        break;
                     }
                 }
             } else if kind != SyntaxKind::Whitespace {
@@ -1569,6 +1602,10 @@ fn enrich_classes_with_constructor_fields(root: SyntaxNode<'_>, result: &mut Sca
         let Some(class_idx) = class_comment_start.and_then(|start| class_by_comment.get(&start))
             .or_else(|| class_by_name.get(class_name.as_str()))
             .copied() else { continue };
+        let class = &result.classes[class_idx];
+        if !class.is_enum && declared_type.is_some_and(|typed| types_another_value(typed, &class.name, &class.parents)) {
+            continue;
+        }
 
         // Check if the RHS is a table constructor
         let Some(expr_list) = expr_list else { continue };

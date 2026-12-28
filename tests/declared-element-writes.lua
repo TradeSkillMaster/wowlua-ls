@@ -215,9 +215,9 @@ function ElementMixin:Setup() end
 ---@type (Frame & ElementMixin)[]
 local mixed = {}
 mixed[1] = CreateFrame("Frame")
+Mixin(mixed[1], ElementMixin)
 mixed[2] = "x"
 --         ^ diag: field-type-mismatch
-Mixin(mixed[1], ElementMixin)
 
 -- ── Values whose type isn't known ───────────────────────────────────────────
 
@@ -268,3 +268,52 @@ made["foo"] = "x"
 made.foo = 1
 made[1] = 1
 --   ^ diag: field-type-mismatch
+
+-- ── Further values of a call ────────────────────────────────────────────────
+
+---@return number, string
+local function two() return 1, "x" end
+
+---@class ElementPair
+---@field first number
+---@field second number
+---@field map table<string, number>
+local Pair = {}
+byNumber[1], byNumber[2] = strsplit(",", "a,b")
+made["a"], made["b"] = two()
+--         ^ diag: field-type-mismatch
+made.a, made.b = two()
+--      ^ diag: field-type-mismatch
+made[tostring(1)], made[2] = two()
+--                 ^ diag: field-type-mismatch
+--                      ^ diag: field-type-mismatch
+Pair.first, Pair.second = two()
+--          ^ diag: field-type-mismatch
+Pair.map.a, Pair.map.b = two()
+--          ^ diag: field-type-mismatch
+-- What such a write stores types a table no annotation does.
+local filled = {}
+filled[tostring(1)], filled[tostring(2)] = two()
+local filledValue = filled[tostring(3)]
+--    ^ hover: (local) filledValue: number | string
+
+-- ── Elements of a table filled with different things ────────────────────────
+
+---@param text string
+local function parse(text)
+    local parts = {}
+    for i = 1, 3 do
+        local part
+        if i == 1 then
+            part = 1
+        elseif i == 2 then
+            part = true
+        else
+            part = undefinedParts[i]
+            --     ^ diag: undefined-global
+        end
+        parts[i] = part
+    end
+    local first = unpack(parts)
+    byName[first] = "x"
+end

@@ -82,7 +82,7 @@ GetServerTime("extra")
 ---@type number
 UnitHealth = 5
 local health = UnitHealth
---             ^ hover: (global) UnitHealth: number = 5
+--             ^ hover: (global) UnitHealth: number
 
 -- …a function definition is its own type…
 function UnitName(unit)

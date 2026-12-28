@@ -1210,6 +1210,15 @@ fn declared_element_writes() {
 }
 
 #[test]
+fn reassigned_type_annotation() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/reassigned-type-annotation.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn declared_element_writes_crossfile() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/declared-element-writes-crossfile/use.lua",

@@ -195,6 +195,8 @@ frame:StartDragging() -- no warning
 
 The index is 1-based and refers to call-site argument position (not counting `self`).
 
+Applied to an element of a list (`Mixin(rows[i], RowMixin)`), the call leaves the list's type as declared, and the mixin's members can be used on its elements without an `undefined-field` warning. To have the elements typed as both, declare the list as `(Frame & RowMixin)[]`.
+
 The callee can be any expression that resolves to such a function: a method of a library object, a local alias (`local Mixin = Mixin`), a namespace field. The built-in stubs declare the Ace3 libraries' `Embed` this way, so embedding a library into a table gives it the library's methods:
 
 ```lua

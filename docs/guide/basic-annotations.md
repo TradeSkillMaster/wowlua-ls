@@ -146,6 +146,15 @@ local entries = {}
 local cachedValue = nil
 ```
 
+It works on a later assignment too, typing the variable from there on:
+
+```lua
+local icon = CreateFrame("Frame")
+
+---@type MyIconFrame
+icon = BuildIcon()
+```
+
 When a statement assigns several targets, list one type per target, in order, either above the statement or at the end of its line:
 
 ```lua

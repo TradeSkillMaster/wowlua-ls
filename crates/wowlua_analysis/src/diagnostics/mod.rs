@@ -575,7 +575,7 @@ pub fn literal_checked_type(analysis: &crate::analysis::AnalysisResult, expr: Ex
 fn reads_element_beside(analysis: &AnalysisResult, expr: ExprId, others: &mut Vec<ValueType>) -> bool {
     let mut found = false;
     let complete = each_value(analysis, expr, |value| match value {
-        Value::Of(expr) if reads_element(analysis, expr, true) => found = true,
+        Value::Of(expr) if reads_filled_element(analysis, expr, true) => found = true,
         Value::Of(expr) => match analysis.resolve_expr_type(expr) {
             Some(ValueType::Union(members)) => others.extend(members),
             ty => others.extend(ty),
@@ -635,35 +635,74 @@ fn each_value(analysis: &AnalysisResult, expr: ExprId, mut visit: impl FnMut(Val
 pub(crate) fn reads_written_element(analysis: &AnalysisResult, expr: ExprId) -> bool {
     let mut found = false;
     each_value(analysis, expr, |value| {
-        found |= matches!(value, Value::Of(expr) if reads_element(analysis, expr, false));
+        found |= matches!(value, Value::Of(expr) if reads_filled_element(analysis, expr, false));
     });
     found
 }
 
+/// The types `Mixin(list[i], M)` and other `@narrows-arg` calls on an element of a list
+/// give it, with the list's table.
+pub(crate) fn narrowed_elements(analysis: &AnalysisResult) -> Vec<(TableIndex, ValueType)> {
+    let narrowed = |(&call, &arg): (&ExprId, &usize)| {
+        let Expr::FunctionCall { args, .. } = analysis.expr(call) else { return None };
+        let Expr::BracketIndex { table, .. } = analysis.expr(*args.get(arg)?) else { return None };
+        match analysis.resolve_expr_type(*table)?.strip_nil() {
+            ValueType::Table(Some(list)) => Some((list, analysis.resolve_expr_type(call)?)),
+            _ => None,
+        }
+    };
+    analysis.ir.narrowing_calls.iter().filter_map(narrowed).collect()
+}
+
+/// Whether `expr` may give an element of the table `list`.
+pub(crate) fn reads_element_of(analysis: &AnalysisResult, expr: ExprId, list: TableIndex) -> bool {
+    let mut found = false;
+    let is_list = |ty: &ValueType| matches!(ty, ValueType::Table(Some(idx)) if *idx == list);
+    each_value(analysis, expr, |value| {
+        found |= matches!(value, Value::Of(expr) if reads_element(analysis, expr, &is_list));
+    });
+    found
+}
+
+/// Whether `actual`, a further return value of a call whose returns depend on each other
+/// (`self.ok, self.data = pcall(f)`), may be an `expected`: which it is, only a check of
+/// the values beside it tells.
+pub(crate) fn correlated_return_may_fit(analysis: &AnalysisResult, expr: ExprId, actual: &ValueType, expected: &ValueType) -> bool {
+    let ValueType::Union(members) = actual else { return false };
+    let Expr::FunctionCall { func, ret_index: 1.., .. } = analysis.expr(expr) else { return false };
+    let Some(ValueType::Function(Some(callee))) = analysis.resolve_expr_type(*func) else { return false };
+    analysis.func(callee).overloads.iter().any(|o| o.is_return_only)
+        && members.iter().any(|m| m.is_assignable_to(expected) || analysis.is_table_subtype(m, expected))
+}
+
 /// Whether `expr` is an element of a table this file fills ([`reads_written_element`])
-/// or, with `positional`, builds of positional elements (`{ nodes, count }`): `t[k]`, a
-/// loop over the table (`for k, v in pairs(t)`) or a call returning an element of its
-/// argument (`unpack(t)`).
-fn reads_element(analysis: &AnalysisResult, expr: ExprId, positional: bool) -> bool {
+/// or, with `positional`, builds of positional elements (`{ nodes, count }`).
+fn reads_filled_element(analysis: &AnalysisResult, expr: ExprId, positional: bool) -> bool {
     let is_written = |ty: &ValueType| match ty {
         ValueType::Table(Some(idx)) => analysis.ir.write_keyed_tables.contains(idx)
             || (positional && !idx.is_external() && analysis.table(*idx).array_fields.len() > 1),
         ValueType::TableShape(shape) => shape.filled,
         _ => false,
     };
-    let written = |table: ExprId| analysis.resolve_expr_type(table).is_some_and(|ty| match &ty {
-        ValueType::Union(members) => members.iter().any(is_written),
-        ty => is_written(ty),
+    reads_element(analysis, expr, &is_written)
+        || (matches!(analysis.expr(expr), Expr::FunctionCall { .. }) && calls_element_getter(analysis, expr, 0))
+}
+
+/// Whether `expr` is an element of a table `is_table` accepts: `t[k]`, a loop over the
+/// table (`for k, v in pairs(t)`) or a call returning an element of its argument
+/// (`unpack(t)`).
+fn reads_element(analysis: &AnalysisResult, expr: ExprId, is_table: &dyn Fn(&ValueType) -> bool) -> bool {
+    let holds = |table: ExprId| analysis.resolve_expr_type(table).is_some_and(|ty| match &ty {
+        ValueType::Union(members) => members.iter().any(is_table),
+        ty => is_table(ty),
     });
     match analysis.expr(expr) {
-        Expr::BracketIndex { table, .. } => written(*table),
+        Expr::BracketIndex { table, .. } => holds(*table),
         Expr::ForInVar { iterator_call, state_expr, .. } => {
-            state_expr.is_some_and(written)
-                || matches!(analysis.expr(*iterator_call), Expr::FunctionCall { args, .. } if args.iter().any(|&arg| written(arg)))
+            state_expr.is_some_and(holds)
+                || matches!(analysis.expr(*iterator_call), Expr::FunctionCall { args, .. } if args.iter().any(|&arg| holds(arg)))
         }
-        Expr::FunctionCall { args, .. } => {
-            (returns_generic(analysis, expr) && args.iter().any(|&arg| written(arg))) || calls_element_getter(analysis, expr, 0)
-        }
+        Expr::FunctionCall { args, .. } => returns_generic(analysis, expr) && args.iter().any(|&arg| holds(arg)),
         _ => false,
     }
 }

@@ -91,7 +91,11 @@ fn stored_type(analysis: &AnalysisResult, expr: ExprId, offset: u32) -> Option<O
     };
     let ty = ty.strip_nil();
     let nothing = matches!(&ty, ValueType::Nil) || matches!(&ty, ValueType::Union(members) if members.is_empty());
-    (!nothing).then(|| Some(ty).filter(|ty| !ty.contains_type_variable()))
+    // An element of a table this file fills with different things may be any of them, or
+    // one whose type isn't known.
+    let known = !(ty.contains_type_variable()
+        || matches!(ty, ValueType::Union(_)) && super::reads_written_element(analysis, expr));
+    (!nothing).then(|| known.then_some(ty))
 }
 
 fn fits(analysis: &AnalysisResult, expr: ExprId, actual: &ValueType, expected: &ValueType) -> bool {
@@ -112,6 +116,9 @@ fn check_value(
         if !actual.is_assignable_to(expected) {
             analysis.check_excess_structural_fields(excess_inject, &actual, expected, range.0 as usize, range.1 as usize);
         }
+        return;
+    }
+    if super::correlated_return_may_fit(analysis, expr, &actual, expected) {
         return;
     }
     // A `{}` holds what is put in it later, checked where it's written.

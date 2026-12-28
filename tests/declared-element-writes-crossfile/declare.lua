@@ -15,3 +15,9 @@ SharedByName = {}
 
 ---@return table<string, number>
 function SharedMakeMap() return {} end
+
+---@class SharedOptions : table
+---@field width number
+
+---@param options SharedOptions
+function SharedConfigure(options) end

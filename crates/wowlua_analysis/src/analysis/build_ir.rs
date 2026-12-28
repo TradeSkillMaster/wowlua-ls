@@ -1927,6 +1927,35 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    /// The author's `---@type` for the value `target` is written: after the value, or at
+    /// the target's place in a trailing `---@type T1, T2`, heading a table constructor,
+    /// or on the line before.
+    fn written_type_annotation(ctx: &AssignCtx<'a, '_>, target: &AssignTarget<'a, '_>) -> Option<AnnotationType> {
+        let trailing = if ctx.trailing_types.is_empty() {
+            target.expression.and_then(|expr| Self::extract_inline_type(expr.syntax()))
+        } else {
+            ctx.trailing_types.get(target.index).cloned()
+        };
+        trailing
+            .or_else(|| match target.expression {
+                Some(Expression::TableConstructor(tc)) => Self::extract_table_constructor_type(tc.syntax()),
+                _ => None,
+            })
+            .or_else(|| ctx.annotations.var_type_at(target.index).cloned())
+    }
+
+    /// Whether `at` is `table`, or that and nil.
+    fn is_bare_table(at: &AnnotationType) -> bool {
+        match at {
+            AnnotationType::Simple(name) => name == "table",
+            AnnotationType::NonNil(inner) => Self::is_bare_table(inner),
+            AnnotationType::Union(members) => {
+                members.iter().all(|m| Self::is_bare_table(m) || matches!(m, AnnotationType::Simple(name) if name == "nil"))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether an author annotation types the value `target` is written, as
     /// `build_field_value` reads one: a `---@class`/`---@enum` or `---@type` on the
     /// statement, one after the value, or one heading a table constructor.
@@ -1950,19 +1979,13 @@ impl<'a> Analysis<'a> {
         cached_multi_ret_call: &mut Option<ExprId>,
     ) {
         let AssignCtx { scope_idx, .. } = ctx;
-        let AssignTarget { ident, index, expressions, identifiers_len, names, .. } = target;
+        let AssignTarget { ident, names, .. } = target;
         // The field holding the element (`t.f` in `t.f[k] = v`) is read here.
         if names.len() >= 2 {
             self.ir.field_write_targets.push((scope_idx, names.to_vec()));
         }
-        if let Some(expr) = expressions.get(index) {
-            let expr_id = self.lower_expression(expr, scope_idx);
-            // Cache for multi-return if applicable
-            if index == expressions.len() - 1 && identifiers_len > expressions.len()
-                && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
-                    *cached_multi_ret_call = Some(expr_id);
-                }
-            self.record_field_element_write(&ctx, &target, expr, expr_id);
+        if let Some(expr_id) = self.lower_element_value(ctx, &target, cached_multi_ret_call) {
+            self.record_field_element_write(&ctx, &target, expr_id);
         }
         self.record_indexed_write_sites(ident, names, scope_idx);
     }
@@ -1974,7 +1997,6 @@ impl<'a> Analysis<'a> {
         &mut self,
         ctx: &AssignCtx<'a, '_>,
         target: &AssignTarget<'a, '_>,
-        expr: &Expression<'a>,
         value: ExprId,
     ) {
         let node = target.ident.syntax();
@@ -1984,7 +2006,7 @@ impl<'a> Analysis<'a> {
         {
             self.ir.deferred_element_writes.push((table, key, value));
         }
-        self.record_named_element_write(ctx, target, expr, value);
+        self.record_named_element_write(ctx, target, value);
     }
 
     /// Record the write `t.name = value` or `t[key] = value`, an element write where `t`
@@ -1993,7 +2015,6 @@ impl<'a> Analysis<'a> {
         &mut self,
         ctx: &AssignCtx<'a, '_>,
         target: &AssignTarget<'a, '_>,
-        expr: &Expression<'a>,
         value: ExprId,
     ) {
         let node = target.ident.syntax();
@@ -2016,17 +2037,44 @@ impl<'a> Analysis<'a> {
             _ => return,
         };
         if let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, ctx.scope_idx)) {
-            self.record_element_write_site(ctx, target, expr, (table, key, value), key_range);
+            self.record_element_write_site(ctx, target, (table, key, value), key_range);
         }
     }
 
-    /// Record the write of `expr` (lowered as `value`) to `target`, the element of `table`
-    /// under `key`.
+    /// The source of what `target` is written: its expression, or the last one giving it a
+    /// further value (`a, b = f()`).
+    fn written_range(target: &AssignTarget<'a, '_>) -> (u32, u32) {
+        let expr = target.expression.or(target.expressions.last());
+        trimmed_range(expr.map_or(target.ident.syntax(), |expr| expr.syntax()))
+    }
+
+    /// Lower the value written to the element `target`: its expression, or a further
+    /// return value of the last one's call (`t[1], t[2] = f()`).
+    fn lower_element_value(
+        &mut self,
+        ctx: AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        cached_multi_ret_call: &mut Option<ExprId>,
+    ) -> Option<ExprId> {
+        let AssignCtx { scope_idx, .. } = ctx;
+        let AssignTarget { index, expressions, identifiers_len, .. } = *target;
+        let Some(expr) = target.expression else {
+            return self.later_value(ctx, expressions, index, *cached_multi_ret_call);
+        };
+        let expr_id = self.lower_expression(expr, scope_idx);
+        // Cache for multi-return if applicable
+        if index == expressions.len() - 1 && identifiers_len > expressions.len()
+            && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
+                *cached_multi_ret_call = Some(expr_id);
+            }
+        Some(expr_id)
+    }
+
+    /// Record the write of `value` to `target`, the element of `table` under `key`.
     fn record_element_write_site(
         &mut self,
         ctx: &AssignCtx<'a, '_>,
         target: &AssignTarget<'a, '_>,
-        expr: &Expression<'a>,
         (table, key, value): (ExprId, ExprId, ExprId),
         key_range: (u32, u32),
     ) {
@@ -2038,7 +2086,7 @@ impl<'a> Analysis<'a> {
             value_annotated: Self::write_is_annotated(ctx, target),
             table_range: trimmed_range(base),
             key_range,
-            value_range: trimmed_range(expr.syntax()),
+            value_range: Self::written_range(target),
         });
     }
 
@@ -2399,7 +2447,7 @@ impl<'a> Analysis<'a> {
         narrow_rhs_expr_id: &mut Option<ExprId>,
     ) -> Option<ValueType> {
         let AssignCtx {
-            assign, scope_idx, annotations: assign_annotations, trailing_types, ..
+            assign, scope_idx, annotations: assign_annotations, ..
         } = ctx;
         let AssignTarget { index, expressions, identifiers_len, .. } = target;
         let mut expr_id = self.lower_expression(expr, scope_idx);
@@ -2434,19 +2482,7 @@ impl<'a> Analysis<'a> {
         // target's position in a trailing `---@type T1, T2` list)
         // Also checks inside table constructor opening: `{ ---@type Foo ... }`
         // Falls back to the target's position in a preceding-line ---@type.
-        let inline_type = if trailing_types.is_empty() {
-            Self::extract_inline_type(expr.syntax())
-        } else {
-            trailing_types.get(index).cloned()
-        }
-            .or_else(|| {
-                if let Expression::TableConstructor(tc) = expr {
-                    Self::extract_table_constructor_type(tc.syntax())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| assign_annotations.var_type_at(index).cloned());
+        let inline_type = Self::written_type_annotation(&ctx, &target);
         self.record_field_write(ctx, target, expr, expr_id, inline_type, declared_class)
     }
 
@@ -2486,7 +2522,7 @@ impl<'a> Analysis<'a> {
         let declared = inline_annotation.clone().or(declared_class);
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
         if names.len() > 2 {
-            self.record_named_element_write(&ctx, &target, expr, expr_id);
+            self.record_named_element_write(&ctx, &target, expr_id);
         }
         if let Some(table_idx) = self.ir.find_write_receiver_table(root_name, scope_idx) {
           if names.len() > 2 {
@@ -2844,7 +2880,7 @@ impl<'a> Analysis<'a> {
         } else if names.len() == 2 {
             // Table not found during Phase 1 (e.g. type comes from
             // function return) — defer to post-fixpoint resolution.
-            self.record_named_element_write(&ctx, &target, expr, expr_id);
+            self.record_named_element_write(&ctx, &target, expr_id);
             let r = ident.syntax().text_range();
             let expr_r = expr.syntax().text_range();
             let receiver_version = self.deferred_receiver_version(root_name, scope_idx);
@@ -2941,19 +2977,13 @@ impl<'a> Analysis<'a> {
         cached_multi_ret_call: &mut Option<ExprId>,
     ) {
         let AssignCtx { scope_idx, .. } = ctx;
-        let AssignTarget { ident, names, index, expressions, identifiers_len, .. } = target;
+        let AssignTarget { ident, names, .. } = target;
         let root_name = &names[0];
         // Bracket-indexed assignment on a single-name variable
         // (e.g. tbl[1] = "hello"): lower the RHS for side effects
         // but do NOT create a new symbol version — the assignment
         // targets an element, not the table variable itself.
-        if let Some(expr) = expressions.get(index) {
-            let expr_id = self.lower_expression(expr, scope_idx);
-            // Cache for multi-return if applicable
-            if index == expressions.len() - 1 && identifiers_len > expressions.len()
-                && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
-                    *cached_multi_ret_call = Some(expr_id);
-                }
+        if let Some(expr_id) = self.lower_element_value(ctx, &target, cached_multi_ret_call) {
             // Record bracket table site for need-check-nil on
             // single-name bases (e.g. `tbl[k] = v` where tbl is nullable).
             let mut root_ref = None;
@@ -2990,7 +3020,7 @@ impl<'a> Analysis<'a> {
                     && let Some(key_expr) = Expression::cast(key_node) {
                         let key_id = self.lower_expression(&key_expr, scope_idx);
                         if let Some(table) = root_ref {
-                            self.record_element_write_site(&ctx, &target, expr, (table, key_id, expr_id), trimmed_range(key_node));
+                            self.record_element_write_site(&ctx, &target, (table, key_id, expr_id), trimmed_range(key_node));
                         }
                         if let Some(table_idx) = self.ir.find_table_for_symbol(root_name, scope_idx)
                             && !table_idx.is_external() {
@@ -3013,7 +3043,7 @@ impl<'a> Analysis<'a> {
                     }
                 // An element of an element (`name[a][b] = value`).
                 if !base_is_root_name {
-                    self.record_field_element_write(&ctx, &target, expr, expr_id);
+                    self.record_field_element_write(&ctx, &target, expr_id);
                 }
             }
         }
@@ -3189,6 +3219,17 @@ impl<'a> Analysis<'a> {
                     if ver.original_type_source.is_none() {
                         ver.original_type_source = ver.type_source;
                     }
+                }
+                // The author's type for the value, as on a declaration. A bare `table` says
+                // less than most values do (`DB = DB or { ... }`), and a `@class` types its
+                // definition below.
+                if (index > 0 || assign_annotations.class.is_none())
+                    && let Some(at) = Self::written_type_annotation(&ctx, &target)
+                    && !Self::is_bare_table(&at)
+                    && let Some(vt) = self.apply_written_type(symbol_idx, &at)
+                {
+                    let version = self.ir.symbols[symbol_idx.val()].versions.len() - 1;
+                    self.ir.written_type_annotations.insert((symbol_idx, version), vt);
                 }
             }
             // Apply @class annotation on global assignments
@@ -4911,6 +4952,12 @@ impl<'a> Analysis<'a> {
         let arg_exprs = ast_args.expressions();
         let Some(arg_expr) = arg_exprs.get(narrows_param - 1) else { return };
         let crate::ast::Expression::Identifier(arg_ident) = arg_expr else { return };
+        // An element (`Mixin(list[1], M)`) has no version or field of its own to narrow:
+        // `undefined-field` reads the call for what the list's elements have.
+        if arg_ident.has_non_string_bracket_in_chain() {
+            self.ir.narrowing_calls.insert(call_expr_id, narrows_param - 1);
+            return;
+        }
         let arg_names = arg_ident.names();
         if arg_names.len() == 1 {
             // Plain-local target (`Mixin(f, M)`): push a new symbol version whose
@@ -5008,7 +5055,15 @@ impl<'a> Analysis<'a> {
 
     /// Apply a preceding `---@type` annotation to a `local` name.
     fn apply_local_var_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) {
-        let Some(vt) = self.resolve_declared_annotation_gen(at, &[]) else { return };
+        if let Some(vt) = self.apply_written_type(symbol_idx, at) {
+            self.record_symbol_annotation(symbol_idx, at, vt);
+        }
+    }
+
+    /// Type the value just written to `symbol_idx` as its `---@type` says, returning that
+    /// type where it resolves.
+    fn apply_written_type(&mut self, symbol_idx: SymbolIndex, at: &AnnotationType) -> Option<ValueType> {
+        let vt = self.resolve_declared_annotation_gen(at, &[])?;
         let expr_id = self.ir.push_expr(Expr::Literal(vt.clone()));
         self.ir.set_type_source(symbol_idx, expr_id);
         // Store resolved type args for parameterized class annotations
@@ -5023,7 +5078,7 @@ impl<'a> Analysis<'a> {
                 ver.type_args = type_args;
             }
         }
-        self.record_symbol_annotation(symbol_idx, at, vt);
+        Some(vt)
     }
 
     /// Record a `---@type` annotation against a local symbol: store the resolved

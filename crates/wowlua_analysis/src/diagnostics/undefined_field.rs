@@ -719,6 +719,7 @@ impl DiagnosticPass for UndefinedField {
     fn run(&self, analysis: &AnalysisResult, tree: &SyntaxTree, diags: &mut Vec<WowDiagnostic>) {
         let pure_records = collect_pure_record_symbols(analysis, tree);
         let membership_suppressed = collect_membership_suppressions(tree);
+        let narrowed_elements = super::narrowed_elements(analysis);
         // Field-access exprs that are the callee of a call (`recv:m()` / `recv.m()`):
         // the method-name lookup lowers to a `FieldAccess` used as the call's `func`.
         // Only consulted for `string` receivers (`receiver_tables`' `String` arm), so it
@@ -782,6 +783,15 @@ impl DiagnosticPass for UndefinedField {
             if super::reads_written_element(analysis, *table)
                 && (analysis.ir.is_stub_object_class(named_idx) || analysis.ir.subclass_has_field(named_idx, field))
             {
+                continue;
+            }
+            // An element of a list whose elements a mixin was applied to
+            // (`Mixin(rows[i], RowMixin)`) has the mixin's members.
+            if narrowed_elements.iter().any(|(list, element)| {
+                let mut tables = Vec::new();
+                (!intersection_tables(&analysis.ir, element, &mut tables) || tables_have_member(&analysis.ir, &tables, field))
+                    && super::reads_element_of(analysis, *table, *list)
+            }) {
                 continue;
             }
             // Name the primitive `string` type rather than the internal `stringlib`

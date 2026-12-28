@@ -41,3 +41,8 @@ local function fill(store, key)
     store.map[key] = "s"
     --               ^ diag: field-type-mismatch
 end
+
+-- A class of another file whose parent is `table`.
+SharedConfigure({ width = 1 })
+SharedConfigure({})
+--              ^ diag: type-mismatch

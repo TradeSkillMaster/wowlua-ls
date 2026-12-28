@@ -1089,6 +1089,9 @@ pub struct Ir {
     pub and_guarded_nil_check_exprs: HashSet<ExprId>,
     pub assign_nil_check_bases: Vec<(ExprId, u32, u32)>,
     pub symbol_type_annotations: HashMap<SymbolIndex, ValueType>,
+    /// The type an assignment's own `---@type` gives the version it writes, by symbol and
+    /// version. A declaration's is in [`Self::symbol_type_annotations`].
+    pub written_type_annotations: HashMap<(SymbolIndex, usize), ValueType>,
     /// Locals declared with `---@type T!` (lateinit). The resolved type is the
     /// nil-stripped inner, but the runtime value can start as nil and be
     /// initialized later, so `if not x then x = init() end` is not redundant.
@@ -2390,6 +2393,14 @@ impl Ir {
         }
         self.scopes.get_mut(global_scope.val()).unwrap().symbols.insert(id, symbol_idx);
         symbol_idx
+    }
+
+    /// The [`Self::written_type_annotations`] of symbols no declaration types, whose
+    /// table literals are held to them as a declaration's is.
+    pub fn undeclared_written_types(&self) -> impl Iterator<Item = (SymbolIndex, usize, &ValueType)> {
+        self.written_type_annotations.iter()
+            .filter(|((symbol, _), _)| !self.symbol_type_annotations.contains_key(symbol))
+            .map(|(&(symbol, version), ty)| (symbol, version, ty))
     }
 
     pub(super) fn set_type_source(&mut self, symbol_idx: SymbolIndex, expr_id: ExprId) {
@@ -6078,6 +6089,7 @@ impl<'a> Analysis<'a> {
                 and_guarded_nil_check_exprs: HashSet::default(),
                 assign_nil_check_bases: Vec::new(),
                 symbol_type_annotations: HashMap::default(),
+                written_type_annotations: HashMap::default(),
                 lateinit_symbols: HashSet::default(),
                 upvalue_entries: HashMap::default(),
                 upvalue_merges: HashSet::default(),
