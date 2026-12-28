@@ -5,6 +5,7 @@ use crate::types::*;
 use super::Analysis;
 use crate::syntax::stack::ensure_sufficient_stack;
 use super::build_ir::OverloadCheck;
+use super::indexed_access::ReturnContext;
 
 // ── Type Resolution (Phase 2) ──────────────────────────────────────────────────
 
@@ -1549,8 +1550,11 @@ impl<'a> Analysis<'a> {
         if overloads.is_empty() { return overloads; }
         let resolution = self.ir.call_resolutions.get(&call);
         let subs: HashMap<String, ValueType> = resolution.map(CallResolution::generic_bindings).unwrap_or_default();
-        if let Some(keys) = resolution.and_then(|cr| cr.key_arguments.clone()) {
-            return self.call_cases(callee, Some(&keys), &subs);
+        let keys = resolution.and_then(|cr| cr.key_arguments.clone());
+        let unbound = resolution.map(|cr| cr.unbound_generics.clone()).unwrap_or_default();
+        let context = ReturnContext::new(keys.as_ref(), &unbound).nested();
+        if keys.is_some() {
+            return self.call_cases(callee, context, &subs);
         }
         let projected = self.call_projected_function(call, callee).and_then(|(slot, f_idx)| {
             let f = self.func(f_idx);
@@ -1573,9 +1577,7 @@ impl<'a> Analysis<'a> {
                 ovl.has_vararg_tail |= *f_vararg;
                 ovl.returns_raw.clear();
             }
-            if !subs.is_empty() {
-                ovl.returns = ovl.returns.iter().map(|t| self.substitute_generics_deep(t, &subs)).collect();
-            }
+            ovl.returns = ovl.returns.iter().map(|t| self.bind_return_type(t, &subs, context)).collect();
         }
         overloads
     }
@@ -2441,10 +2443,12 @@ impl<'a> Analysis<'a> {
             // non-deferred functions and already-warm slots.
             self.ir.ensure_overlay(func_idx);
             // With a value per key, the cases are the call's own.
-            let keyed = self.find_call_resolution_from_inner(inner, func_expr)
-                .and_then(|cr| Some((cr.key_arguments.clone()?, cr.generic_bindings())));
+            let resolution = self.find_call_resolution_from_inner(inner, func_expr);
+            let unbound = resolution.map(|cr| cr.unbound_generics.clone()).unwrap_or_default();
+            let keyed = resolution.and_then(|cr| Some((cr.key_arguments.clone()?, cr.generic_bindings())));
             let overloads: Vec<_> = if let Some((keys, subs)) = &keyed {
-                let (cases, waits) = self.noting_indexed_waits(|this| this.call_cases(func_idx, Some(keys), subs));
+                let context = ReturnContext::new(Some(keys), &unbound);
+                let (cases, waits) = self.noting_indexed_waits(|this| this.call_cases(func_idx, context, subs));
                 if waits {
                     return None;
                 }
@@ -2518,8 +2522,9 @@ impl<'a> Analysis<'a> {
                             })
                         };
                         if let Some(ref subs) = subs {
+                            let context = ReturnContext::new(None, &unbound).nested();
                             types = types.into_iter()
-                                .map(|t| self.substitute_generics_deep(&t, subs))
+                                .map(|t| self.bind_return_type(&t, subs, context))
                                 .collect();
                         }
                         // Resolve return projections for tuple positions that
@@ -2791,7 +2796,7 @@ impl<'a> Analysis<'a> {
             vec![sym_idx]
         };
         let resolution_at = |ts: ExprId| self.ir.call_resolutions.get(&ts)
-            .filter(|cr| !cr.generic_subs.is_empty() || cr.key_arguments.is_some());
+            .filter(|cr| !cr.generic_subs.is_empty() || cr.key_arguments.is_some() || !cr.unbound_generics.is_empty());
         // First pass: the sibling FunctionCall whose callee matches this
         // OverloadNarrow's `func_expr` is *this* call — its binding is the only
         // correct one. If found, commit to it (return None when its subs aren't

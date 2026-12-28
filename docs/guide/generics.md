@@ -257,6 +257,8 @@ end
 
 `T[K]` can be part of a larger type, such as `T[K]?`, `T[K][]` or `fun(): T[K]`. When the key isn't a string the LS can see (a variable holding any string), `T[K]` is `any`.
 
+It is also unknown when nothing says what `T` is, such as calling `query:List("name")` on a plain `Query` rather than a `Query<Row>`: a method returning `T[K][]` then gives `any[]`.
+
 #### Variadic keys {#variadic-keys}
 
 With `@param ... K`, a function takes any number of keys, and a variadic return `...T[K]` gives one value for each of them, in order:

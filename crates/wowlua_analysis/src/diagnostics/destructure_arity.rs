@@ -110,6 +110,7 @@ fn find_call_resolution(
                         expected_args: Vec::new(),
                         generic_subs: Vec::new(),
                         key_arguments: None,
+                        unbound_generics: Vec::new(),
                         projected_f_idx: None,
                         receiver_param_subs: crate::collections::HashMap::default(),
                         receiver_table_idx: None,

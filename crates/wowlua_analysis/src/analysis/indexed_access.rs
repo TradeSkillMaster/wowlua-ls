@@ -22,6 +22,65 @@ pub(super) enum KeyedSlot {
     PastLast,
 }
 
+/// What a call says of the types it returns, besides what it binds the generics to.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReturnContext<'c> {
+    /// The keys it passes: a function it returns gives a value for each
+    /// (`fun(): number, ...T[K]`).
+    pub(super) keys: Option<&'c KeyArguments>,
+    /// The generics it leaves unbound (`CallResolution::unbound_generics`).
+    unbound: &'c [String],
+    /// Inside another type, where a `T[K]` of an unbound generic is `any`. One that is
+    /// the value returned stays, for the call to have no type.
+    nested: bool,
+}
+
+impl<'c> ReturnContext<'c> {
+    pub(super) fn new(keys: Option<&'c KeyArguments>, unbound: &'c [String]) -> Self {
+        ReturnContext { keys, unbound, nested: false }
+    }
+
+    pub(super) fn nested(self) -> Self {
+        ReturnContext { nested: true, ..self }
+    }
+
+    pub(super) fn is_nested(self) -> bool {
+        self.nested
+    }
+
+    /// For the type a key is bound in already.
+    pub(super) fn without_keys(self) -> Self {
+        ReturnContext { keys: None, ..self }
+    }
+
+    /// `any` for a nested `T[K]` nothing will bind: of an unbound generic, or of a bound
+    /// `T` by a `K` that isn't the callee's (`subs` doesn't type it).
+    pub(super) fn unbound_access(self, name: &str, subs: &HashMap<String, ValueType>) -> Option<ValueType> {
+        let (base, _) = split_indexed_access(name)?;
+        (self.nested && (subs.contains_key(base) || self.names_unbound_access(name))).then_some(ValueType::Any)
+    }
+
+    /// Whether `ty` is itself such a `T[K]`, not only a type with one inside.
+    pub(super) fn is_unbound_access(self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::TypeVariable(name) => self.names_unbound_access(name),
+            ValueType::Union(types) | ValueType::Intersection(types) => {
+                types.iter().any(|ty| ensure_sufficient_stack(|| self.is_unbound_access(ty)))
+            }
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => {
+                ensure_sufficient_stack(|| self.is_unbound_access(inner))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the type variable `name` is a `T[K]` of an unbound generic.
+    pub(super) fn names_unbound_access(self, name: &str) -> bool {
+        split_indexed_access(name).is_some()
+            && self.unbound.iter().any(|generic| type_variable_mentions(name, generic))
+    }
+}
+
 /// A list of returns ending in a value per key (`...T[K]`), by which of its slots name
 /// the generic: the variadic last one, and any before it, each of which takes a key
 /// first (`---@return T[K], ...T[K]`).
@@ -119,24 +178,51 @@ impl Ir {
         }
     }
 
-    /// Whether `ty`, as an annotation wrote it, names `generic`: in an array, shape or
-    /// `fun()` too, not in the members of a class, which have generics of their own.
+    /// Whether `ty`, as an annotation wrote it, names `generic`.
     fn type_names_generic(&self, ty: &ValueType, generic: &str) -> bool {
-        let names = |ty: &ValueType| ensure_sufficient_stack(|| self.type_names_generic(ty, generic));
+        self.names_type_variable(ty, &|name| type_variable_mentions(name, generic))
+    }
+
+    /// Whether `ty`, as an annotation wrote it, names a type variable `is` picks: in an
+    /// array, shape or `fun()` too, not in the members of a class, which have generics
+    /// of their own.
+    pub(super) fn names_type_variable(&self, ty: &ValueType, is: &dyn Fn(&str) -> bool) -> bool {
+        self.names_type_variable_within(ty, is, &mut HashSet::default(), &mut HashSet::default())
+    }
+
+    fn names_type_variable_within(
+        &self,
+        ty: &ValueType,
+        is: &dyn Fn(&str) -> bool,
+        tables: &mut HashSet<TableIndex>,
+        functions: &mut HashSet<FunctionIndex>,
+    ) -> bool {
+        let seen = match ty {
+            ValueType::Table(Some(idx)) => !tables.insert(*idx),
+            ValueType::Function(Some(idx)) => !functions.insert(*idx),
+            _ => false,
+        };
+        if seen {
+            return false;
+        }
+        let mut names = |ty: &ValueType| ensure_sufficient_stack(|| self.names_type_variable_within(ty, is, tables, functions));
         match ty {
-            ValueType::TypeVariable(name) => type_variable_mentions(name, generic),
-            ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(names),
+            ValueType::TypeVariable(name) => is(name),
+            ValueType::Union(types) | ValueType::Intersection(types) => types.iter().any(&mut names),
             ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => names(inner),
             ValueType::Table(Some(idx)) => {
                 let table = self.table(*idx);
-                table.class_name.is_none() && (table.key_type.iter().chain(&table.value_type).any(names)
+                table.class_name.is_none() && (table.key_type.iter().chain(&table.value_type).any(&mut names)
                     || table.fields.values().filter_map(|field| field.annotation.as_ref()).any(names))
             }
             ValueType::Function(Some(idx)) => {
                 let func = self.func(*idx);
-                (0..func.args.len()).filter_map(|i| self.param_decl_type(func, i)).any(names)
-                    || func.return_annotations.iter().any(names)
+                // One declaring generics (a function defined, not a `fun()` type) names its own.
+                func.generic_constraints_raw.is_empty()
+                    && ((0..func.args.len()).filter_map(|i| self.param_decl_type(func, i)).any(&mut names)
+                        || func.return_annotations.iter().any(names))
             }
+            ValueType::FunctionSig(shape) => shape.params.iter().map(|param| &param.ty).chain(&shape.returns).any(names),
             _ => false,
         }
     }
@@ -174,6 +260,124 @@ impl Ir {
 }
 
 impl Analysis<'_> {
+    /// The generics of `func_idx` that the call `call` of it, through `callee`, leaves
+    /// unbound: those `subs` doesn't bind. Not one that a receiver in a generic class or
+    /// function has open there (`self` in a method of `Query<T>`): its callers bind it.
+    pub(super) fn unbound_generics(&mut self, func_idx: FunctionIndex, callee: ExprId, call: ExprId, subs: &HashMap<String, ValueType>) -> Vec<String> {
+        let mut unbound: Vec<String> = self.ir.func(func_idx).generic_constraints_raw.iter()
+            .map(|(name, _)| name)
+            .filter(|name| !subs.contains_key(*name))
+            .cloned()
+            .collect();
+        if unbound.is_empty() {
+            return unbound;
+        }
+        let Expr::FunctionCall { args, call_range: (start, _), is_method_call, .. } = self.expr(call) else { return unbound };
+        let start = *start;
+        // What may have them open, by the parameter taking it: the receiver, or for
+        // `Query.List(self, key)` an argument.
+        let is_method_call = *is_method_call;
+        let sources = match self.expr(callee) {
+            Expr::FieldAccess { table, .. } if is_method_call => vec![*table],
+            _ => args.clone(),
+        };
+        let mut open: Vec<String> = Vec::new();
+        if !is_method_call {
+            // A callable table's own params.
+            open.extend(self.open_type_args(callee).iter().filter_map(|arg| self.open_generic(arg, start)));
+        }
+        let annotations = self.ir.func(func_idx).param_annotations.clone();
+        for (source, annotation) in sources.into_iter().zip(&annotations) {
+            let AnnotationType::Parameterized(class, params) = annotation else { continue };
+            let args = self.open_type_args_as(source, class);
+            open.extend(params.iter().zip(&args).filter_map(|(param, arg)| match param {
+                AnnotationType::Simple(name) => self.open_generic(arg, start).map(|_| name.clone()),
+                _ => None,
+            }));
+        }
+        unbound.retain(|name| !open.contains(name));
+        unbound
+    }
+
+    /// The name of `ty` where it is a generic of a function or class around `offset`.
+    fn open_generic(&self, ty: &ValueType, offset: u32) -> Option<String> {
+        match ty {
+            ValueType::TypeVariable(name) if self.ir.names_enclosing_generic(ty, offset) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::open_type_args`] as the params of `class`, which the class of the value may
+    /// inherit (`---@class Sorted<R> : Query<R>`).
+    fn open_type_args_as(&mut self, expr: ExprId, class: &str) -> Vec<ValueType> {
+        let type_args = self.open_type_args(expr);
+        if type_args.is_empty() {
+            return type_args;
+        }
+        let Some(ValueType::Table(Some(idx))) = self.resolve_expr(expr).map(|ty| ty.strip_nil()) else { return type_args };
+        for (table, bindings) in self.class_param_bindings(idx, &type_args) {
+            let info = self.table(table);
+            if info.class_name.as_deref() == Some(class) {
+                return info.class_type_params.iter()
+                    .map(|param| bindings.get(param).cloned().unwrap_or(ValueType::Any))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// The type args of the value of `expr`, where that is the `self` of a method of a
+    /// generic class (itself, a copy, what a `---@return self` on it gives) the class's
+    /// own params, which `get_expr_type_args` leaves out.
+    fn open_type_args(&mut self, mut expr: ExprId) -> Vec<ValueType> {
+        let mut seen: HashSet<ExprId> = HashSet::default();
+        while seen.insert(expr) {
+            let type_args = self.get_expr_type_args(expr);
+            if !type_args.is_empty() {
+                return type_args;
+            }
+            let source = match self.expr(expr) {
+                Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) => Some(*inner),
+                Expr::AssignNarrow { inner, .. } => Some(*inner),
+                Expr::SymbolRef(sym, version) => {
+                    if let Some(params) = self.self_class_params(*sym) {
+                        return params;
+                    }
+                    self.sym(*sym).versions.get(*version).and_then(|version| version.type_source)
+                }
+                Expr::FunctionCall { func, is_method_call: true, .. } => {
+                    let returns_self = self.ir.call_resolutions.get(&expr).is_some_and(|resolution| {
+                        let func = self.func(resolution.func_idx);
+                        func.returns_self && func.returns_self_type_args.is_none()
+                    });
+                    match self.expr(*func) {
+                        Expr::FieldAccess { table, .. } if returns_self => Some(*table),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some(source) = source else { break };
+            expr = source;
+        }
+        Vec::new()
+    }
+
+    /// The type params of the class whose method `sym` is the `self` of.
+    fn self_class_params(&self, sym: SymbolIndex) -> Option<Vec<ValueType>> {
+        if !matches!(&self.sym(sym).id, SymbolIdentifier::Name(name) if name == "self") {
+            return None;
+        }
+        let (_, method) = self.ir.local_functions().find(|(_, func)| func.args.first() == Some(&sym))?;
+        let AnnotationType::Parameterized(_, params) = method.param_annotations.first()? else { return None };
+        Some(params.iter()
+            .filter_map(|param| match param {
+                AnnotationType::Simple(name) => Some(ValueType::TypeVariable(name.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// Whether the calls that waited for a type (`variadic_waiting_calls`) are done
     /// waiting: what still has none is `any`.
     pub(super) fn call_arguments_settled(&self) -> bool {
@@ -213,28 +417,31 @@ impl Analysis<'_> {
     }
 
     /// The cases of the tuple-union `@return` of `func_idx` (`(true, ...T[K]) |
-    /// (false, string)`) as a call binding `subs` and passing `keys` returns them: one
+    /// (false, string)`) as a call binding `subs` returns them: one
     /// ending in a value per key ends in the keys' values.
-    pub(super) fn call_cases(&mut self, func_idx: FunctionIndex, keys: Option<&KeyArguments>, subs: &HashMap<String, ValueType>) -> Vec<ResolvedOverload> {
+    pub(super) fn call_cases(&mut self, func_idx: FunctionIndex, context: ReturnContext, subs: &HashMap<String, ValueType>) -> Vec<ResolvedOverload> {
+        // A case is a type with the values in it.
+        let context = context.nested();
+        let unkeyed = context.without_keys();
         let mut cases: Vec<ResolvedOverload> = self.ir.func(func_idx).overloads.iter()
             .filter(|o| o.is_return_only)
             .cloned()
             .collect();
         for case in &mut cases {
             case.returns_raw.clear();
-            let Some((returns, keys)) = keys.and_then(|keys| Some((self.ir.keyed_case(case, keys)?, keys))) else {
-                case.returns = case.returns.iter().map(|ty| self.substitute_call_generics(ty, subs, keys)).collect();
+            let Some((returns, keys)) = context.keys.and_then(|keys| Some((self.ir.keyed_case(case, keys)?, keys))) else {
+                case.returns = case.returns.iter().map(|ty| self.substitute_call_generics(ty, subs, context)).collect();
                 continue;
             };
             let last = case.returns.len() - 1;
             case.returns = (0..returns.arity(keys) + usize::from(keys.open)).map(|slot| {
                 let ty = &case.returns[slot.min(last)];
                 match returns.key(keys, slot) {
-                    KeyedSlot::Unkeyed => self.substitute_generics_deep(ty, subs),
+                    KeyedSlot::Unkeyed => self.substitute_call_generics(ty, subs, unkeyed),
                     KeyedSlot::Key(key) => {
                         let mut subs = subs.clone();
                         subs.insert(keys.generic.clone(), key);
-                        self.substitute_generics_deep(ty, &subs)
+                        self.substitute_call_generics(ty, &subs, unkeyed)
                     }
                     KeyedSlot::PastLast => ValueType::Nil,
                 }

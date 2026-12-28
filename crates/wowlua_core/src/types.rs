@@ -2217,6 +2217,9 @@ pub struct CallResolution {
     /// `key_arguments` binds has an entry for each of its keys.
     pub generic_subs: Vec<GenericBinding>,
     pub key_arguments: Option<KeyArguments>,
+    /// The generics of the callee the call leaves unbound: neither an argument nor the
+    /// receiver says what they are.
+    pub unbound_generics: Vec<String>,
     pub projected_f_idx: Option<FunctionIndex>,
     /// For method calls on a parameterized receiver, the substitution of the
     /// receiver class's type params to concrete types (e.g. `{T: boolean}`).

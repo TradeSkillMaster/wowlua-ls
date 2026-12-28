@@ -353,7 +353,9 @@ impl AnyFieldWrites {
             Some(ValueType::Nil) => {
                 self.local_nil |= !expr.is_external() && !matches!(ir.expr(expr), Expr::Literal(ValueType::Nil));
             }
-            Some(ValueType::Any) => self.local_any |= !expr.is_external(),
+            // A `T[K]` a call leaves unbound is a value of any type, which the field holds
+            // beside the others; another `any` is a write the file can't type.
+            Some(ValueType::Any) if !ir.holds_unbound_access(expr) => self.local_any |= !expr.is_external(),
             Some(vt) => {
                 self.informative |= !ir.is_shapeless_table_type(&vt);
                 if !self.types.contains(&vt) {
@@ -1031,6 +1033,9 @@ pub struct Ir {
     /// the base, which `field-type-mismatch` accepts.
     pub narrowed_fields: HashSet<(TableIndex, String)>,
     pub call_resolutions: HashMap<ExprId, CallResolution>,
+    /// The calls, one for each return slot, that return a `T[K]` of a generic they leave
+    /// unbound (`CallResolution::unbound_generics`).
+    pub unbound_access_calls: HashSet<ExprId>,
     pub and_guarded_call_exprs: HashSet<ExprId>,
     /// The callee of a method call on a field written before it (`t.f = function() end`
     /// then `t:f()`) → the value written, which the call runs: `need-check-nil` reads
@@ -3055,10 +3060,22 @@ impl Ir {
         }
     }
 
+    /// Whether `expr`, or an operand of the `or` chain it is, is a call returning a
+    /// `T[K]` it leaves unbound ([`Self::unbound_access_calls`]).
+    pub fn holds_unbound_access(&self, expr: ExprId) -> bool {
+        if self.unbound_access_calls.is_empty() {
+            return false;
+        }
+        let mut operands = vec![expr];
+        self.or_operands(expr, &mut operands);
+        operands.iter().any(|e| self.unbound_access_calls.contains(e))
+    }
+
     /// The parts of the value `expr` that say more than `any`, as the slot harvest
     /// takes a write: the value itself, or of an `or` chain the operands that do
     /// (`t.f = t.f or {}`, the field read in its own write untyped or unresolved),
-    /// else none.
+    /// else none. A `T[K]` a call leaves unbound counts too: the slot holds a value of
+    /// any type beside the others.
     pub fn typed_operands(&self, expr: ExprId, resolve: &mut impl FnMut(ExprId) -> Option<ValueType>) -> Vec<ExprId> {
         if self.self_reads.contains(&expr) {
             return Vec::new();
@@ -3068,7 +3085,7 @@ impl Ir {
             self.or_operands(expr, &mut operands);
             operands.iter().any(|e| self.self_reads.contains(e))
         };
-        if resolve(expr).is_some_and(|ty| !ty.contains_any()) && !reads_itself() {
+        if resolve(expr).is_some_and(|ty| !ty.contains_any() || self.unbound_access_calls.contains(&expr)) && !reads_itself() {
             return vec![expr];
         }
         match *self.expr(expr) {
@@ -5828,6 +5845,7 @@ impl<'a> Analysis<'a> {
                 narrowing_candidates: HashSet::default(),
                 narrowed_fields: HashSet::default(),
                 call_resolutions: HashMap::default(),
+                unbound_access_calls: HashSet::default(),
                 and_guarded_call_exprs: HashSet::default(),
                 assigned_method_callees: HashMap::default(),
                 and_guarded_flavor_exprs: HashMap::default(),

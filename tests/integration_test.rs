@@ -1737,6 +1737,19 @@ fn keyof_variadic_crossfile() {
     }
 }
 
+// A `T[K]` whose `T` nothing binds is `any` inside what a call returns, and stays open
+// where the calling generic function or class has yet to bind it.
+#[test]
+fn unbound_indexed_access() {
+    for lua_file in ["tests/unbound-indexed-access/defs.lua", "tests/unbound-indexed-access/user.lua", "tests/unbound-indexed-access/tables.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/unbound-indexed-access"),
+        });
+    }
+}
+
 // `Table<U>` given a `Table<Row>` binds `U` to `Row`, in every type argument position
 // and through inheritance; `self<T & U>` joins row types, whose fields are all keys.
 #[test]
