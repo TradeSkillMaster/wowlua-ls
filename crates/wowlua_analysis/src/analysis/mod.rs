@@ -1058,6 +1058,11 @@ pub struct Ir {
     /// their receiver table: the field reads `base & M` while its write holds only
     /// the base, which `field-type-mismatch` accepts.
     pub narrowed_fields: HashSet<(TableIndex, String)>,
+    /// Class fields this file's view of the class types by the `---@type` on a write
+    /// through one value of it (`local row = CreateFrame(...)`, `row.label = x ---@type
+    /// T`). Reads take that type, but it declares nothing for the class's other values
+    /// (`Self::declared_field`).
+    pub cast_fields: HashSet<(TableIndex, String)>,
     pub call_resolutions: HashMap<ExprId, CallResolution>,
     /// The calls, one for each return slot, that return a `T[K]` of a generic they leave
     /// unbound (`CallResolution::unbound_generics`).
@@ -3873,6 +3878,25 @@ impl Ir {
             })
     }
 
+    /// The field a write of `field_name` to `table_idx` is checked against: what
+    /// [`Self::get_field`] reads, past a type only another write's `---@type` gave it
+    /// (`Self::cast_fields`).
+    pub fn declared_field(&self, table_idx: TableIndex, field_name: &str) -> Option<&FieldInfo> {
+        let is_cast = |owner: TableIndex| self.cast_fields.contains(&(owner, field_name.to_string()));
+        let owners = || std::iter::once(table_idx).chain(self.table(table_idx).parent_classes.iter().copied());
+        if self.cast_fields.is_empty() || !owners().any(is_cast) {
+            return self.get_field(table_idx, field_name);
+        }
+        owners().find_map(|owner| {
+            let own = self.table(owner).fields.get(field_name);
+            match (is_cast(owner), owner.is_external()) {
+                (true, false) => None,
+                (true, true) => own,
+                (false, _) => self.overlay_fields.get(&owner).and_then(|fields| fields.get(field_name)).or(own),
+            }
+        })
+    }
+
     /// The field `field_name` this file writes on its own table of the workspace
     /// class `table_idx` (`Self::class_stand_ins`), which a read through the class
     /// reads once the writes are settled (`Self::stand_ins_settled`).
@@ -6216,6 +6240,7 @@ impl<'a> Analysis<'a> {
                 narrowing_calls: HashMap::default(),
                 narrowing_candidates: HashSet::default(),
                 narrowed_fields: HashSet::default(),
+                cast_fields: HashSet::default(),
                 call_resolutions: HashMap::default(),
                 unbound_access_calls: HashSet::default(),
                 harvested_return_type_args: HashMap::default(),

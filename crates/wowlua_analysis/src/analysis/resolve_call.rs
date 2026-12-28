@@ -6245,11 +6245,22 @@ impl<'a> Analysis<'a> {
 
         for fa in &self.ir.field_assignments {
             if !fa.had_annotation_at_build { continue; }
-            if let Some(field_info) = self.ir.get_field(fa.table_idx, &fa.field_name)
-                && let Some(ref expected) = field_info.annotation
-                && let Some(s) = self.candidate_ref_in(fa.actual_expr, candidates)
+            if let Some(s) = self.candidate_ref_in(fa.actual_expr, candidates)
+                && let Some(expected) = self.written_field_hint(fa.root_symbol, fa.table_idx, &fa.field_name)
             {
-                narrowing_hints.entry(s).or_default().push(expected.clone());
+                narrowing_hints.entry(s).or_default().push(expected);
+            }
+        }
+        // The writes through a receiver typed by the fixpoint (a call's result), which
+        // aren't `field_assignments` until it ends.
+        for write in &self.deferred_field_assignments {
+            if write.is_method_def || write.inline_annotation.is_some() { continue; }
+            if let Some(s) = self.candidate_ref_in(write.expr_id, candidates)
+                && let Some((sym, ver)) = self.deferred_write_receiver(write)
+                && let Some(table_idx) = self.deferred_write_table(sym, ver, &write.field_name, write.expr_id)
+                && let Some(expected) = self.written_field_hint(Some(sym), table_idx, &write.field_name)
+            {
+                narrowing_hints.entry(s).or_default().push(expected);
             }
         }
         for (&sym_idx, expected) in &self.ir.symbol_type_annotations {
@@ -6354,6 +6365,18 @@ impl<'a> Analysis<'a> {
         }
 
         out
+    }
+
+    /// The declared type of `field` a parameter written to it through the variable `root`
+    /// takes: none through a union of classes, any of which may take the value, nor where
+    /// it is a class's type parameter.
+    fn written_field_hint(&self, root: Option<SymbolIndex>, table_idx: TableIndex, field: &str) -> Option<ValueType> {
+        let expected = self.ir.get_field(table_idx, field)?.annotation.as_ref()?;
+        let through_union = root.is_some_and(|sym| self.sym(sym).versions.iter().any(|ver| {
+            matches!(&ver.resolved_type, Some(ValueType::Union(members))
+                if members.iter().filter(|m| matches!(m, ValueType::Table(Some(_)))).count() > 1)
+        }));
+        (!through_union && !self.type_contains_type_variable_deep(expected)).then(|| expected.clone())
     }
 
     fn candidate_ref_in(&self, expr_id: ExprId, candidates: &crate::collections::HashSet<SymbolIndex>) -> Option<SymbolIndex> {

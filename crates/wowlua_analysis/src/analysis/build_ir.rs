@@ -883,7 +883,17 @@ impl<'a> Analysis<'a> {
                 let mut guard_candidates = Vec::new();
                 Self::extract_nil_guard_symbols(&cond, &mut guard_candidates, &self.ir, scope_idx);
                 if let Some(inner_block) = branches[0].block() {
+                    let mut ungrouped = cond;
+                    while let Expression::GroupedExpression(g) = ungrouped {
+                        let Some(inner) = g.get_expression() else { break };
+                        ungrouped = inner;
+                    }
+                    let one_of_several = matches!(ungrouped, Expression::BinaryExpression(bin) if bin.kind() == Operator::Or);
                     for (sym_idx, strip_falsy, var_name) in guard_candidates {
+                        // `if not best or v > best then best = v end` in a loop: past it
+                        // `best` may still hold the `nil` from before, which a read there
+                        // takes from the merge in the body.
+                        if one_of_several && self.set_outside_loop(sym_idx, scope_idx) { continue; }
                         if self.block_ensures_assigned_or_exits(&inner_block, &var_name, scope_idx) {
                             implicit_else_strip_nil.push((sym_idx, strip_falsy));
                         }
@@ -920,6 +930,26 @@ impl<'a> Analysis<'a> {
             });
         }
         exit_narrowing
+    }
+
+    /// Whether the value `sym_idx` holds in `scope_idx` was set outside a loop `scope_idx`
+    /// is in.
+    fn set_outside_loop(&self, sym_idx: SymbolIndex, scope_idx: ScopeIndex) -> bool {
+        let versions = &self.ir.sym(sym_idx).versions;
+        let mut ver = self.ir.version_for_scope_ancestors_only(sym_idx, scope_idx);
+        // The condition's own terms narrow it for the ones after them, then restore it,
+        // each a version made of the one before.
+        while let Some(mut source) = versions[ver].type_source {
+            while let Expr::StripNil(inner) | Expr::StripFalsy(inner) = self.ir.expr(source) {
+                source = *inner;
+            }
+            match self.ir.expr(source) {
+                Expr::SymbolRef(sym, before) if *sym == sym_idx && *before < ver => ver = *before,
+                _ => break,
+            }
+        }
+        let set_in = versions[ver].created_in_scope;
+        self.ir.ancestor_scopes(scope_idx).take_while(|&s| s != set_in).any(|s| self.ir.scope(s).is_loop)
     }
 
     /// Apply the exit narrowings of the if-chains in `scope_idx` whose branch

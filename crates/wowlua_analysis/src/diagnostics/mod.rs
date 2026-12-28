@@ -972,6 +972,21 @@ pub fn collect_class_indices(t: &ValueType, out: &mut Vec<TableIndex>) {
     }
 }
 
+/// The tables a field write at `offset` through the variable `root` may land on, where
+/// its type is a union of several (`---@type A|B`): the write's `table_idx` is only the
+/// first. Empty for any other receiver, one with a single table (`Foo | string`, `T |
+/// nil`) included.
+pub fn union_receiver_tables(analysis: &AnalysisResult, root: Option<crate::types::SymbolIndex>, offset: u32) -> Vec<TableIndex> {
+    let mut tables = Vec::new();
+    if let Some(ty) = root.and_then(|sym| analysis.symbol_resolved_type_at(sym, offset))
+        && matches!(ty, ValueType::Union(_))
+    {
+        collect_class_indices(ty, &mut tables);
+    }
+    if tables.len() < 2 { tables.clear(); }
+    tables
+}
+
 /// True when some transitive subclass of `base_idx` defines its own `method_name`.
 /// Walks the precomputed `direct_subclasses()` index, so the cost is
 /// proportional to the size of the subclass tree, not the workspace.

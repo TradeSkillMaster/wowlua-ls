@@ -1256,6 +1256,12 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
+            // `a or not x` → both sides are false when the condition is
+            Expression::BinaryExpression(bin) if bin.kind() == Operator::Or => {
+                for term in bin.get_terms() {
+                    ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(&term, out, ir, scope_idx));
+                }
+            }
             Expression::GroupedExpression(g) => {
                 if let Some(inner) = g.get_expression() {
                     ensure_sufficient_stack(|| Self::extract_nil_guard_symbols(&inner, out, ir, scope_idx));

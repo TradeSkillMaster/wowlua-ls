@@ -3476,21 +3476,7 @@ impl<'a> Analysis<'a> {
         let mut extended_tables: HashSet<TableIndex> = HashSet::default();
         for assign in assignments {
             // Try to find the class table via the symbol's resolved type
-            let sym_idx = match self.ir.get_symbol(
-                &SymbolIdentifier::Name(assign.root_name.clone()),
-                assign.scope_idx,
-            ) {
-                Some(idx) => idx,
-                None => continue,
-            };
-            // Use the receiver version captured at the write site (build time),
-            // not the latest in-scope version — a symbol reassigned after the
-            // write (`frame = frame or CreateFrame(...)` then a branch
-            // `Mixin(frame, M)`) would otherwise misattribute the field to the
-            // post-mixin merge instead of the frame the write actually targeted.
-            let ver_idx = assign
-                .receiver_version
-                .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
+            let Some((sym_idx, ver_idx)) = self.deferred_write_receiver(&assign) else { continue };
             let Some(mut table_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
                 continue;
             };
@@ -3541,6 +3527,21 @@ impl<'a> Analysis<'a> {
             extended_tables.extend(instance_target);
 
             let field_existed = self.class_has_field(table_idx, &assign.field_name);
+            // As at build time: a `---@type` on the write is a cast, not checked.
+            let declared = self.ir.declared_field(table_idx, &assign.field_name);
+            let is_declared = declared.is_some_and(|f| f.annotation.is_some());
+            let had_annotation = assign.inline_annotation.is_none() && is_declared;
+            let field_lateinit = declared.is_some_and(|f| f.lateinit);
+            // Another file's class takes the cast's type in this file's view of it, and
+            // a class of this file in a field of its own, over one a parent declares.
+            if assign.inline_annotation.is_some()
+                && self.ir.overlay_fields.get(&table_idx).and_then(|fields| fields.get(&assign.field_name))
+                    .is_none_or(|f| f.annotation.is_none())
+                && (table_idx.is_external()
+                    || is_declared && !self.ir.table(table_idx).fields.contains_key(&assign.field_name))
+            {
+                self.ir.cast_fields.insert((table_idx, assign.field_name.clone()));
+            }
             self.ir.field_assignments.push(FieldAssignment {
                 table_idx, root_name: assign.root_name.clone(), root_symbol: Some(sym_idx),
                 field_name: assign.field_name.clone(),
@@ -3549,8 +3550,8 @@ impl<'a> Analysis<'a> {
                 ident_start: assign.ident_start, ident_end: assign.ident_end,
                 expr_start: assign.expr_start, expr_end: assign.expr_end,
                 field_existed_at_build: field_existed,
-                had_annotation_at_build: false,
-                lateinit: false,
+                had_annotation_at_build: had_annotation,
+                lateinit: field_lateinit,
                 in_constructor: false,
                 in_function: true,
                 is_method_def: assign.is_method_def,
@@ -3849,13 +3850,23 @@ impl<'a> Analysis<'a> {
             })
     }
 
+    /// The version of the variable a deferred write goes through: the one captured at
+    /// the write site (build time), not the latest in scope. A symbol reassigned after
+    /// the write (`frame = frame or CreateFrame(...)` then a branch `Mixin(frame, M)`)
+    /// would otherwise misattribute the field to the post-mixin merge instead of the
+    /// frame the write actually targeted.
+    pub(super) fn deferred_write_receiver(&self, write: &DeferredFieldAssignment) -> Option<(SymbolIndex, usize)> {
+        let sym_idx = self.ir.get_symbol(&SymbolIdentifier::Name(write.root_name.clone()), write.scope_idx)?;
+        Some((sym_idx, write.receiver_version.min(self.ir.sym(sym_idx).versions.len().saturating_sub(1))))
+    }
+
     /// The table a deferred write of `value` to `field` through the local `sym_idx`
     /// lands on: [`Self::deferred_receiver_table_idx`], or for a concrete frame
     /// (`Frame & Template`) the file's view of its first class, as for a plain frame
     /// — when the write adds a member: none of its classes has `field`, which the
     /// write would then change on every frame of the file, and it isn't `nil`, which
     /// clears what the frame's factory set (`f.SetValue = nil`).
-    fn deferred_write_table(&self, sym_idx: SymbolIndex, ver_idx: usize, field: &str, value: ExprId) -> Option<TableIndex> {
+    pub(super) fn deferred_write_table(&self, sym_idx: SymbolIndex, ver_idx: usize, field: &str, value: ExprId) -> Option<TableIndex> {
         // A narrowing call (`Mixin(t, M)`, `Lib:Embed(t)`) changes its argument in
         // place: a write through the version it made lands where one through the
         // argument would, not on a mixin the intersection holds — unless the
@@ -3912,18 +3923,10 @@ impl<'a> Analysis<'a> {
             if !assign.is_method_def || assign.root_name == "self" {
                 continue;
             }
-            let Some(sym_idx) = self.ir.get_symbol(
-                &SymbolIdentifier::Name(assign.root_name.clone()),
-                assign.scope_idx,
-            ) else {
-                continue;
-            };
+            let Some((sym_idx, ver_idx)) = self.deferred_write_receiver(assign) else { continue };
             if sym_idx.is_external() {
                 continue;
             }
-            let ver_idx = assign
-                .receiver_version
-                .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
             let Some(class_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
                 continue;
             };
@@ -4414,8 +4417,8 @@ impl<'a> Analysis<'a> {
             let combined = ValueType::Intersection(members);
 
             // Store as the field's annotation so every read resolves to the
-            // combined type. `had_annotation_at_build` is false for the base
-            // (deferred) assignment, so this does not trigger `field-type-mismatch`.
+            // combined type. `narrowed_fields` keeps the base assignment, which
+            // has only the first member's type, from being a `field-type-mismatch`.
             let target = if !is_external {
                 self.ir.tables[table_idx.val()].fields.get_mut(&m.field_name)
             } else {

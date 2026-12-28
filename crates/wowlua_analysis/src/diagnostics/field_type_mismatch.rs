@@ -17,11 +17,29 @@ fn field_declared_here(table_idx: TableIndex, field_info: &FieldInfo) -> Vec<Rel
     }]
 }
 
+/// Whether the classes of a union receiver take a value its first class, which declares
+/// the field `expected`, doesn't: by one of them, or by several between them.
+fn union_receiver_takes(analysis: &AnalysisResult, fa: &FieldAssignment, expected: &ValueType, actual: &ValueType) -> bool {
+    let mut taken = vec![expected.clone()];
+    for class in super::union_receiver_tables(analysis, fa.root_symbol, fa.ident_start) {
+        if class == fa.table_idx { continue; }
+        let Some(field) = analysis.ir.declared_field(class, &fa.field_name) else { continue };
+        // One the class only sets in code takes any value.
+        let Some(declared) = field.annotation.as_ref().filter(|_| !field.from_scan) else { return true };
+        taken.push(declared.clone());
+        if field.lateinit { taken.push(ValueType::Nil); }
+    }
+    if taken.len() == 1 { return false; }
+    let taken = ValueType::Union(taken);
+    let actual = super::literal_checked_type(analysis, fa.actual_expr, actual.clone(), &taken);
+    actual.is_assignable_to(&taken) || analysis.is_table_subtype(&actual, &taken)
+}
+
 impl DiagnosticPass for FieldTypeMismatch {
     fn run_inject(&self, analysis: &AnalysisResult, _tree: &crate::syntax::tree::SyntaxTree, excess_inject: &mut Vec<InjectFieldCheck>, diags: &mut Vec<WowDiagnostic>) {
         for fa in &analysis.ir.field_assignments {
             if !fa.had_annotation_at_build { continue; }
-            let Some(field_info) = analysis.get_field(fa.table_idx, &fa.field_name) else { continue };
+            let Some(field_info) = analysis.ir.declared_field(fa.table_idx, &fa.field_name) else { continue };
             let Some(ref expected) = field_info.annotation else { continue };
             let Some(actual) = analysis.resolve_expr_type(fa.actual_expr) else { continue };
             let actual = super::literal_checked_type(analysis, fa.actual_expr, actual, expected);
@@ -90,6 +108,7 @@ impl DiagnosticPass for FieldTypeMismatch {
             if super::correlated_return_may_fit(analysis, fa.actual_expr, &actual, expected) {
                 continue;
             }
+            if union_receiver_takes(analysis, fa, expected, &actual) { continue; }
             let expected_str = analysis.format_value_type_depth(expected, 1);
             let actual_str = analysis.format_value_type_depth(&actual, 1);
             let mut message = format!("expected `{}` for field '{}', got `{}`", expected_str, fa.field_name, actual_str);

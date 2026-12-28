@@ -1201,6 +1201,15 @@ fn keyed_element_inference() {
 }
 
 #[test]
+fn call_result_writes() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/call-result-writes.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
 fn declared_element_writes() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/declared-element-writes.lua",
@@ -1725,7 +1734,7 @@ fn later_value_fields() {
 fn inherited_field_write() {
     // A write through a class to a field its parent class declares keeps the declared
     // type, in the classes' file and in another.
-    for lua_file in ["defs.lua", "user.lua"] {
+    for lua_file in ["defs.lua", "user.lua", "cast.lua"] {
         run_annotation_tests(&TestConfig {
             lua_file: &format!("tests/inherited-field-write/{lua_file}"),
             with_stubs: true,

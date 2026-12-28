@@ -134,6 +134,8 @@ local cfg = {}
 cfg.name = 42 -- field-type-mismatch
 ```
 
+The variable's class can also come from a call's `@return` (`local cfg = LoadConfig()`).
+
 Also reported for a key or value written into a table that doesn't fit its declared `table<K, V>` or `T[]` type:
 
 ```lua

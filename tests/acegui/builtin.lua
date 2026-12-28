@@ -75,4 +75,4 @@ scroll.width = "fill"
 scroll.height = "fill"
 group.width = nil
 print(scroll.width)
---           ^ hover: (field) width: string | number | nil
+--           ^ hover: (field) width: string | number | false | nil

@@ -115,6 +115,6 @@ function LabelWidget:Init()
 	--           ^ diag: field-type-mismatch
 	self.height = label()
 	print(self.width, self.height)
-	--         ^ hover: (field) width: string | number | nil
+	--         ^ hover: (field) width: string | number | false | nil
 	--                     ^ hover: (field) height: string | number | nil
 end

@@ -19,6 +19,7 @@ end
 -- A receiver whose class comes of a call.
 local made = MakeSquare()
 made.size = "text"
+--          ^ diag: field-type-mismatch
 print(made.size)
 --         ^ hover: (field) size: number
 print(fill)
@@ -36,7 +37,7 @@ local function read(holder, widget)
 	--                                                                                     ^ hover: (field) count: number
 	--                                                                                                   ^ hover: (field) total: string
 	print(widget.width, widget.height)
-	--           ^ hover: (field) width: string | number | nil
+	--           ^ hover: (field) width: string | number | false | nil
 	--                         ^ hover: (field) height: string | number | nil
 end
 print(read)

@@ -143,7 +143,7 @@ function AceGUI:SetFocus(widget) end
 ---@field public OnHeightSet? fun(self: self, height: number)
 ---@field public LayoutFinished? fun(self: self, width: number, height: number)
 ---@field protected events table<string,function>
----@field public width? string|number
+---@field public width? string|number|false
 ---@field public height? string|number
 local AceGUIWidget = {}
 

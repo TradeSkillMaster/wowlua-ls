@@ -4,15 +4,16 @@
 -- the SavedVariable `db` table passed to `LibDBIcon:Register(name, object, db)`
 -- is a partial options table (the library fills in defaults for anything that is
 -- absent), so a valid call like `LibDBIcon:Register(name, obj, { hide = false })`
--- must not report `missing-fields` for the omitted `lock`/`minimapPos`.
+-- must not report `missing-fields` for the omitted `lock`/`minimapPos`. So are the
+-- library's own `callbackRegistered` and `notCreated`, which it sets to `nil`.
 ---@class LibDBIcon-1.0
 ---@field loggedIn boolean
----@field callbackRegistered boolean
+---@field callbackRegistered boolean?
 ---@field objects table<string, LibDBIcon.button>
 ---@field radius integer
 ---@field isDraggingButton boolean
 ---@field tooltip Frame : GameTooltipTemplate
----@field notCreated table
+---@field notCreated table?
 ---@field callbacks CallbackHandlerRegistry
 local lib = {}
 
