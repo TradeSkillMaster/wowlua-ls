@@ -1277,6 +1277,16 @@ impl<'a> BuildOnStubsContext<'a> {
         // `created_syms` the `@creates-global` ones among them.
         let mut variable_syms: HashSet<SymbolIndex> = HashSet::default();
         let mut created_syms: HashSet<SymbolIndex> = HashSet::default();
+        // The globals written a value, and the ones written another besides.
+        let mut assigned: HashSet<&str> = HashSet::default();
+        let mut rewritten: HashSet<&str> = HashSet::default();
+        for g in ws_globals {
+            if let ExternalGlobalKind::Variable(vk) = &g.kind
+                && !g.deferred_call_type && !matches!(vk, FieldValueKind::Nil) && !assigned.insert(&g.name)
+            {
+                rewritten.insert(&g.name);
+            }
+        }
         for g in ws_globals {
             if let ExternalGlobalKind::Variable(vk) = &g.kind {
                 if self.scope0_symbols.contains_key(&SymbolIdentifier::Name(g.name.clone()))
@@ -1306,7 +1316,7 @@ impl<'a> BuildOnStubsContext<'a> {
                     let assigned = !g.deferred_call_type
                         || self.deferred_call_globals.get(&sym_idx).is_some_and(|earlier| earlier.assigned);
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset, global: g.name.clone(), created: g.deferred_call_type, assigned,
+                        path: path.clone(), call_offset, global: g.name.clone(), created: g.deferred_call_type, assigned, rewritten: rewritten.contains(g.name.as_str()),
                         local: g.assigned_call_local.clone(),
                     });
                 }

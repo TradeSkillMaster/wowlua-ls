@@ -1062,6 +1062,9 @@ pub struct Ir {
     /// The calls, one for each return slot, that return a `T[K]` of a generic they leave
     /// unbound (`CallResolution::unbound_generics`).
     pub unbound_access_calls: HashSet<ExprId>,
+    /// The type args of the generic classes a workspace function returns, by return slot
+    /// (empty: unknown), as its defining file infers them (`DeferredSig::return_type_args`).
+    pub harvested_return_type_args: HashMap<FunctionIndex, Vec<Vec<ValueType>>>,
     pub and_guarded_call_exprs: HashSet<ExprId>,
     /// The callee of a method call on a field written before it (`t.f = function() end`
     /// then `t:f()`) → the value written, which the call runs: `need-check-nil` reads
@@ -4409,21 +4412,65 @@ impl Ir {
 
     /// The type args the calls written to a field (`self.pool = NewPool("Button")`)
     /// give its value: none where two writes give different ones, since a read may see
-    /// either. A write whose args aren't known says nothing.
+    /// either. A write whose args aren't known says nothing, nor one bound to `nil`: a
+    /// value starting out empty (`self.stream = NewStream(function() return nil end)`)
+    /// is given others later. Those of the other files writing it count too
+    /// (`slot_others`, `class_slots`).
     pub fn written_type_args<'a>(
         &'a self,
         field: &FieldInfo,
         call_type_args: &'a HashMap<ExprId, Vec<ValueType>>,
     ) -> Option<&'a Vec<ValueType>> {
-        let writes = || std::iter::once(field.expr).chain(field.extra_exprs.iter().copied());
-        let args = writes().find_map(|write| call_type_args.get(&write))?;
-        writes()
-            .filter_map(|write| call_type_args.get(&write).or_else(|| match self.expr(write) {
-                Expr::SymbolRef(sym, ver) => self.version_type_args(*sym, *ver, call_type_args),
-                _ => None,
-            }))
-            .all(|other| other == args)
-            .then_some(args)
+        let others = self.slot_others.get(&field.expr).or_else(|| self.class_slots.get(&field.expr)).copied().flatten();
+        let mut called = false;
+        let mut known: Vec<&Vec<ValueType>> = Vec::new();
+        for write in std::iter::once(field.expr).chain(field.extra_exprs.iter().copied()).chain(others) {
+            let Some(values) = self.write_type_args(write, call_type_args) else { continue };
+            for (args, from_call) in values {
+                if !args.contains(&ValueType::Nil) {
+                    called |= from_call;
+                    known.push(args);
+                }
+            }
+        }
+        let (&args, rest) = known.split_first()?;
+        (called && rest.iter().all(|&other| other == args)).then_some(args)
+    }
+
+    /// The type args of each value the write `write` of a field may give it, and whether
+    /// a call gives them: of an `and`/`or` chain (`self.pool = self.pool or NewPool()`),
+    /// each operand, but for one reading the field back. `None` when one's aren't known.
+    fn write_type_args<'a>(
+        &'a self,
+        write: ExprId,
+        call_type_args: &'a HashMap<ExprId, Vec<ValueType>>,
+    ) -> Option<Vec<(&'a Vec<ValueType>, bool)>> {
+        let mut values = Vec::new();
+        let mut pending = vec![write];
+        while let Some(value) = pending.pop() {
+            if let Some(args) = call_type_args.get(&value) {
+                values.push((args, true));
+                continue;
+            }
+            match self.expr(value) {
+                Expr::Grouped(inner) => pending.push(*inner),
+                Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => pending.extend([*lhs, *rhs]),
+                Expr::BinaryOp { op: crate::ast::Operator::And, rhs, .. } => pending.push(*rhs),
+                Expr::Literal(_) | Expr::TableConstructor(_) => {}
+                Expr::SymbolRef(sym, ver) => values.push((self.version_type_args(*sym, *ver, call_type_args)?, false)),
+                Expr::FieldAccess { table, field, .. } if value != write && self.writes_field_back(write, *table, field) => {}
+                _ => return None,
+            }
+        }
+        Some(values)
+    }
+
+    /// Whether the field written `write` is the one `table.field` reads
+    /// (`self.pool = self.pool or NewPool()`).
+    pub fn writes_field_back(&self, write: ExprId, table: ExprId, field: &str) -> bool {
+        let Expr::SymbolRef(root, _) = *self.expr(table) else { return false };
+        self.field_assignments.iter()
+            .any(|fa| fa.actual_expr == write && fa.root_symbol == Some(root) && fa.field_name == field)
     }
 
     /// Whether `ty` is a class with type params, or has one among its members.
@@ -5476,6 +5523,14 @@ pub enum WriteReceiver {
 
 // ── Main struct ──────────────────────────────────────────────────────────────
 
+/// A call's arguments without a type whose parameters name generics of the callee, and
+/// those generics.
+#[derive(Default)]
+struct UntypedGenericArgs {
+    args: Vec<ExprId>,
+    generics: Vec<String>,
+}
+
 pub struct Analysis<'a> {
     pub tree: &'a SyntaxTree,
     pub ir: Ir,
@@ -5566,7 +5621,7 @@ pub struct Analysis<'a> {
     /// The arguments that had no type yet when a call's generics were bound, where the
     /// parameter names a generic (keyed by func_expr): it has its constraint there, or
     /// nothing.
-    untyped_generic_args: HashMap<ExprId, Vec<ExprId>>,
+    untyped_generic_args: HashMap<ExprId, UntypedGenericArgs>,
     /// The calls resolved again once such an argument had a type
     /// (`Analysis::take_calls_of_typed_arguments`).
     retyped_argument_calls: HashSet<ExprId>,
@@ -5974,6 +6029,7 @@ impl<'a> Analysis<'a> {
                 narrowed_fields: HashSet::default(),
                 call_resolutions: HashMap::default(),
                 unbound_access_calls: HashSet::default(),
+                harvested_return_type_args: HashMap::default(),
                 and_guarded_call_exprs: HashSet::default(),
                 assigned_method_callees: HashMap::default(),
                 and_guarded_flavor_exprs: HashMap::default(),

@@ -168,11 +168,14 @@ function CreateObjectPool(createFunc, resetFunc, capacity) end
 ---@return ObjectPool<T>
 function CreateUnsecuredObjectPool(createFunc, resetFunc, capacity) end
 
+-- `postCreate` runs on each new frame and commonly adds members to it, which the call
+-- doesn't show: the frames of a pool given one are `any` besides, so that the other
+-- members aren't reported.
 ---Creates a new pool of frames. Like CreateFrame, returns FramePool<T, Tp> when
 ---a template is provided so that Acquire() returns the frame+template intersection.
 ---@generic T, Tp
----@overload fun(frameType: `T`|FrameType, parent?: any, template: `Tp`|string, resetFunc?: function, forbidden?: boolean, postCreate?: function, capacity?: number): FramePool<T, Tp>
----@overload fun(frameType: `T`|FrameType, parent?: any, resetFunc?: function, forbidden?: boolean, postCreate?: function, capacity?: number): ObjectPool<T>
+---@overload fun(frameType: `T`|FrameType, parent: any, template?: `Tp`|string, resetFunc?: function, forbidden?: boolean, postCreate: function|nil, capacity?: number): FramePool<T, Tp & any>
+---@overload fun(frameType: `T`|FrameType, parent?: any, template: `Tp`|string, resetFunc?: function, forbidden?: boolean, postCreate?: nil, capacity?: number): FramePool<T, Tp>
 ---@param frameType `T` | FrameType
 ---@param parent? any
 ---@param template? `Tp` | string
@@ -185,8 +188,8 @@ function CreateFramePool(frameType, parent, template, resetFunc, forbidden, post
 
 ---Creates a new secure pool of frames.
 ---@generic T, Tp
----@overload fun(frameType: `T`|FrameType, parent?: any, template: `Tp`|string, resetFunc?: function, forbidden?: boolean, postCreate?: function, capacity?: number): FramePool<T, Tp>
----@overload fun(frameType: `T`|FrameType, parent?: any, resetFunc?: function, forbidden?: boolean, postCreate?: function, capacity?: number): ObjectPool<T>
+---@overload fun(frameType: `T`|FrameType, parent: any, template?: `Tp`|string, resetFunc?: function, forbidden?: boolean, postCreate: function|nil, capacity?: number): FramePool<T, Tp & any>
+---@overload fun(frameType: `T`|FrameType, parent?: any, template: `Tp`|string, resetFunc?: function, forbidden?: boolean, postCreate?: nil, capacity?: number): FramePool<T, Tp>
 ---@param frameType `T` | FrameType
 ---@param parent? any
 ---@param template? `Tp` | string

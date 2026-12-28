@@ -822,6 +822,21 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
             }
         }
 
+        // ── Field writes onto frames created from a template ──
+        // `local slot = self.slotPool:Acquire(); slot.itemID = id`: the engine knows the
+        // template, so its frames' fields need no guess.
+        for write in ar.ir.field_assignments.iter().filter(|write| !write.is_method_def) {
+            if builtin_method_names.contains(&write.field_name) { continue; }
+            let Some(frame) = write.root_symbol.filter(|sym| !sym.is_external()) else { continue };
+            for version in &ar.ir.sym(frame).versions {
+                if let Some(template) = version.resolved_type.as_ref()
+                    .and_then(|ty| template_lacking(&ar, ty, &write.field_name, path))
+                {
+                    discovered.entry(template).or_default().insert(write.field_name.clone());
+                }
+            }
+        }
+
         // ── Authoritative field writes onto class-typed globals ──
         // `EncounterJournal.instanceID = ...` — the receiver name is itself a
         // registered @class, so register the written field directly (as `any?`),
@@ -849,6 +864,48 @@ pub(in crate::stub_gen) fn discover_runtime_fields(
     all
 }
 
+
+/// The class of the XML template a frame is created from, given its type (`Button &
+/// RowTemplate`) and the file of Blizzard's writing `field` on it, when no stub class it
+/// is declares `field`. None for a template of another addon, where the vendored
+/// annotations say whose it is: what one screen keeps on a shared template's frame
+/// (`UIPanelButtonTemplate`) isn't the template's.
+fn template_lacking(ar: &crate::analysis::AnalysisResult, ty: &crate::types::ValueType, field: &str, file: &Path) -> Option<String> {
+    use crate::types::ValueType;
+    let ValueType::Intersection(members) = ty.strip_nil() else { return None };
+    let mut pending = Vec::new();
+    for member in members.iter().rev() {
+        let ValueType::Table(Some(idx)) = member else { return None };
+        pending.push(*idx);
+    }
+    let addon_of = |path: &Path| {
+        let mut parts = path.components();
+        parts.find(|part| part.as_os_str() == "AddOns")?;
+        Some(parts.next()?.as_os_str().to_owned())
+    };
+    // The nearest first: a template before those it inherits.
+    let mut template: Option<(&String, &Path)> = None;
+    let mut visited = HashSet::default();
+    let mut next = 0;
+    while let Some(&idx) = pending.get(next) {
+        next += 1;
+        if !visited.insert(idx) { continue; }
+        let table = ar.table(idx);
+        // The file's own writes are what the stubs lack.
+        if idx.is_external() && table.fields.contains_key(field) {
+            return None;
+        }
+        template = template.or_else(|| {
+            let class = table.class_name.as_ref()?;
+            let declared_in = ar.ir.ext.class_locations.get(class)?.path.as_path();
+            let name = declared_in.file_name()?.to_str()?;
+            (name == "FrameXMLTemplates.lua" || name.ends_with(".xml.annotated.lua")).then_some((class, declared_in))
+        });
+        pending.extend(table.parent_classes.iter().copied());
+    }
+    let (template, declared_in) = template?;
+    addon_of(declared_in).is_none_or(|addon| addon_of(file) == Some(addon)).then(|| template.clone())
+}
 
 /// The fields each variable of a file, by name, hands to `self`'s same-named
 /// field in a `:` method (`function M:Setup(info) self.swatchFunc =

@@ -121,6 +121,8 @@ pub struct DeferredCallGlobal {
     /// Whether a file assigns the global a call by name, whatever `created` says of
     /// the call harvested: `X = CreateFrame("Frame", "X")` is both.
     pub assigned: bool,
+    /// Whether files write the global another value besides, which the call says nothing of.
+    pub rewritten: bool,
     /// For `X = w`, the local `w` the call initializes.
     pub local: Option<String>,
 }
@@ -190,6 +192,123 @@ struct SlotValues {
     declared: Vec<ValueType>,
     function: bool,
     annotated: bool,
+    type_args: WrittenTypeArgs,
+}
+
+/// The type args of the generic classes files write to one place (a field, a global) or
+/// a function returns, in ext space, which the types there don't carry: each class with
+/// the args a value of it has (none: unknown).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct WrittenTypeArgs(Vec<(ValueType, Vec<ValueType>)>);
+
+impl WrittenTypeArgs {
+    /// Add what the value `expr` of the file `path` (analyzed as `result`) says: of an
+    /// `or` chain, each operand.
+    fn note(&mut self, expr: ExprId, result: &crate::analysis::AnalysisResult, ext: &PreResolvedGlobals, path: &Path, globals: &GlobalTables) {
+        let ir = &result.ir;
+        let mut operands = vec![expr];
+        ir.or_operands(expr, &mut operands);
+        // A chain itself says what its operands do.
+        operands.retain(|&e| !matches!(ir.expr(e), Expr::Grouped(_) | Expr::BinaryOp { op: crate::ast::Operator::Or, .. }));
+        for operand in operands {
+            // `self.pool = self.pool or NewPool()` gives the field nothing by reading it.
+            if let Expr::FieldAccess { table, field, .. } = ir.expr(operand)
+                && operand != expr && ir.writes_field_back(expr, *table, field)
+            {
+                continue;
+            }
+            match result.resolve_expr_type(operand) {
+                Some(ty) if ir.holds_generic_class(&ty) => {
+                    self.add(&ty, &result.get_type_args_for_expr(operand), result, ext, path, globals);
+                }
+                Some(ty) if !ty.contains_any() && !ty.contains_type_variable() => {}
+                // A value nothing types may be one with other args.
+                _ => self.add(&ValueType::Any, &[], result, ext, path, globals),
+            }
+        }
+    }
+
+    /// Add a value of the type `ty` with `args`. One naming the file's own type variables,
+    /// `any` or `nil` (see [`Ir::written_type_args`]) tells other files nothing.
+    fn add(&mut self, ty: &ValueType, args: &[ValueType], result: &crate::analysis::AnalysisResult, ext: &PreResolvedGlobals, path: &Path, globals: &GlobalTables) {
+        let lift = |ty: &ValueType| lift_local_type_to_ext_with(ty, &result.ir, ext, result, path, globals);
+        let mut lifted: Vec<ValueType> = args.iter().map(lift).collect();
+        if lifted.iter().any(|arg| *arg == ValueType::Nil || arg.contains_any() || arg.contains_type_variable()) {
+            lifted.clear();
+        }
+        // The members the file adds to such values (`self.rows:Acquire().label = x`) are
+        // known in it alone.
+        for (arg, own) in lifted.iter_mut().zip(args) {
+            if adds_members(own, &result.ir) {
+                let mut members = match std::mem::replace(arg, ValueType::Any) {
+                    ValueType::Intersection(members) => members,
+                    other => vec![other],
+                };
+                members.push(ValueType::Any);
+                *arg = ValueType::Intersection(members);
+            }
+        }
+        let written = (lift(ty).strip_nil(), lifted);
+        if !self.0.contains(&written) {
+            self.0.push(written);
+        }
+    }
+
+    fn absorb(&mut self, other: &WrittenTypeArgs) {
+        for written in &other.0 {
+            if !self.0.contains(written) {
+                self.0.push(written.clone());
+            }
+        }
+    }
+
+    /// The args every value has: none where two differ, or one's aren't known.
+    fn agreed(&self) -> Option<&Vec<ValueType>> {
+        match self.0.as_slice() {
+            [(_, args)] if !args.is_empty() => Some(args),
+            _ => None,
+        }
+    }
+
+    /// [`Self::agreed`], for a file reading these values beside its own: no args where
+    /// two known ones differ, `None` where none is known.
+    fn beside_own(&self) -> Option<Vec<ValueType>> {
+        self.0.iter().any(|(_, args)| !args.is_empty()).then(|| self.agreed().cloned().unwrap_or_default())
+    }
+}
+
+/// Whether the file writes fields on values of a class no workspace file declares (a
+/// `Frame`) that the class lacks: other files read those of the workspace's own classes.
+/// One written through a frame a call here creates by its class's name
+/// (`CreateFrame("Frame")`) is that frame's alone.
+fn adds_members(ty: &ValueType, ir: &Ir) -> bool {
+    let tables = |ty: &ValueType| -> Vec<TableIndex> {
+        let ty = ty.strip_nil();
+        let members = match &ty {
+            ValueType::Intersection(members) => members.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        members.iter().filter_map(|member| match member {
+            ValueType::Table(idx) => *idx,
+            _ => None,
+        }).collect()
+    };
+    let classes: Vec<TableIndex> = tables(ty).into_iter()
+        .filter(|&idx| idx.is_external()
+            && ir.table(idx).class_name.as_ref().is_some_and(|class| !ir.ext.deferred_class_field_paths.contains_key(class)))
+        .collect();
+    let created = |value: Option<ExprId>| {
+        value.and_then(|value| ir.value_call(value))
+            .and_then(|call| ir.call_resolutions.get(&call))
+            .is_some_and(|call| ir.func(call.func_idx).param_annotations.iter().any(crate::annotations::annotation_contains_backtick))
+    };
+    !classes.is_empty() && ir.field_assignments.iter().any(|fa| {
+        classes.contains(&fa.table_idx)
+            && !ir.ext.table(fa.table_idx).fields.contains_key(&fa.field_name)
+            && fa.root_symbol.is_some_and(|root| ir.sym(root).versions.iter().any(|version| {
+                version.resolved_type.as_ref().is_some_and(|ty| tables(ty).contains(&fa.table_idx)) && !created(version.type_source)
+            }))
+    })
 }
 
 impl SlotValues {
@@ -224,6 +343,8 @@ pub struct DeferredSig {
     pub overloads: Vec<ResolvedOverload>,
     /// `Function::element_returns`.
     pub element_returns: Vec<usize>,
+    /// The type args of the generic class each return slot holds (none: unknown).
+    pub return_type_args: Vec<Vec<ValueType>>,
     /// The type the defining file's analysis gives each parameter no `@param`
     /// types, by position (`None`: annotated, a receiver the build typed, or no more
     /// than `any`; a call object's method's receiver is harvested).
@@ -306,7 +427,10 @@ impl ReadPart {
         let (fa, fb) = (a.and_then(Harvest::file), b.and_then(Harvest::file));
         match self {
             ReadPart::Sig(idx) => fa.and_then(|h| h.sigs.get(idx)) == fb.and_then(|h| h.sigs.get(idx)),
-            ReadPart::CallGlobal(sym) => fa.and_then(|h| h.call_globals.get(sym)) == fb.and_then(|h| h.call_globals.get(sym)),
+            ReadPart::CallGlobal(sym) => {
+                fa.and_then(|h| h.call_globals.get(sym)) == fb.and_then(|h| h.call_globals.get(sym))
+                    && fa.and_then(|h| h.call_global_args.get(sym)) == fb.and_then(|h| h.call_global_args.get(sym))
+            }
             ReadPart::CallField(offset) => fa.and_then(|h| h.call_fields.get(offset)) == fb.and_then(|h| h.call_fields.get(offset)),
             ReadPart::FieldArgs(key) => fa.and_then(|h| h.field_args.get(key)) == fb.and_then(|h| h.field_args.get(key)),
             ReadPart::Slot(key) => fa.and_then(|h| h.slots.get(key)) == fb.and_then(|h| h.slots.get(key)),
@@ -326,6 +450,8 @@ struct FileHarvest {
     sigs: HashMap<FunctionIndex, DeferredSig>,
     /// The type of every created global defined in it (`None`: unresolvable).
     call_globals: HashMap<SymbolIndex, Option<ValueType>>,
+    /// The type args of the generic class such a global holds, where known.
+    call_global_args: HashMap<SymbolIndex, Vec<ValueType>>,
     /// The type of every call in it writing a deferred call field, by the call's
     /// start offset (`None`: unresolvable).
     call_fields: HashMap<u32, Option<ValueType>>,
@@ -364,12 +490,23 @@ pub struct ClassField {
     written: Option<ValueType>,
     /// Nil only until it is set (`T!`).
     lateinit: bool,
+    /// The type args of the generic classes each file writes there.
+    type_args: Vec<(PathBuf, WrittenTypeArgs)>,
 }
 
 impl ClassField {
     /// What every file reads the field as (`None`: no more than the scan's type).
     pub fn ty(&self) -> Option<&ValueType> {
         self.ty.as_ref()
+    }
+
+    /// The type args the files writing the field, but `skip`, write there.
+    fn written_type_args(&self, skip: Option<&Path>) -> WrittenTypeArgs {
+        let mut written = WrittenTypeArgs::default();
+        for (_, args) in self.type_args.iter().filter(|(path, _)| Some(path.as_path()) != skip) {
+            written.absorb(args);
+        }
+        written
     }
 }
 
@@ -852,6 +989,9 @@ impl Ir {
         if let Some(loc) = ext.function_locations.get(&func_idx) {
             self.deferred_dep_files.insert(loc.path.clone());
         }
+        if sig.return_type_args.iter().any(|args| !args.is_empty()) {
+            self.harvested_return_type_args.insert(func_idx, sig.return_type_args.clone());
+        }
         let coarse = ext.func(func_idx);
         for (pos, ty) in sig.params.iter().enumerate() {
             let (Some(ty), Some(&sym_idx)) = (ty, coarse.args.get(pos)) else { continue };
@@ -916,23 +1056,95 @@ impl Ir {
         if !sym_idx.is_external() || self.symbol_overlay.contains_key(&sym_idx) {
             return;
         }
-        let ty = if let Some(dcg) = self.ext.deferred_call_globals.get(&sym_idx) {
+        let ty = self.harvested_symbol_type(sym_idx);
+        let mut precise = self.ext.sym(sym_idx).clone();
+        let Some(ver) = precise.versions.last_mut() else { return };
+        let read = ty.as_ref().or(ver.resolved_type.as_ref());
+        let type_args = match read.is_some_and(|ty| self.holds_generic_class(ty)) && ver.type_args.is_empty() {
+            true => self.harvested_symbol_type_args(sym_idx),
+            false => None,
+        };
+        if ty.is_none() && type_args.is_none() {
+            return;
+        }
+        if ty.is_some() {
+            ver.resolved_type = ty;
+        }
+        ver.type_args = type_args.unwrap_or_else(|| std::mem::take(&mut ver.type_args));
+        self.symbol_overlay.insert(sym_idx, precise);
+    }
+
+    /// The type args of the generic class the external global `sym_idx` holds, which the
+    /// calls or values files write it agree on.
+    fn harvested_symbol_type_args(&mut self, sym_idx: SymbolIndex) -> Option<Vec<ValueType>> {
+        let ext = Arc::clone(&self.ext);
+        if let Some(dcg) = ext.deferred_call_globals.get(&sym_idx) {
+            // Its harvest reads one of its writes alone.
+            if dcg.rewritten {
+                return None;
+            }
+            return read_unit(&ext, Unit::File(dcg.path.clone()), ReadPart::CallGlobal(sym_idx), |h| {
+                h.file().and_then(|f| f.call_global_args.get(&sym_idx).cloned())
+            }).flatten();
+        }
+        slot_type_args(&ext, ext.deferred_slot_globals.get(&sym_idx)?, SlotKey::Global(sym_idx), self.file_path.as_deref())?.agreed().cloned()
+    }
+
+    /// The type args of the generic class the field `field_name` read through `table_idx`
+    /// holds, which the values files write there agree on, for a field no annotation
+    /// types: as other files' analyses give its type (`ensure_field_overlay`,
+    /// `ensure_slot_overlay`). `None` for a field of any other type.
+    pub fn harvested_field_type_args(&mut self, table_idx: TableIndex, field_name: &str) -> Option<Vec<ValueType>> {
+        if discovering() {
+            return None;
+        }
+        let fi = self.get_field(table_idx, field_name)?;
+        if fi.annotation_text.is_some() || !fi.annotation.as_ref().is_some_and(|ty| self.holds_generic_class(ty)) {
+            return None;
+        }
+        let expr = fi.expr;
+        let ext = Arc::clone(&self.ext);
+        let reader = self.file_path.clone();
+        let class = self.field_owner_table(table_idx, field_name)
+            .map(|owner| self.class_tables.get(&owner).copied().unwrap_or(owner))
+            .and_then(|owner| self.table(owner).class_name.clone())
+            .filter(|class| ext.deferred_class_field_paths.contains_key(class));
+        if let Some(class) = class {
+            // A class this file alone writes has no other writes to read.
+            if reader.is_some() && single_lua_file(&ext, &class) == reader.as_deref() {
+                return None;
+            }
+            let args = read_class(&ext, &class, field_name, |fields| fields.get(field_name)?.written_type_args(None).agreed().cloned());
+            if args.is_some() {
+                self.deferred_dep_files.extend(ext.deferred_class_field_paths[&class].iter().cloned());
+                return args;
+            }
+        }
+        let spec = ext.deferred_slot_fields.get(&expr)?;
+        let args = slot_type_args(&ext, spec, SlotKey::Field(expr), reader.as_deref())?.agreed().cloned()?;
+        self.deferred_dep_files.extend(spec.writers.iter().cloned());
+        Some(args)
+    }
+
+    /// The type the files defining the external global `sym_idx` give it
+    /// ([`Self::ensure_symbol_overlay`]); `None` where they say no more than the scan.
+    fn harvested_symbol_type(&mut self, sym_idx: SymbolIndex) -> Option<ValueType> {
+        if let Some(dcg) = self.ext.deferred_call_globals.get(&sym_idx) {
             let path = dcg.path.clone();
             let ty = resolve_deferred_call_global_type(&self.ext, sym_idx);
             // The fields files write on it (`MyFrame.x = v`) are slots of their own.
             let ty = match self.ext.call_global_instances.get(&sym_idx) {
                 Some(&instance) => self.call_object_with_instance(ty, instance),
                 None => ty,
-            };
-            let Some(ty) = ty else { return };
+            }?;
             self.deferred_dep_files.insert(path);
-            ty
+            Some(ty)
         } else if let Some(spec) = self.ext.deferred_slot_globals.get(&sym_idx) {
             // A harvest reads a global the workspace build gives a table as that
             // table: what other values files write it matter where it is read,
             // not to what a file writes elsewhere.
             if harvesting() && global_table(&self.ext, sym_idx).is_some() {
-                return;
+                return None;
             }
             let ext = Arc::clone(&self.ext);
             let scanned_table = matches!(
@@ -940,20 +1152,11 @@ impl Ir {
                 Some(ValueType::Table(Some(_)))
             );
             // As for a field (`ensure_slot_overlay`).
-            let Some(ty) = deferred_slot_type(&ext, spec, SlotKey::Global(sym_idx), self.file_path.as_deref(), &mut self.deferred_dep_files)
+            deferred_slot_type(&ext, spec, SlotKey::Global(sym_idx), self.file_path.as_deref(), &mut self.deferred_dep_files)
                 .filter(|ty| !(scanned_table && contains_bare_table(ty)))
-            else {
-                return;
-            };
-            ty
         } else {
-            return;
-        };
-        let mut precise = self.ext.sym(sym_idx).clone();
-        if let Some(ver) = precise.versions.last_mut() {
-            ver.resolved_type = Some(ty);
+            None
         }
-        self.symbol_overlay.insert(sym_idx, precise);
     }
 
     /// Note what the call creating the global whose object `instance` is part of says of
@@ -1765,6 +1968,31 @@ fn has_typed_elements(tys: &[ValueType], ext: &PreResolvedGlobals) -> bool {
     }).any(typed_elements)
 }
 
+/// The files writing a slot — for a namespace field, those of `reader`'s addon.
+fn slot_writers<'a>(ext: &'a PreResolvedGlobals, slot: &'a DeferredSlot, reader: Option<&Path>) -> impl Iterator<Item = &'a PathBuf> {
+    let addon_root = match (slot.in_namespace, reader, &ext.project_configs) {
+        (true, Some(reader), Some(configs)) => configs.addon_root_for(reader).map(Path::to_path_buf),
+        _ => None,
+    };
+    // The roots sharing the reader's namespace class are its addon's too.
+    let peers = addon_root.as_ref().and_then(|root| ext.addon_ns_class_peers.get(root)).map(Vec::as_slice).unwrap_or_default();
+    slot.writers.iter()
+        .filter(move |w| addon_root.as_ref().is_none_or(|root| w.starts_with(root) || peers.iter().any(|peer| w.starts_with(peer))))
+}
+
+/// The type args of the generic classes files other than `reader` write a slot. `None`
+/// when one can't be read.
+fn slot_type_args(ext: &Arc<PreResolvedGlobals>, slot: &DeferredSlot, key: SlotKey, reader: Option<&Path>) -> Option<WrittenTypeArgs> {
+    let mut written = WrittenTypeArgs::default();
+    for writer in slot_writers(ext, slot, reader).filter(|w| Some(w.as_path()) != reader) {
+        let args = read_unit(ext, Unit::File(writer.clone()), ReadPart::Slot(key), |h| {
+            h.file().and_then(|f| f.slots.get(&key)).map(|values| values.type_args.clone())
+        })??;
+        written.absorb(&args);
+    }
+    Some(written)
+}
+
 /// The values the files writing a slot write there, one list per file, but
 /// `skip`'s — for a namespace field, the files of `reader`'s addon — adding those
 /// files to `deps`; the types author annotations give the writes instead, where
@@ -1778,15 +2006,7 @@ fn slot_values_by_file(
     skip: Option<&Path>,
     deps: &mut HashSet<PathBuf>,
 ) -> Option<Vec<Vec<ValueType>>> {
-    let addon_root = match (slot.in_namespace, reader, &ext.project_configs) {
-        (true, Some(reader), Some(configs)) => configs.addon_root_for(reader).map(Path::to_path_buf),
-        _ => None,
-    };
-    // The roots sharing the reader's namespace class are its addon's too.
-    let peers = addon_root.as_ref().and_then(|root| ext.addon_ns_class_peers.get(root)).map(Vec::as_slice).unwrap_or_default();
-    let writers = slot.writers.iter()
-        .filter(|w| addon_root.as_ref().is_none_or(|root| w.starts_with(root) || peers.iter().any(|peer| w.starts_with(peer))))
-        .filter(|w| skip.is_none_or(|skip| w.as_path() != skip));
+    let writers = slot_writers(ext, slot, reader).filter(|w| skip.is_none_or(|skip| w.as_path() != skip));
     // A discovery analysis records every writer, past the first read it cuts.
     if discovering() {
         for writer in writers {
@@ -1850,6 +2070,13 @@ impl Ir {
         let slot = ext.deferred_slot_fields.get(&primary)?;
         let path = self.file_path.clone()?;
         other_writes_type(&ext, slot, SlotKey::Field(primary), &path, &mut self.deferred_dep_files)
+    }
+
+    /// The type args of the generic class those other files write there, where known (none
+    /// where they differ).
+    pub fn slot_field_other_type_args(&self, primary: ExprId) -> Option<Vec<ValueType>> {
+        let slot = self.ext.deferred_slot_fields.get(&primary)?;
+        slot_type_args(&self.ext, slot, SlotKey::Field(primary), self.file_path.as_deref())?.beside_own()
     }
 
     /// As [`Self::slot_field_other_writes`], for the workspace global `sym`.
@@ -2003,6 +2230,7 @@ fn harvest_slots(
             Expr::FunctionCall { call_range, ret_index: 0, .. } => ir.narrowed_calls.get(&call_range.0).copied().unwrap_or(value),
             _ => value,
         };
+        values.type_args.note(value, result, ext, path, globals);
         // Of an `or` chain, the operands saying more than `any` (`DB = DB or {}`).
         let operands = ir.typed_operands(value, &mut |e| result.resolve_expr_type(e));
         let resolved = match operands.as_slice() {
@@ -2341,6 +2569,17 @@ pub fn resolve_deferred_class_field_others(
         // A bare `table` says nothing besides the writer's own writes, as to readers.
         Some((!others.is_empty()).then(|| ValueType::make_union(others)).filter(|ty| *ty != ValueType::Table(None)))
     })
+}
+
+/// The type args of the generic class the files [`resolve_deferred_class_field_others`]
+/// gives the writes of write there, where known (none where they differ).
+pub fn resolve_deferred_class_field_other_type_args(
+    ext: &Arc<PreResolvedGlobals>,
+    class_name: &str,
+    field_name: &str,
+    writer: &Path,
+) -> Option<Vec<ValueType>> {
+    read_class(ext, class_name, field_name, |fields| fields.get(field_name)?.written_type_args(Some(writer)).beside_own())
 }
 
 /// The type of the workspace `@class` field `class.field` that only `writer` writes,
@@ -2883,7 +3122,7 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
                         (ty, carried)
                     }
                 };
-                ClassField { ty, writers: Vec::new(), writer: Some((*only_path).clone()), carried, written: None, lateinit: all.lateinit }
+                ClassField { ty, writers: Vec::new(), writer: Some((*only_path).clone()), carried, lateinit: all.lateinit, ..ClassField::default() }
             }
             _ => {
                 // In file order, as one accumulation over the files adds their writes;
@@ -2957,6 +3196,12 @@ fn gate_class_fields(ext: &Arc<PreResolvedGlobals>, per_file: &[(PathBuf, Arc<Fi
             ClassField { ty: Some(ty), .. } if contains_bare_table(&ty) && scanned_table(ext, &cls, &fname).is_some() => ClassField::default(),
             field => field,
         };
+        let mut type_args: Vec<(PathBuf, WrittenTypeArgs)> = files.iter()
+            .filter(|(_, f)| !f.type_args.0.is_empty())
+            .map(|(path, f)| ((*path).clone(), f.type_args.clone()))
+            .collect();
+        type_args.sort_by(|a, b| a.0.cmp(&b.0));
+        let field = ClassField { type_args, ..field };
         by_class.entry(cls).or_default().insert(fname, field);
     }
     by_class
@@ -3277,9 +3522,11 @@ fn file_harvest(
     accumulate_class_fields_in_file(ext, path, tree, result, &mut acc);
     let mut classes = gate_class_fields(ext, &[(path.to_path_buf(), Arc::new(acc))]);
     classes.retain(|class, _| single_lua_file(ext, class) == Some(path));
+    let (call_globals, call_global_args) = harvest_call_globals(ext, path, tree, result, &globals);
     FileHarvest {
         sigs: harvest_sigs(ext, path, result, &globals),
-        call_globals: harvest_call_globals(ext, path, tree, result, &globals),
+        call_globals,
+        call_global_args,
         call_fields: harvest_call_fields(ext, path, tree, result, &globals),
         field_args: harvest_field_args(ext, path, result, &globals),
         slots: harvest_slots(ext, path, tree, result, &globals),
@@ -3383,7 +3630,10 @@ fn harvest_sigs(
                     let element_returns = (0..returns.len())
                         .filter(|&slot| crate::diagnostics::returns_element(result, local_idx, slot, 0))
                         .collect();
-                    DeferredSig { returns, overloads, element_returns, ..sig }
+                    let return_type_args = (0..returns.len())
+                        .map(|slot| returned_type_args(local, slot, result, ext, path, globals))
+                        .collect();
+                    DeferredSig { returns, overloads, element_returns, return_type_args, ..sig }
                 }
                 // No matching function in the re-analyzed file (shouldn't happen, but
                 // be safe): keep the coarse values so we don't re-analyze repeatedly.
@@ -3397,6 +3647,27 @@ fn harvest_sigs(
         }
     }
     harvested
+}
+
+/// The type args of the generic class the `slot`th value `func` returns holds, which its
+/// `return`s agree on (none: unknown).
+fn returned_type_args(
+    func: &crate::types::Function,
+    slot: usize,
+    result: &crate::analysis::AnalysisResult,
+    ext: &PreResolvedGlobals,
+    path: &Path,
+    globals: &GlobalTables,
+) -> Vec<ValueType> {
+    let mut written = WrittenTypeArgs::default();
+    for ret in func.rets.iter().map(|&ret| result.ir.sym(ret)) {
+        if matches!(ret.id, crate::types::SymbolIdentifier::FunctionRet(_, s) if s == slot)
+            && let Some(source) = ret.versions.first().and_then(|v| v.type_source)
+        {
+            written.note(source, result, ext, path, globals);
+        }
+    }
+    written.agreed().cloned().unwrap_or_default()
 }
 
 /// The types `local`, the defining file's function for the deferred `fidx`, has for
@@ -3524,10 +3795,11 @@ fn harvest_call_globals(
     tree: &crate::syntax::tree::SyntaxTree,
     result: &crate::analysis::AnalysisResult,
     globals: &GlobalTables,
-) -> HashMap<SymbolIndex, Option<ValueType>> {
+) -> (HashMap<SymbolIndex, Option<ValueType>>, HashMap<SymbolIndex, Vec<ValueType>>) {
     let ir = &result.ir;
     let root = crate::syntax::SyntaxNode::new_root(tree);
     let mut harvested: HashMap<SymbolIndex, Option<ValueType>> = HashMap::default();
+    let mut harvested_args: HashMap<SymbolIndex, Vec<ValueType>> = HashMap::default();
     for &sym_idx in ext.deferred_call_globals_by_path.get(path).into_iter().flatten() {
         let Some(dcg) = ext.deferred_call_globals.get(&sym_idx) else { continue };
         let resolved = call_at(result, root, dcg.call_offset, |call| {
@@ -3542,7 +3814,9 @@ fn harvest_call_globals(
             // as that local is declared (`---@class Panel: Frame`), and carrying
             // what the file writes through it (`function panel:Refresh()`).
             let mut holders = HashSet::default();
+            let mut args = result.get_type_args_for_expr(narrowed);
             if let Some((local, ver)) = local_initialized_by(ir, call) {
+                args = result.get_version_type_args(local, ver);
                 let version = &ir.sym(local).versions[ver];
                 if version.original_type_source.is_some()
                     && let Some(declared) = &version.resolved_type
@@ -3551,13 +3825,20 @@ fn harvest_call_globals(
                 }
                 holders.insert(local);
             }
+            if ir.holds_generic_class(&ty) {
+                let mut written = WrittenTypeArgs::default();
+                written.add(&ty, &args, result, ext, path, globals);
+                if let Some(args) = written.agreed() {
+                    harvested_args.insert(sym_idx, args.clone());
+                }
+            }
             let lifted = lift_local_type_to_ext_with(&ty, ir, ext, result, path, globals);
             Some(wrap_overlay_shape(&ty, lifted, result, ext, &holders, path, globals))
         })
         .filter(|t| !t.contains_any());
         harvested.insert(sym_idx, resolved);
     }
-    harvested
+    (harvested, harvested_args)
 }
 
 /// The type of every [`DeferredCallField`] call in `path` (`None` when unresolvable),
@@ -3824,6 +4105,7 @@ fn accumulate_class_fields_in_file(
             }
             continue;
         }
+        entry.type_args.note(fa.actual_expr, result, ext, path, &globals);
         // A literal written is the field's base type in other files.
         if let Some(ty) = result.resolve_expr_type(fa.actual_expr).map(|ty| ty.widen_literals()) {
             let lifted = lift_local_type_to_ext_with(&ty, ir, ext, result, path, &globals);
@@ -3863,6 +4145,7 @@ fn accumulate_class_fields_in_file(
             }
             let entry = acc.entry((name.clone(), field.clone())).or_default();
             entry.written = true;
+            entry.type_args.note(expr, result, ext, path, &globals);
             if let Some(ty) = result.resolve_expr_type(expr).map(|ty| ty.widen_literals()) {
                 let lifted = lift_local_type_to_ext_with(&ty, ir, ext, result, path, &globals);
                 if !entry.tys.contains(&lifted) {
@@ -4117,6 +4400,7 @@ struct AccField {
     /// What the file reads the field as, lifted — what other files read a field one
     /// file writes as, with the sub-fields written onto its value carried.
     reading: Option<ValueType>,
+    type_args: WrittenTypeArgs,
 }
 
 impl AccField {

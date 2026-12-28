@@ -2118,6 +2118,19 @@ fn copied_type_args() {
     }
 }
 
+// The type args of a generic class's value written to a field or global, or returned,
+// without an annotation, read from other files.
+#[test]
+fn written_type_args_crossfile() {
+    for lua_file in ["tests/written-type-args/defs.lua", "tests/written-type-args/second.lua", "tests/written-type-args/user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/written-type-args"),
+        });
+    }
+}
+
 // The type args of a generic class behind `!` (`Query<Row>!`), read in the file
 // declaring the field and from another.
 #[test]

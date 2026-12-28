@@ -195,6 +195,101 @@ end
 }
 
 #[test]
+fn inferred_fields_take_what_code_adds_to_a_typed_template_frame() {
+    // A frame whose template the engine knows needs no guess: a field the code sets
+    // on it that no class it is declares is its template's. One an inherited class
+    // declares isn't, nor is a field only read, one set on a class that is no template,
+    // or one another addon's code sets on a frame of a shared template.
+    let stub_dir = std::env::temp_dir().join("wowlua-ls-test-inferred-template-stub");
+    let _ = std::fs::remove_dir_all(&stub_dir);
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let shared = stub_dir.join("AddOns/Blizzard_Shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        shared.join("Shared.xml.annotated.lua"),
+        "---@meta _\n---@class SharedButtonTemplate\n---@field Glow table\n",
+    )
+    .unwrap();
+    std::fs::write(
+        stub_dir.join("FrameXMLTemplates.lua"),
+        r#"---@meta _
+---@class TestWidget
+---@field shown boolean
+
+---@class TestRowBaseTemplate : TestWidget
+---@field Icon table
+
+---@class TestRowTemplate : TestRowBaseTemplate
+---@field Label table
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        stub_dir.join("Api.lua"),
+        r#"---@meta _
+---@class PlainWidget
+---@field alpha number
+
+---@return TestWidget & TestRowTemplate
+function AcquireRow() end
+
+---@return TestWidget & SharedButtonTemplate
+function AcquireShared() end
+
+---@return PlainWidget
+function AcquirePlain() end
+"#,
+    )
+    .unwrap();
+    let paths = vec![shared.join("Shared.xml.annotated.lua"), stub_dir.join("FrameXMLTemplates.lua"), stub_dir.join("Api.lua")];
+    let scan = crate::lsp::scan_paths_with_overrides(
+        &paths,
+        &HashSet::default(),
+        None,
+        &crate::annotations::StubScanIndex::default(),
+        &crate::annotations::CreatesGlobalMap::default(),
+    );
+    let pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
+
+    let ui = std::env::temp_dir().join("wowlua-ls-test-inferred-template-ui");
+    let _ = std::fs::remove_dir_all(&ui);
+    let iface = ui.join("Interface/AddOns/Blizzard_Test");
+    std::fs::create_dir_all(&iface).unwrap();
+    std::fs::write(
+        iface.join("Rows.lua"),
+        r#"function Blizzard_FillRow(info)
+    local row = AcquireRow()
+    row.rowID = info
+    row.Icon = info
+    row.shown = true
+    print(row.rowName)
+    local plain = AcquirePlain()
+    plain.extra = info
+    local shared = AcquireShared()
+    shared.screenID = info
+end
+"#,
+    )
+    .unwrap();
+
+    let own = ui.join("Interface/AddOns/Blizzard_Shared");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("Shared.lua"), "local shared = AcquireShared()\nshared.label = 1\n").unwrap();
+
+    let discovered = discover_runtime_fields(&ui, std::sync::Arc::new(pg));
+    assert_eq!(
+        discovered,
+        HashMap::from_iter([
+            ("TestRowTemplate".to_string(), HashSet::from_iter(["rowID".to_string()])),
+            ("SharedButtonTemplate".to_string(), HashSet::from_iter(["label".to_string()])),
+        ]),
+    );
+
+    let _ = std::fs::remove_dir_all(&stub_dir);
+    let _ = std::fs::remove_dir_all(&ui);
+}
+
+#[test]
 fn inferred_fields_skip_a_table_copied_onto_self() {
     // A frame whose mixin copies an options table onto `self` (`self.onPick =
     // info.onPick`) holds those names as fields. The table (`info`) matches the

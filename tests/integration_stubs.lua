@@ -1495,14 +1495,21 @@ local function roundTrip(item)
   return back
 end
 
--- A pool created with a template the call can't name keeps `FramePool<T, Tp>`'s
--- `Tp` unbound: what it acquires is the frame type, never `FRAME & Tp`.
+-- A pool created with a template the call can't name acquires frames whose template's
+-- members aren't known (`FRAME & any`, never `FRAME & Tp`), so they aren't reported.
 local templatedPools = CreateFramePoolCollection()
 local function acquireTemplated(templateName)
   local pool = templatedPools:GetOrCreatePool("FRAME", UIParent, templateName)
   local acquired = pool:Acquire()
   return acquired
-  --     ^ hover: (local) acquired: FRAME {
+  --     ^ hover: (local) acquired: FRAME & any
+end
+local function acquireUnknownTemplate(templateName)
+  local pool = CreateFramePool("Frame", UIParent, templateName)
+  --    ^ hover: (local) pool: FramePool<Frame, any>
+  pool:Acquire():RefreshRow()
+  pool:Acquire():SetPoint("CENTER")
+  --             ^ hover: (method) function Frame:SetPoint(
 end
 
 -- A generic another parameter names too isn't bound by this argument alone:
@@ -1680,6 +1687,33 @@ local inferredBtn = inferredObjPool:Acquire()
 local inferredFramePool = CreateFramePool("Button", nil, "InsecureActionButtonTemplate")
 local inferredFrame = inferredFramePool:Acquire()
 --    ^ hover: (local) inferredFrame: InsecureActionButtonTemplate
+
+-- An initializer adds members to the frames of its pool, so a member the call
+-- doesn't show isn't reported; without one, it is.
+local initializedPool = CreateFramePool("Button", UIParent, nil, nil, false, function(btn) btn.SetExpanded = function() end end)
+local initializedBtn = initializedPool:Acquire()
+initializedBtn:SetExpanded()
+initializedBtn:SetText("a")
+--             ^ hover: (method) function Button:SetText(text?: string)
+local initializedTemplatePool = CreateFramePool("Button", UIParent, "InsecureActionButtonTemplate", nil, false, function(btn) btn.SetExpanded = function() end end)
+local initializedTemplateBtn = initializedTemplatePool:Acquire()
+initializedTemplateBtn:SetExpanded()
+-- One that may be missing, or beside a template nothing types.
+---@param onCreate function?
+local function optionalInitializer(onCreate, templateName)
+  local templated = CreateFramePool("Button", UIParent, "UIPanelButtonTemplate", nil, false, onCreate):Acquire()
+  --    ^ hover: (local) templated: UIPanelButtonTemplate & any {
+  templated.Left:Hide()
+  --        ^ hover: (field) Left: Texture
+  local plain = CreateFramePool("Button", UIParent, nil, nil, false, onCreate):Acquire()
+  --    ^ hover: (local) plain: Button & any {
+  local unknown = CreateFramePool("Button", UIParent, templateName, nil, false, function(btn) btn.extra = 1 end):Acquire()
+  --    ^ hover: (local) unknown: Button & any {
+  return plain, unknown
+end
+local uninitializedPool = CreateFramePool("Button", UIParent, nil, nil, false)
+uninitializedPool:Acquire():SetExpanded()
+--                          ^ diag: undefined-field
 
 -- CreateFramePoolCollection returns a FramePoolCollection
 local poolColl = CreateFramePoolCollection()

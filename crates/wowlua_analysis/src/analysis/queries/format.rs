@@ -1275,7 +1275,7 @@ impl AnalysisResult {
                 if let Some(cached) = self.field_type_args_cache.get(&(table_idx, field.clone())) {
                     return cached.clone();
                 }
-                self.table(table_idx).fields.get(&field)
+                self.get_field(table_idx, &field)
                     .and_then(|fi| self.ir.written_type_args(fi, &self.call_type_args))
                     .cloned()
                     .unwrap_or_default()
@@ -1288,7 +1288,7 @@ impl AnalysisResult {
         self.get_version_type_args(sym_idx, self.shown_version_at(sym_idx, token_start))
     }
 
-    fn get_version_type_args(&self, sym_idx: SymbolIndex, ver: usize) -> Vec<ValueType> {
+    pub(crate) fn get_version_type_args(&self, sym_idx: SymbolIndex, ver: usize) -> Vec<ValueType> {
         if let Some(args) = self.ir.version_type_args(sym_idx, ver, &self.call_type_args) {
             return args.clone();
         }

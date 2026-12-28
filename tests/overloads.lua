@@ -558,3 +558,17 @@ OvlHost:Tie(
     true
 --  ^ diag: type-mismatch
 )
+
+-- An overload requiring an argument after optional ones takes only calls that
+-- reach it.
+---@overload fun(name: string, scale?: number, onDone: function): boolean
+---@param name string
+---@param scale? number
+---@return number
+local function ovlLateRequired(name, scale) return 1 end
+local ovlShort = ovlLateRequired("a")
+--    ^ hover: (local) ovlShort: number
+local ovlTwo = ovlLateRequired("a", 2)
+--    ^ hover: (local) ovlTwo: number
+local ovlReached = ovlLateRequired("a", nil, function() end)
+--    ^ hover: (local) ovlReached: boolean

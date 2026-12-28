@@ -3317,7 +3317,7 @@ impl BuildContext {
                     && let Some(path) = &g.source_path
                 {
                     self.deferred_call_globals.insert(sym_idx, crate::analysis::deferred::DeferredCallGlobal {
-                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, assigned: false, local: None,
+                        path: path.clone(), call_offset: g.def_start, global: g.name.clone(), created: true, assigned: false, rewritten: false, local: None,
                     });
                 }
                 if g.flavor_guard != 0 {

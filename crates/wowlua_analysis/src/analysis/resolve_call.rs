@@ -844,14 +844,17 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
-            let mut untyped: Vec<ExprId> = Vec::new();
+            let mut untyped = super::UntypedGenericArgs::default();
             for (i, arg_expr_id) in args.iter().enumerate() {
                 let arg_type = self.resolve_expr(*arg_expr_id);
-                if arg_type.is_none()
-                    && param_annotations.get(i + self_offset)
-                        .is_some_and(|ann| crate::pre_globals::annotation_type_references_type_params(ann, &generic_names))
-                {
-                    untyped.push(*arg_expr_id);
+                if arg_type.is_none() && let Some(ann) = param_annotations.get(i + self_offset) {
+                    let named = generic_names.iter()
+                        .filter(|name| crate::pre_globals::annotation_type_references_type_params(ann, std::slice::from_ref(name)));
+                    let known = untyped.generics.len();
+                    untyped.generics.extend(named.cloned());
+                    if untyped.generics.len() > known {
+                        untyped.args.push(*arg_expr_id);
+                    }
                 }
                 if let Some(arg_type) = arg_type {
                     // Check if this param's type is a TypeVariable. Use the
@@ -995,7 +998,7 @@ impl<'a> Analysis<'a> {
                     }
                 }
             }
-            if untyped.is_empty() {
+            if untyped.args.is_empty() {
                 self.untyped_generic_args.remove(&func_expr_id);
             } else {
                 self.untyped_generic_args.insert(func_expr_id, untyped);
@@ -2662,8 +2665,20 @@ impl<'a> Analysis<'a> {
         let mut substituted_args: Vec<ValueType> = type_arg_anns.iter()
             .map(|ta| self.resolve_annotation_type_mut_gen(ta, fn_generics).unwrap_or(ValueType::Any))
             .collect();
+        // One only an argument without a type would bind is that argument's unknown type,
+        // not one the call says nothing of: `CreateFramePool("Frame", nil, template)` gives
+        // frames with members of a template it can't tell.
+        let untyped = match self.expr(expr_id) {
+            Expr::FunctionCall { func, .. } => self.untyped_generic_args.get(func),
+            _ => None,
+        };
+        let unknown: Vec<String> = untyped.iter().flat_map(|untyped| &untyped.generics)
+            .filter(|name| !generic_subs.contains_key(*name)).cloned().collect();
         for arg in &mut substituted_args {
-            *arg = self.substitute_call_generics(arg, generic_subs, context.nested());
+            *arg = match arg {
+                ValueType::TypeVariable(name) if unknown.contains(name) => ValueType::Any,
+                _ => self.substitute_call_generics(arg, generic_subs, context.nested()),
+            };
         }
         if !substituted_args.is_empty() {
             self.call_type_args.insert(expr_id, substituted_args);
@@ -2714,7 +2729,7 @@ impl<'a> Analysis<'a> {
         calls.sort_by_key(|call| call.val());
         calls.retain(|&call| {
             let Expr::FunctionCall { func, .. } = *self.expr(call) else { return false };
-            let Some(args) = self.untyped_generic_args.get(&func).cloned() else { return false };
+            let Some(args) = self.untyped_generic_args.get(&func).map(|untyped| untyped.args.clone()) else { return false };
             args.into_iter().any(|arg| self.resolve_expr(arg).is_some())
                 && self.resolve_expr(call).is_some_and(|ty| self.ir.holds_generic_class(&ty))
         });
@@ -2932,44 +2947,26 @@ impl<'a> Analysis<'a> {
         // If we still have no ret_type, there's no meaningful inference to make.
         ret_type.as_ref()?;
         // Inferred return (no `@return` annotation): propagate the type
-        // arguments of the returned expression so callers can re-substitute
+        // arguments every returned expression agrees on so callers can re-substitute
         // class type vars through the call chain. Without this, a function
         // like `function f() return x end` (where `x` is `Schema<string>`)
         // loses the `<string>` binding at the call site because the inferred
         // return type carries only the bare class table, with type args
         // tracked out-of-band in `call_type_args` / `version.type_args`.
-        if ret_index == 0
-            && !has_return_annotations
-            && !synthesized_return_only
-            && !self.call_type_args.contains_key(&expr_id)
-            && !self.func(func_idx).rets.is_empty()
-            && matches!(ret_type, Some(ValueType::Table(Some(_))))
-        {
-            let ret_syms: Vec<SymbolIndex> = self.func(func_idx).rets.clone();
-            for sym_idx in ret_syms {
-                if !matches!(&self.sym(sym_idx).id, SymbolIdentifier::FunctionRet(_, 0)) {
-                    continue;
-                }
-                let Some(src_expr) = self.sym(sym_idx).versions.first().and_then(|v| v.type_source)
-                else {
-                    continue;
-                };
-                let args = self.get_expr_type_args(src_expr);
-                if !args.is_empty() {
-                    self.call_type_args.insert(expr_id, args);
-                    break;
-                }
-            }
-        }
-        // Likewise for the slots of correlated cases (`return pcall(f)`), where every
-        // return with type args there has the same.
-        if synthesized_return_only && !self.call_type_args.contains_key(&expr_id) {
-            let sources: Vec<ExprId> = self.func(func_idx).rets.iter()
-                .map(|&ret| self.sym(ret))
-                .filter(|sym| matches!(sym.id, SymbolIdentifier::FunctionRet(_, slot) if slot == ret_index))
-                .filter_map(|sym| sym.versions.first()?.type_source)
-                .collect();
-            let mut args: Vec<Vec<ValueType>> = sources.into_iter().map(|source| self.get_expr_type_args(source)).collect();
+        // Likewise for the slots of correlated cases (`return pcall(f)`).
+        if !self.call_type_args.contains_key(&expr_id) {
+            let mut args: Vec<Vec<ValueType>> = if let Some(slots) = self.ir.harvested_return_type_args.get(&func_idx) {
+                slots.get(ret_index).cloned().into_iter().collect()
+            } else if !has_return_annotations || synthesized_return_only {
+                let sources: Vec<ExprId> = self.func(func_idx).rets.iter()
+                    .map(|&ret| self.sym(ret))
+                    .filter(|sym| matches!(sym.id, SymbolIdentifier::FunctionRet(_, slot) if slot == ret_index))
+                    .filter_map(|sym| sym.versions.first()?.type_source)
+                    .collect();
+                sources.into_iter().map(|source| self.get_expr_type_args(source)).collect()
+            } else {
+                Vec::new()
+            };
             args.retain(|args| !args.is_empty());
             args.dedup();
             if let [args] = args.as_slice() {
@@ -3589,7 +3586,8 @@ impl<'a> Analysis<'a> {
                 .filter(|o| {
                     let off = ovl_self_off(o);
                     let non_self_params = &o.params[off..];
-                    let required = non_self_params.iter().filter(|p| !p.optional).count();
+                    // Up to the last required one, which an optional one may precede.
+                    let required = non_self_params.iter().rposition(|p| !p.optional).map_or(0, |last| last + 1);
                     let total = non_self_params.len();
                     n_args >= required && (o.is_vararg || n_args <= total)
                 })
@@ -4961,7 +4959,7 @@ impl<'a> Analysis<'a> {
                     if let Some(cached) = self.field_type_args_cache.get(&(table_idx, field.clone())) {
                         return cached.clone();
                     }
-                    let raw_ann = self.table(table_idx).fields.get(&field).map(|fi| fi.annotation_type_raw.clone());
+                    let raw_ann = self.get_field(table_idx, &field).map(|fi| fi.annotation_type_raw.clone());
                     if let Some(raw_ann) = raw_ann {
                         if let Some(type_arg_anns) = raw_ann.as_ref().and_then(|r| self.ir.class_type_arg_anns(r, self.annotation_names_ext_first)) {
                             // The params of the receiver's class and its ancestors, one
@@ -4997,11 +4995,16 @@ impl<'a> Analysis<'a> {
                         // generic bound from a builder-built argument resolves from the
                         // base class to the precise built subtype only late), so caching
                         // an early value poisons every later read. Re-read each time.
-                        if let Some(args) = self.table(table_idx).fields.get(&field)
+                        if let Some(args) = self.get_field(table_idx, &field)
                             .and_then(|fi| self.ir.written_type_args(fi, &self.call_type_args))
                         {
                             return args.clone();
                         }
+                    }
+                    // A field other files write, as their analyses give its type.
+                    if let Some(args) = self.ir.harvested_field_type_args(table_idx, &field) {
+                        self.field_type_args_cache.insert((table_idx, field), args.clone());
+                        return args;
                     }
                     // Deferred constructor self-field: the coarse cross-file scan
                     // typed this field `any` (its RHS is an unresolvable chained/

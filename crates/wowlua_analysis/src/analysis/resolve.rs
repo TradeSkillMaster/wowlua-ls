@@ -5244,9 +5244,22 @@ impl<'a> Analysis<'a> {
     /// (`Ir::slot_others`), when this file writes it (`extras`).
     fn ensure_slot_others(&mut self, primary: ExprId, extras: &[ExprId]) {
         if !self.ir.slot_others.contains_key(&primary) && extras.iter().any(|e| !e.is_external()) {
-            let others = self.ir.slot_field_other_writes(primary).map(|ty| self.ir.push_expr(Expr::Literal(ty)));
+            let others = self.ir.slot_field_other_writes(primary).map(|ty| {
+                let args = if self.ir.holds_generic_class(&ty) { self.ir.slot_field_other_type_args(primary) } else { None };
+                self.push_others_write(ty, args)
+            });
             self.ir.slot_others.insert(primary, others);
         }
+    }
+
+    /// The write standing for what other files write a field: a value of the type `ty`,
+    /// with the type args of its class where they're known.
+    fn push_others_write(&mut self, ty: ValueType, type_args: Option<Vec<ValueType>>) -> ExprId {
+        let write = self.ir.push_expr(Expr::Literal(ty));
+        if let Some(args) = type_args {
+            self.call_type_args.insert(write, args);
+        }
+        write
     }
 
     /// Have this file's copies of the workspace `@class` fields it writes that other
@@ -5372,7 +5385,14 @@ impl<'a> Analysis<'a> {
             fi.annotation = None;
             fi.annotation_type_raw = None;
             let key = fi.expr;
-            let others = others.map(|ty| self.ir.push_expr(Expr::Literal(ty)));
+            let others = others.map(|ty| {
+                let args = if self.ir.holds_generic_class(&ty) {
+                    crate::analysis::deferred::resolve_deferred_class_field_other_type_args(&ext, &class, &field, &path)
+                } else {
+                    None
+                };
+                self.push_others_write(ty, args)
+            });
             self.ir.class_slots.insert(key, others);
             // Written on more than one of the file's copies of the class, each reads the
             // writes on all of them, as the harvest takes the file's writes.
@@ -5640,7 +5660,8 @@ impl<'a> Analysis<'a> {
             return;
         }
         let Some(ValueType::Table(Some(receiver))) = self.resolve_expr(table) else { return };
-        if self.table(receiver).fields.get(field).is_some_and(|fi| fi.annotation_type_raw.is_some()) {
+        // One this file writes, the query side reads the writes of itself.
+        if self.get_field(receiver, field).is_none_or(|fi| fi.annotation_type_raw.is_some() || !fi.written_in_file()) {
             self.get_expr_type_args(expr_id);
         }
     }
