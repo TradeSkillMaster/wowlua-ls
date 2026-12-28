@@ -44,6 +44,11 @@ pub fn trimmed_node_end(node: SyntaxNode<'_>) -> u32 {
     u32::from(node_range.end())
 }
 
+/// The range of `node`, up to its [`trimmed_node_end`].
+fn trimmed_range(node: SyntaxNode<'_>) -> (u32, u32) {
+    (u32::from(node.text_range().start()), trimmed_node_end(node))
+}
+
 
 /// Tracks an if/elseif/else chain where all branches may assign to a variable.
 struct PendingBranchMerge {
@@ -1957,7 +1962,7 @@ impl<'a> Analysis<'a> {
                 && matches!(self.ir.expr(expr_id), Expr::FunctionCall { .. }) {
                     *cached_multi_ret_call = Some(expr_id);
                 }
-            self.record_field_element_write(ident, scope_idx, expr_id);
+            self.record_field_element_write(&ctx, &target, expr, expr_id);
         }
         self.record_indexed_write_sites(ident, names, scope_idx);
     }
@@ -1965,16 +1970,76 @@ impl<'a> Analysis<'a> {
     /// Record `a.b[key] = value` as an element write into the table `a.b` holds,
     /// found when the fixpoint starts (`Ir::deferred_element_writes`): a list or
     /// map built in a field (`self.items[#self.items + 1] = v`).
-    fn record_field_element_write(&mut self, ident: Identifier<'a>, scope_idx: ScopeIndex, value: ExprId) {
-        let node = ident.syntax();
-        if node.kind() != SyntaxKind::BracketAccess {
-            return;
+    fn record_field_element_write(
+        &mut self,
+        ctx: &AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        expr: &Expression<'a>,
+        value: ExprId,
+    ) {
+        let node = target.ident.syntax();
+        if node.kind() == SyntaxKind::BracketAccess
+            && let Some(key) = self.target_key(node)
+            && let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, ctx.scope_idx))
+        {
+            self.ir.deferred_element_writes.push((table, key, value));
         }
-        let Some(key) = self.target_key(node) else { return };
-        let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, scope_idx)) else {
-            return;
+        self.record_named_element_write(ctx, target, expr, value);
+    }
+
+    /// Record the write `t.name = value` or `t[key] = value`, an element write where `t`
+    /// is a map or list, reading `t` anew.
+    fn record_named_element_write(
+        &mut self,
+        ctx: &AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        expr: &Expression<'a>,
+        value: ExprId,
+    ) {
+        let node = target.ident.syntax();
+        let (key, key_range) = match node.kind() {
+            SyntaxKind::BracketAccess => {
+                let (Some(key), Some(key_node)) = (self.target_key(node), node.children().nth(1)) else { return };
+                (key, trimmed_range(key_node))
+            }
+            SyntaxKind::DotAccess => {
+                let Some(name) = node.children_with_tokens()
+                    .filter_map(|c| c.into_token())
+                    .filter(|t| t.kind() == SyntaxKind::Name)
+                    .last()
+                else {
+                    return;
+                };
+                let key = self.ir.push_expr(Expr::Literal(ValueType::String(Some(name.text().to_string()))));
+                (key, (u32::from(name.text_range().start()), u32::from(name.text_range().end())))
+            }
+            _ => return,
         };
-        self.ir.deferred_element_writes.push((table, key, value));
+        if let Some(table) = node.children().next().and_then(|base| self.field_chain_expr(base, ctx.scope_idx)) {
+            self.record_element_write_site(ctx, target, expr, (table, key, value), key_range);
+        }
+    }
+
+    /// Record the write of `expr` (lowered as `value`) to `target`, the element of `table`
+    /// under `key`.
+    fn record_element_write_site(
+        &mut self,
+        ctx: &AssignCtx<'a, '_>,
+        target: &AssignTarget<'a, '_>,
+        expr: &Expression<'a>,
+        (table, key, value): (ExprId, ExprId, ExprId),
+        key_range: (u32, u32),
+    ) {
+        let Some(base) = target.ident.syntax().children().next() else { return };
+        self.ir.element_write_sites.push(ElementWriteSite {
+            table,
+            key,
+            value,
+            value_annotated: Self::write_is_annotated(ctx, target),
+            table_range: trimmed_range(base),
+            key_range,
+            value_range: trimmed_range(expr.syntax()),
+        });
     }
 
     /// The key of the bracket access `node` in a write's target, which was lowered with
@@ -2399,6 +2464,9 @@ impl<'a> Analysis<'a> {
         let inline_annotation_text = if inline_annotation.is_some() { inline_annotation_text } else { None };
         let declared = inline_annotation.clone().or(declared_class);
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
+        if names.len() > 2 {
+            self.record_named_element_write(&ctx, &target, expr, expr_id);
+        }
         if let Some(table_idx) = self.ir.find_write_receiver_table(root_name, scope_idx) {
           if names.len() > 2 {
             // Deep chain (e.g. ns.sub.field = expr): try to
@@ -2749,6 +2817,7 @@ impl<'a> Analysis<'a> {
         } else if names.len() == 2 {
             // Table not found during Phase 1 (e.g. type comes from
             // function return) — defer to post-fixpoint resolution.
+            self.record_named_element_write(&ctx, &target, expr, expr_id);
             let r = ident.syntax().text_range();
             let expr_r = expr.syntax().text_range();
             let receiver_version = self.deferred_receiver_version(root_name, scope_idx);
@@ -2900,11 +2969,13 @@ impl<'a> Analysis<'a> {
                 }
             // Record bracket table site for need-check-nil on
             // single-name bases (e.g. `tbl[k] = v` where tbl is nullable).
+            let mut root_ref = None;
             if let Some(sym_idx) = self.get_symbol(&SymbolIdentifier::Name(root_name.clone()), scope_idx)
                 && let Some(base_node) = ident.syntax().children().next()
             {
                 let r = base_node.text_range();
                 let sym_ref = self.ir.push_expr(Expr::SymbolRef(sym_idx, self.ir.version_for_scope(sym_idx, scope_idx)));
+                root_ref = Some(sym_ref);
                 let dummy_key = self.ir.push_expr(Expr::Unknown);
                 let bracket_expr = self.ir.push_expr(Expr::BracketIndex { table: sym_ref, key: dummy_key, literal_key: None });
                 self.ir.bracket_table_sites.push((bracket_expr, sym_ref, u32::from(r.start()), u32::from(r.end())));
@@ -2931,6 +3002,9 @@ impl<'a> Analysis<'a> {
                     && let Some(key_node) = children.next()
                     && let Some(key_expr) = Expression::cast(key_node) {
                         let key_id = self.lower_expression(&key_expr, scope_idx);
+                        if let Some(table) = root_ref {
+                            self.record_element_write_site(&ctx, &target, expr, (table, key_id, expr_id), trimmed_range(key_node));
+                        }
                         if let Some(table_idx) = self.ir.find_table_for_symbol(root_name, scope_idx)
                             && !table_idx.is_external() {
                                 self.ir.bracket_key_fields
@@ -2952,7 +3026,7 @@ impl<'a> Analysis<'a> {
                     }
                 // An element of an element (`name[a][b] = value`).
                 if !base_is_root_name {
-                    self.record_field_element_write(ident, scope_idx, expr_id);
+                    self.record_field_element_write(&ctx, &target, expr, expr_id);
                 }
             }
         }

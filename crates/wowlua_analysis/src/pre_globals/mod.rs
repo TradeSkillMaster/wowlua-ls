@@ -5468,6 +5468,7 @@ impl PreResolvedGlobals {
                         let table_idx = TableIndex(EXT_BASE + ctx.tables.len());
                         ctx.tables.push(TableInfo {
                             key_type: key_vt,
+                            value_type_annotated: val_vt.is_some(),
                             value_type: val_vt,
                             is_explicit_map: true,
                             ..Default::default()
@@ -5484,6 +5485,7 @@ impl PreResolvedGlobals {
                 ctx.tables.push(TableInfo {
                     key_type: Some(ValueType::Number),
                     value_type: Some(elem_vt),
+                    value_type_annotated: true,
                     ..Default::default()
                 });
                 return Some(ValueType::Table(Some(table_idx)));

@@ -187,7 +187,7 @@ impl Ir {
     /// The table `value` builds when it's an empty one written straight into another
     /// table (`t[k] = {}`, `t[k] = t[k] or {}`): what fills it does so through reads of
     /// the element, not all of which its fields come from.
-    fn empty_record(&self, mut value: ExprId) -> Option<TableIndex> {
+    pub fn empty_record(&self, mut value: ExprId) -> Option<TableIndex> {
         while let Expr::Grouped(inner) | Expr::BinaryOp { op: Operator::Or, rhs: inner, .. } = self.expr(value) {
             value = *inner;
         }

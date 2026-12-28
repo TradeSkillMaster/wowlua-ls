@@ -12,6 +12,7 @@ mod doc_field_no_class;
 mod doc_func_no_function;
 mod duplicate_index;
 mod duplicate_set_field;
+mod element_type_mismatch;
 mod field_type_mismatch;
 mod function_annotation_checks;
 mod generic_constraint_mismatch;
@@ -375,6 +376,7 @@ pub fn run_all(analysis: &AnalysisResult, tree: &SyntaxTree) -> Vec<WowDiagnosti
         let inject_passes: &[&dyn DiagnosticPass] = &[
             &return_mismatch::ReturnMismatch,
             &field_type_mismatch::FieldTypeMismatch,
+            &element_type_mismatch::ElementTypeMismatch,
             &assign_type_mismatch::AssignTypeMismatch,
             &type_mismatch::TypeMismatch,
             &inject_field::InjectField,

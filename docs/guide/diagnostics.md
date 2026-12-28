@@ -96,6 +96,14 @@ function greet(name) end
 greet(42) -- type-mismatch: expected string, got number
 ```
 
+A `table<K, V>` whose keys can't be numbers doesn't fit a list parameter, so `table.insert`, `table.sort` and `ipairs` report one:
+
+```lua
+---@type table<string, string>
+local byName = {}
+table.insert(byName, "foo") -- type-mismatch: expected string[], got table<string, string>
+```
+
 A function with `@overload`s is checked against the signature the call matches. A call that matches none is checked against the one with the fewest mismatched arguments, so an argument only another signature rejects isn't reported.
 
 A string or number written in the call is checked by its value against a literal type, so `"x"` doesn't satisfy `"A"|"B"|"C"` and `4` doesn't satisfy `1|2|3`. A `string` or `number` variable is accepted, since it may hold any member. The same goes for a returned value against `@return` (`return-mismatch`, `grouped-return-mismatch`), a field write or table constructor field against `@field` (`field-type-mismatch`), and a reassignment against `@type` (`assign-type-mismatch`). A literal argument also picks between overloads: `pick(2)` matches `fun(button: 2)` rather than `fun(button: 1)`.
@@ -124,6 +132,18 @@ Assignment to a field doesn't match its `@field` type:
 ---@type Config
 local cfg = {}
 cfg.name = 42 -- field-type-mismatch
+```
+
+Also reported for a key or value written into a table that doesn't fit its declared `table<K, V>` or `T[]` type:
+
+```lua
+---@type string[]
+local names = {}
+names[#names + 1] = 42 -- field-type-mismatch: expected string, got number
+
+---@type table<string, number>
+local counts = {}
+counts[1] = 5 -- field-type-mismatch: expected string for the key, got number
 ```
 
 ### `assign-type-mismatch` <Badge type="warning" text="Warning" />

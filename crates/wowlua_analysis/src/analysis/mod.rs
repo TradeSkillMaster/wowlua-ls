@@ -897,6 +897,10 @@ pub struct Ir {
     /// `bracket_expr_id` is used for and-guard suppression lookup;
     /// `table_expr_id` resolves the base type to check for nil.
     pub bracket_table_sites: Vec<(ExprId, ExprId, u32, u32)>,
+    /// The writes `t[k] = v` and, where `t` is no plain variable or its table isn't known
+    /// at build time, `t.k = v`, which write an element if `t` is a map or list. Other
+    /// `t.k = v` are only `field_assignments`.
+    pub element_write_sites: Vec<ElementWriteSite>,
     /// Binary-op sites for `invalid-op` and `redundant-or`/`redundant-and` diagnostics.
     /// Covers arithmetic, concatenation, comparison (ordered and equality), and
     /// logical ops. Equality (`==`/`~=`) has no built-in consumer — it is recorded
@@ -5930,6 +5934,7 @@ impl<'a> Analysis<'a> {
                 pending_enum_classes: HashMap::default(),
                 bracket_index_sites: Vec::new(),
                 bracket_table_sites: Vec::new(),
+                element_write_sites: Vec::new(),
                 binary_op_sites: Vec::new(),
                 condition_sites: Vec::new(),
                 unary_op_sites: Vec::new(),

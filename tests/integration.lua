@@ -800,11 +800,11 @@ local _dowClone = _dow:Clone()
 -- inferred element type.
 
 -- Annotated list: annotation is authoritative, bracket assignments don't override
--- (no type-mismatch diagnostic for bracket index assignments yet)
 ---@type number[]
 local annotNumArr = {}
 annotNumArr[1] = nil
 annotNumArr[2] = ""
+--               ^ diag: field-type-mismatch
 local annotNumArrVal = annotNumArr[1]
 --    ^ hover: (local) annotNumArrVal: number  def: local
 

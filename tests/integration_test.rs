@@ -1201,6 +1201,24 @@ fn keyed_element_inference() {
 }
 
 #[test]
+fn declared_element_writes() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-element-writes.lua",
+        with_stubs: true,
+        scan_dir: None,
+    });
+}
+
+#[test]
+fn declared_element_writes_crossfile() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-element-writes-crossfile/use.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/declared-element-writes-crossfile"),
+    });
+}
+
+#[test]
 fn keyed_element_checks() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/keyed-element-checks/checks.lua",

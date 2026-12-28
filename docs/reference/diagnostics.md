@@ -17,7 +17,7 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 | `discard-returns` | Ignoring `@nodiscard` return values |
 | `type-mismatch` | Argument type vs `@param` mismatch (including generic type arguments, e.g. `Container<number>` vs `Container<boolean>`, and literal unions, e.g. `"x"` against `"A"\|"B"\|"C"` or `4` against `1\|2\|3`) |
 | `return-mismatch` | Return type vs `@return` mismatch |
-| `field-type-mismatch` | Field assignment vs `@field` type mismatch |
+| `field-type-mismatch` | Field assignment vs `@field` type mismatch, or a key or value written into a table vs its `table<K, V>` or `T[]` type |
 | `assign-type-mismatch` | Reassignment vs `@type` mismatch |
 | `generic-constraint-mismatch` | Generic argument doesn't satisfy a class, alias, or `keyof` constraint |
 | `param-constraint-mismatch` | Method called when the receiver's `@requires` type-param constraint isn't satisfied |

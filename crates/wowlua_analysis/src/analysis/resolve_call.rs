@@ -1403,6 +1403,7 @@ impl<'a> Analysis<'a> {
             // `array_bound_generics` note in `resolve_function_call`.)
             let array_bound_param = matches!(&expected_type,
                 Some(ValueType::TypeVariable(n)) if array_bound_generics.contains(n));
+            let list_of_generic = expected_type.as_ref().filter(|t| self.array_type_var(t, func_idx).is_some()).cloned();
             // Apply generic substitutions and filter out unresolved type variables.
             // Exclude generics bound from THIS argument — checking an argument
             // against a type derived from itself is circular and produces false
@@ -1445,6 +1446,11 @@ impl<'a> Analysis<'a> {
             // its element type from the stored values, so checking it against `T[]`
             // would check the list against one of its own values.
             let expected_type = expected_type.filter(|_| !self.call_stores_into(*arg_expr_id));
+            // `T` binds to what the argument holds, so only its keys can mismatch a `T[]`.
+            let expected_type = expected_type.or_else(|| {
+                let list = list_of_generic.filter(|_| ambiguous_overload_ret_type.is_none())?;
+                self.list_expected_of_map(*arg_expr_id, &list, func_idx)
+            });
             // A handler method's parameter typed by the payload of an event it handles
             // declares no type a direct call (`self:OnUpdate(nil, "player")`) must match.
             let expected_type = expected_type.filter(|_| !self.event_payload_param(func_idx, i + self_offset));
@@ -3921,6 +3927,23 @@ impl<'a> Analysis<'a> {
         }
         let Some(ValueType::TypeVariable(name)) = &t.value_type else { return None };
         self.func(func_idx).generics.iter().any(|(n, _)| n == name).then(|| name.clone())
+    }
+
+    /// The `V[]` that `list`, a `T[]` parameter type of `func_idx`, expects of `arg`, when
+    /// `arg` is declared a `table<K, V>` no number is a key of.
+    fn list_expected_of_map(&mut self, arg: ExprId, list: &ValueType, func_idx: FunctionIndex) -> Option<ValueType> {
+        let var = self.array_type_var(list, func_idx)?;
+        let ValueType::Table(Some(idx)) = self.resolve_expr(arg)?.into_strip_opaque().strip_nil() else { return None };
+        let t = self.table(idx);
+        if !t.value_type_annotated || t.class_name.is_some() {
+            return None;
+        }
+        let (key, value) = (t.key_type.as_ref()?, t.value_type.clone()?);
+        if key.contains_type_variable() || self.ir.key_kinds(key).meets(KeyKinds::LIST.and(KeyKinds::NUMBER)) {
+            return None;
+        }
+        Some(self.substitute_generics_deep(list, &HashMap::from_iter([(var, value)])))
+            .filter(|ty| !self.type_contains_type_variable_deep(ty))
     }
 
     /// Propagate a matched overload's `fun()` callback parameter types (and event
@@ -6507,9 +6530,9 @@ impl<'a> Analysis<'a> {
                 extract_all_table_indices_from_type(vt, &mut class_indices);
             }
             if class_indices.is_empty() { continue; }
-            // For same-file tables we check value_type_annotated, but for
-            // external (cross-file) tables that flag is not propagated.
-            // Instead, verify the class has a name (was declared via @class).
+            // For same-file tables we check value_type_annotated, but the stub blob
+            // doesn't hold that flag for external tables. Instead, verify the class
+            // has a name (was declared via @class).
             if !table_idx.is_external() && !self.table(table_idx).value_type_annotated {
                 continue;
             }

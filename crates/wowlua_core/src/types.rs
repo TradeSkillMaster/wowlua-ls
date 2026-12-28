@@ -2093,6 +2093,19 @@ pub struct FieldAssignment {
     pub is_method_def: bool,
 }
 
+/// A write of an element, `t[k] = v` or `t.k = v`: its operands and their source ranges.
+/// `value_annotated` when the author typed the write (`t[k] = v ---@type T`).
+#[derive(Debug, Clone)]
+pub struct ElementWriteSite {
+    pub table: ExprId,
+    pub key: ExprId,
+    pub value: ExprId,
+    pub value_annotated: bool,
+    pub table_range: (u32, u32),
+    pub key_range: (u32, u32),
+    pub value_range: (u32, u32),
+}
+
 /// A write to a field of a table field (`self.header.cells = expr`, exactly three
 /// names). The cross-file `@class` field harvest carries these as the shape injected
 /// onto the class field's value, so a reader in another file sees them. Only the
