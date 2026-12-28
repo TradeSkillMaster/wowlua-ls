@@ -417,13 +417,8 @@ impl AnalysisResult {
                         has_unresolvable = true;
                     }
                 }
-                // If the primary was a nil placeholder (skipped) and
-                // any reassignment couldn't be resolved, the field
-                // could hold any type — widen to Any.
-                if has_unresolvable && skip_primary
-                    && !types.contains(&ValueType::Any)
-                {
-                    types.push(ValueType::Any);
+                if has_unresolvable {
+                    crate::analysis::widen_unknown_beside_reset(&mut types, 0, skip_primary);
                 }
                 if types.is_empty() {
                     ("?".to_string(), None, false)

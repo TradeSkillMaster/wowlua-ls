@@ -4713,10 +4713,8 @@ end
     }
     assert_eq!(apply_harvested_class_fields(&mut scan.classes, &harvested), harvested.len());
     let mut pg = crate::pre_globals::PreResolvedGlobals::build_stub_blob(&scan.globals, &scan.classes, &scan.aliases);
-    assert_eq!(
-        pg.strip_untyped_fields_shadowing_typed_ancestors(),
-        vec![("PreviewSizeMixin".to_string(), "size".to_string())],
-    );
+    // The build already dropped `PreviewSizeMixin.size`, which its parent declares.
+    assert_eq!(pg.strip_untyped_fields_shadowing_typed_ancestors(), vec![]);
     assert_eq!(
         pg.adopt_declared_fields_over_untyped_parents(),
         vec![("PreviewSystemTemplate".to_string(), "canInterpolate".to_string())],

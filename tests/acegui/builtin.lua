@@ -69,3 +69,10 @@ for _, item in pullout:IterateItems() do
 end
 pullout:Close()
 pullout:Clear()
+
+-- A layout sizes a child by these, which the code adding it sets.
+scroll.width = "fill"
+scroll.height = "fill"
+group.width = nil
+print(scroll.width)
+--           ^ hover: (field) width: string | number | nil

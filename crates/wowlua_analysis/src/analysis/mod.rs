@@ -1356,6 +1356,19 @@ pub fn field_union_exprs(primary: ExprId, extras: &[ExprId], nil_primary: bool) 
     (exprs, skip_primary)
 }
 
+/// Widens the types a field's writes give it (`types[from..]`) where one of them
+/// didn't resolve and all the field is known to hold is a reset: the `nil`
+/// initializer skipped for its reassignments (`skip_primary`), or the `nil` of the
+/// writes that did resolve (`self.x = v` in one method, `self.x = nil` in another).
+/// The field could hold any type.
+pub fn widen_unknown_beside_reset(types: &mut Vec<ValueType>, from: usize, skip_primary: bool) {
+    let written = &types[from..];
+    let only_reset = !written.is_empty() && written.iter().all(|vt| matches!(vt, ValueType::Nil));
+    if (skip_primary || only_reset) && !types.contains(&ValueType::Any) {
+        types.push(ValueType::Any);
+    }
+}
+
 /// Extract all `TableIndex` values reachable from a `ValueType`.
 /// Handles both a plain `Table(Some(idx))` and a `Union` of tables.
 /// Returns an empty vec for any other type.
@@ -4042,6 +4055,27 @@ impl Ir {
             && table.parent_classes.iter().any(|&p| self.get_field(p, field_name).is_some_and(|pf| pf.expr == fi.expr))
     }
 
+    /// Whether writing `value` to `field_name` through the class table `table_idx` is a
+    /// write of a field a parent class declares (`@field`), which gives the class no
+    /// field of its own, typed by the value. So it is where the declared type says all
+    /// there is of a value (`ValueType::is_plain_value`); a subclass's table or function
+    /// may be more than the parent declares (`self.frame = CreateFrame("Button")` for a
+    /// `Frame`), and gives the class its own field. A later value of a list (`a.x, a.y =
+    /// f()`) never does on another file's class.
+    pub fn writes_inherited_field(&self, table_idx: TableIndex, field_name: &str, value: ExprId) -> bool {
+        if self.table(table_idx).fields.contains_key(field_name)
+            || self.overlay_fields.get(&table_idx).is_some_and(|fields| fields.contains_key(field_name))
+        {
+            return false;
+        }
+        let Some(field) = self.get_field(table_idx, field_name).filter(|f| !f.scan_inferred()) else { return false };
+        let Some(declared) = &field.annotation else { return false };
+        declared.is_plain_value(&|idx| self.table(idx).enum_kind)
+            || *declared != ValueType::Any
+                && table_idx.is_external()
+                && matches!(self.expr(value), Expr::FunctionCall { ret_index: 1.., .. } | Expr::VarArgs(1.., _))
+    }
+
     /// Collapse a field-type union by dropping any table member whose field set
     /// is subsumed by another table member's. A field assigned `ns.Mod = Mod`
     /// gets two table values for the same logical table: the coarse cross-file
@@ -5551,9 +5585,10 @@ pub struct Analysis<'a> {
     /// (`M.title.text = v`) — which `split_shared_instance_fields` gives each
     /// object its own view of.
     pub overlay_object_writes: Vec<OverlayObjectWrite>,
-    /// Scan placeholder reads that waited on a local a write of the field reads,
-    /// untyped yet (`Analysis::wait_on_local_write`): what is resolved through one
-    /// stays pending and uncached, to take the local's type once it is typed.
+    /// Field reads that waited on a write not typed yet: a scan placeholder's on a
+    /// local the write reads (`Analysis::wait_on_local_write`), another's where the
+    /// writes typed so far only reset the field. What is resolved through one stays
+    /// pending and uncached, to take the write's type once it is typed.
     pub placeholder_waits: usize,
     /// `@narrows-arg` mixins applied to field targets (`Mixin(self.Child, M)`);
     /// resolved after the fixpoint by `resolve_deferred_field_mixins`.
@@ -5686,9 +5721,13 @@ pub struct Analysis<'a> {
     /// callee and arguments have resolved.
     call_element_write_memo: HashMap<(ExprId, usize), Vec<ExprId>>,
     /// Set once the fixpoint has nothing left to try: reads that waited on
-    /// element types that never resolved then take what they can
-    /// (`Ir::unknown_element_tables`, a table's named fields).
+    /// element types or field writes that never resolved then take what they can
+    /// (`Ir::unknown_element_tables`, a table's named fields, a field's resets).
     elements_settled: bool,
+    /// Whether, since the expression cache was last cleared, a field read gave
+    /// nothing because the writes typed so far only reset the field
+    /// (`resolve_field_of`).
+    reset_read_waited: bool,
     /// The keys and values of element writes that read the table they write into
     /// (`t[a] = t[b]`, `for _, v in ipairs(t) do t[v] = true end`), by that table.
     own_elements: HashSet<(TableIndex, ExprId)>,
@@ -6125,6 +6164,7 @@ impl<'a> Analysis<'a> {
             table_fill_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),
             elements_settled: false,
+            reset_read_waited: false,
             own_elements: HashSet::default(),
             binding_awaits_elements: false,
             variadic_waiting_calls: HashSet::default(),

@@ -949,46 +949,63 @@ pub fn resolve_inheritance(class_decls: &[ClassDecl], ctx: &mut FnBuildCtx) {
     }
 }
 
-/// Drop the constructor entries the class scan could only type `any`
-/// (`ClassDecl::untyped_ctor_entries`) that an ancestor declares a type for: the
-/// entry is only there so the field exists in other files, and would shadow the
-/// declaration. The nearer ancestors' own untyped fields are passed over, so the
-/// outcome doesn't depend on which classes were dropped from first. A field one of
-/// the class's own declarations declares is kept, and so is an entry overriding a
-/// function an ancestor declares (`OnClick = OnClick` implements it) or one typed
-/// by the ancestor's type parameters. Runs once inheritance is linked.
-pub fn drop_untyped_ctor_entries_typed_by_ancestors(
+/// Drop the fields the scan registered on a class that an ancestor declares a type
+/// for: the constructor entries it could only type `any`
+/// (`ClassDecl::untyped_ctor_entries`), and those it registered for writes (`self.x =
+/// v`; `FieldInfo::scan_inferred`) that are writes of the ancestor's field, as the
+/// writing file takes them (`Ir::writes_inherited_field`). Either is only there so the
+/// field exists in other files, and would shadow the declaration. The nearer
+/// ancestors' own untyped fields are passed over, so the outcome doesn't depend on
+/// which classes were dropped from first. A field one of the class's own declarations
+/// declares is kept, and so is an entry overriding a function an ancestor declares
+/// (`OnClick = OnClick` implements it) or one typed by the ancestor's type parameters.
+/// Runs once inheritance is linked, and again once the passes after that have
+/// registered the fields they do. `stub_declared_fields` are the built-in classes'
+/// declared fields, for a workspace build.
+pub fn drop_scanned_fields_typed_by_ancestors(
     class_decls: &[ClassDecl],
     classes: &HashMap<String, TableIndex>,
     tables: &mut LayeredVec<TableInfo>,
     declared_class_fields: &HashMap<String, HashSet<String>>,
+    stub_declared_fields: Option<&HashMap<String, HashSet<String>>>,
     field_locations: &mut SharedMap<TableIndex, HashMap<String, ExternalLocation>>,
 ) {
-    let declares = |class: Option<&String>, name: &str| class
-        .and_then(|class| declared_class_fields.get(class))
-        .is_some_and(|declared| declared.contains(name));
+    let declares = |class: Option<&String>, name: &str| class.is_some_and(|class| {
+        std::iter::once(declared_class_fields).chain(stub_declared_fields)
+            .any(|fields| fields.get(class).is_some_and(|declared| declared.contains(name)))
+    });
     for class in class_decls {
-        if class.untyped_ctor_entries.is_empty() { continue; }
         let Some(&table_idx) = classes.get(&class.name) else { continue };
         let table = &tables[table_idx.ext_offset()];
-        let dropped: Vec<String> = class.untyped_ctor_entries.iter()
-            .filter(|&name| {
+        if table.parent_classes.is_empty() { continue; }
+        let untyped_entries = class.untyped_ctor_entries.iter()
+            .filter(|&name| table.fields.get(name).is_some_and(|fi| matches!(fi.annotation, Some(ValueType::Any))));
+        let inferred = table.fields.iter().filter(|(_, fi)| fi.scan_inferred()).map(|(name, _)| name);
+        let dropped: HashSet<String> = untyped_entries.map(|name| (name, false))
+            .chain(inferred.map(|name| (name, true)))
+            .filter(|&(name, inferred)| {
                 !declares(Some(&class.name), name)
-                    && table.fields.get(name).is_some_and(|fi| matches!(fi.annotation, Some(ValueType::Any)))
                     && table.parent_classes.iter().find_map(|&parent| {
                         let parent = &tables[parent.ext_offset()];
                         let fi = parent.fields.get(name)?;
+                        let declared = declares(parent.class_name.as_ref(), name);
+                        // A write yields to a declaration only, past the ancestors'
+                        // own writes.
+                        if inferred && !declared {
+                            return if fi.scan_inferred() { None } else { Some(false) };
+                        }
                         let generic = fi.annotation_type_raw.as_ref()
                             .is_some_and(|raw| annotation_type_references_type_params(raw, &parent.class_type_params));
                         match fi.annotation.as_ref().map(ValueType::strip_nil) {
                             _ if generic => Some(false),
-                            Some(ValueType::Any | ValueType::Table(None)) if !declares(parent.class_name.as_ref(), name) => None,
+                            Some(declared) if inferred => Some(declared.is_plain_value(&|idx| tables[idx.ext_offset()].enum_kind)),
+                            Some(ValueType::Any | ValueType::Table(None)) if !declared => None,
                             Some(ValueType::Function(_) | ValueType::FunctionSig(_)) | None => Some(false),
                             Some(_) => Some(true),
                         }
                     }) == Some(true)
             })
-            .cloned()
+            .map(|(name, _)| name.clone())
             .collect();
         for name in dropped {
             tables[table_idx.ext_offset()].fields.remove(&name);

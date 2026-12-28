@@ -591,6 +591,7 @@ fn resolve_field_type_of(
                 // Its own `visited`: what choosing the writes resolves, the loop
                 // below resolves again.
                 let (all_exprs, skip_primary) = ir.slot_union_exprs(primary, &extras, nil_primary, |e| resolve_expr_type_impl(ir, resolved_expr_cache, e, &mut visited.clone(), depth + 1));
+                let written_from = field_types.len();
                 let mut has_unresolvable = false;
                 for eid in all_exprs {
                     if let Some(vt) = resolve_expr_type_impl(ir, resolved_expr_cache, eid, visited, depth + 1) {
@@ -601,13 +602,8 @@ fn resolve_field_type_of(
                         has_unresolvable = true;
                     }
                 }
-                // If the primary was a nil placeholder (skipped) and
-                // any reassignment couldn't be resolved, the field
-                // could hold any type — widen to Any.
-                if has_unresolvable && skip_primary
-                    && !field_types.contains(&ValueType::Any)
-                {
-                    field_types.push(ValueType::Any);
+                if has_unresolvable {
+                    crate::analysis::widen_unknown_beside_reset(&mut field_types, written_from, skip_primary);
                 }
             }
             // If own field resolved only to Table(None) placeholders and the

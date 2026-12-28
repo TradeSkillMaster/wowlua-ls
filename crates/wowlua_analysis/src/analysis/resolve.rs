@@ -443,28 +443,37 @@ impl<'a> Analysis<'a> {
                     new_resolution = true;
                 }
                 if !new_resolution {
-                    // Last, reads waiting on element types that never resolved
-                    // settle; only those still pending need another pass.
-                    if !self.elements_settled && (!pending.is_empty() || self.has_untyped_elements()) {
+                    // Last, reads waiting on element types or field writes that
+                    // never resolved settle; only those still pending need another
+                    // pass.
+                    if !self.elements_settled
+                        && (!pending.is_empty() || self.has_untyped_elements() || self.reset_read_waited)
+                    {
                         self.elements_settled = true;
                         // Before the reads waiting on them are tried again.
                         self.infer_bracket_field_types();
-                        continue;
+                        // What was resolved without the value of a waiting field read
+                        // is cached without it: everything is resolved again.
+                        if !self.reset_read_waited {
+                            continue;
+                        }
+                    } else {
+                        // Then the parameters nothing typed that a returned call's
+                        // generic binds become generics of their function — only once
+                        // backward inference has had every chance to type them.
+                        let stale = self.infer_returned_generic_params(declared_functions);
+                        if stale.is_empty() {
+                            break;
+                        }
+                        pending.splice(0..0, stale);
                     }
-                    // Then the parameters nothing typed that a returned call's
-                    // generic binds become generics of their function — only once
-                    // backward inference has had every chance to type them.
-                    let stale = self.infer_returned_generic_params(declared_functions);
-                    if stale.is_empty() {
-                        break;
-                    }
-                    pending.splice(0..0, stale);
                 }
                 // Clear expression cache so dependent expressions (e.g. field access
                 // on re-resolved params) get re-evaluated in the next fixpoint iteration.
                 // Builder chain call results are preserved via `builder_call_memo` so
                 // re-resolution doesn't duplicate the built tables.
                 self.resolved_expr_cache.fill(None);
+                self.reset_read_waited = false;
                 self.retype_calls_of_typed_arguments(&retyped_calls);
                 // Repopulate pending_calls and symbol-backed FunctionCalls so call-site
                 // diagnostics (type-mismatch, need-check-nil) re-emit against the refreshed
@@ -3492,7 +3501,9 @@ impl<'a> Analysis<'a> {
                         }
                     }
                     if assign.inline_is_lateinit { fi.lateinit = true; }
-                } else {
+                } else if assign.is_method_def || assign.inline_annotation.is_some()
+                    || !self.ir.writes_inherited_field(table_idx, &assign.field_name, assign.expr_id)
+                {
                     self.ir.tables[table_idx.val()].fields.insert(assign.field_name.clone(), FieldInfo {
                         expr: assign.expr_id,
                         extra_exprs: Vec::new(),
@@ -3535,7 +3546,9 @@ impl<'a> Analysis<'a> {
             {
                 self.ensure_slot_others(fi.expr, &fi.extra_exprs);
                 self.ir.insert_overlay_field(table_idx, assign.field_name.clone(), fi);
-            } else {
+            } else if assign.is_method_def || assign.inline_annotation.is_some()
+                || !self.ir.writes_inherited_field(table_idx, &assign.field_name, assign.expr_id)
+            {
                 // Inherit annotations: inline `---@type` > external `@field` > none
                 let source_fi = if assign.inline_annotation.is_some() {
                     Some((&assign.inline_annotation, &assign.inline_annotation_text,
@@ -5803,10 +5816,12 @@ impl<'a> Analysis<'a> {
                     let nil_primary = has_extras && self.initializer_primary(primary, &extras);
                     let (all_exprs, skip_primary) = self.slot_union_exprs(primary, &extras, nil_primary);
                     let mut has_unresolvable = false;
+                    let mut in_own_write = false;
                     for expr_id in all_exprs {
                         // The field's own in-progress write (`t.f = t.f or X()`)
                         // is a cycle, not an unresolvable value — skip it.
                         if self.expr_in_progress(expr_id) {
+                            in_own_write = true;
                             continue;
                         }
                         // A literal this file writes a cross-file field — the
@@ -5821,14 +5836,21 @@ impl<'a> Analysis<'a> {
                             has_unresolvable = true;
                         }
                     }
-                    // If the primary was a nil placeholder (skipped) and
-                    // any reassignment couldn't be resolved, the field
-                    // could hold any type — widen to Any.
-                    if has_unresolvable && skip_primary
-                        && !field_types.contains(&ValueType::Any)
-                    {
-                        field_types.push(ValueType::Any);
-                    } else if has_unresolvable && has_extras {
+                    // Nothing but resets to `nil` beside a write not typed yet: a local
+                    // copying the field here would keep a type the field doesn't have,
+                    // so the read gives nothing until the write is typed — unless one of
+                    // the field's own writes makes it, or nothing will type that write
+                    // any more.
+                    let only_reset = field_types[pre_len..].iter().all(|vt| matches!(vt, ValueType::Nil | ValueType::Any))
+                        && (skip_primary || field_types[pre_len..].contains(&ValueType::Nil));
+                    if has_unresolvable && only_reset && !in_own_write && !self.elements_settled {
+                        self.reset_read_waited = true;
+                        return None;
+                    }
+                    if has_unresolvable {
+                        super::widen_unknown_beside_reset(&mut field_types, pre_len, skip_primary);
+                    }
+                    if has_unresolvable && has_extras && !skip_primary {
                         // The primary resolved (e.g. a `function() end`
                         // placeholder) but a reassignment couldn't. Don't let a
                         // placeholder function lock the field's callable type to

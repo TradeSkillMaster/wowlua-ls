@@ -1873,7 +1873,7 @@ impl<'a> Analysis<'a> {
         } else if let Some(expr) = expression {
             declared = self.build_field_value(ctx, target, expr, cached_multi_ret_call, &mut narrow_rhs_expr_id);
         } else if index >= expressions.len() {
-            self.build_field_multi_return(ctx, target, cached_multi_ret_call, &mut narrow_rhs_expr_id);
+            declared = self.build_field_later_value(ctx, target, *cached_multi_ret_call, &mut narrow_rhs_expr_id);
         }
         // Narrow the field after assignment so subsequent
         // accesses don't warn about nil. The narrowing is
@@ -2399,15 +2399,9 @@ impl<'a> Analysis<'a> {
         narrow_rhs_expr_id: &mut Option<ExprId>,
     ) -> Option<ValueType> {
         let AssignCtx {
-            assign, scope_idx, func_id, constructor_of, stmt_index,
-            annotations: assign_annotations, trailing_types, flavor_guard: annotated_flavor_guard, ..
+            assign, scope_idx, annotations: assign_annotations, trailing_types, ..
         } = ctx;
-        let AssignTarget { ident, index, expressions, identifiers_len, names, .. } = target;
-        // An explicit inline `@private`/`@protected` on the assignment sets the
-        // field's visibility (Copy, so it survives later moves of the block).
-        let assign_visibility = assign_annotations.visibility;
-        let root_name = &names[0];
-        let field_name = &names[names.len() - 1];
+        let AssignTarget { index, expressions, identifiers_len, .. } = target;
         let mut expr_id = self.lower_expression(expr, scope_idx);
         *narrow_rhs_expr_id = Some(expr_id);
         // Cache for multi-return if this is the last RHS and
@@ -2453,6 +2447,33 @@ impl<'a> Analysis<'a> {
                 }
             })
             .or_else(|| assign_annotations.var_type_at(index).cloned());
+        self.record_field_write(ctx, target, expr, expr_id, inline_type, declared_class)
+    }
+
+    /// Register the field write `target = expr_id`, on the table its receiver holds or
+    /// deferred until that is known. `expr` is the expression the value comes from: the
+    /// target's own, or the call (or `...`) at the end of the list giving it a later
+    /// value. `inline_type` is the write's `---@type`, `declared_class` its `---@class`.
+    /// Returns the type they give it, where it resolves.
+    fn record_field_write(
+        &mut self,
+        ctx: AssignCtx<'a, '_>,
+        target: AssignTarget<'a, '_>,
+        expr: &Expression<'a>,
+        expr_id: ExprId,
+        inline_type: Option<AnnotationType>,
+        declared_class: Option<ValueType>,
+    ) -> Option<ValueType> {
+        let AssignCtx {
+            scope_idx, func_id, constructor_of, stmt_index,
+            annotations: assign_annotations, flavor_guard: annotated_flavor_guard, ..
+        } = ctx;
+        let AssignTarget { ident, names, .. } = target;
+        // An explicit inline `@private`/`@protected` on the assignment sets the
+        // field's visibility (Copy, so it survives later moves of the block).
+        let assign_visibility = assign_annotations.visibility;
+        let root_name = &names[0];
+        let field_name = &names[names.len() - 1];
         let inline_is_lateinit = inline_type.as_ref().is_some_and(|at| matches!(at, AnnotationType::NonNil(_)));
         let inline_annotation_text = inline_type.as_ref()
             .map(crate::annotations::format_annotation_type);
@@ -2632,7 +2653,10 @@ impl<'a> Analysis<'a> {
                     if inline_is_lateinit { field_info.lateinit = true; }
                     field_info.flavor_guard = self.inferred_flavor_guards
                         .field_write(table_idx, field_name, field_info.flavor_guard, annotated_flavor_guard, expr);
-                } else {
+                } else if inline_annotation.is_some()
+                    || assign_visibility != Visibility::Public
+                    || !self.ir.writes_inherited_field(table_idx, field_name, expr_id)
+                {
                     let assign_range = ident.syntax().text_range();
                     self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), FieldInfo {
                         expr: expr_id,
@@ -2732,7 +2756,10 @@ impl<'a> Analysis<'a> {
                     // A table other files fill, written here a value saying no more
                     // of it (`App.Settings = CopyTable(...)`): the table stands.
                     self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
-                } else {
+                } else if inline_annotation.is_some()
+                    || assign_visibility != Visibility::Public
+                    || !self.ir.writes_inherited_field(table_idx, field_name, expr_id)
+                {
                     let assign_range = ident.syntax().text_range();
                     let overlay_vis = if assign_visibility != Visibility::Public {
                         assign_visibility
@@ -2856,93 +2883,53 @@ impl<'a> Analysis<'a> {
         Some(self.ir.push_expr(Expr::FunctionCall { func, args, arg_ranges, ret_index, call_range, discarded, is_method_call }))
     }
 
-    /// Lower a multi-return field assignment (`t.a, t.b = f()`): reuses the cached
-    /// call's args at the appropriate return index and registers the field, typed
-    /// by the target's position in a `---@type T1, T2` list.
-    fn build_field_multi_return(
+    /// The value an assignment's target at `index`, past the last expression, gets of
+    /// it: a later return of a call (`cached_multi_ret_call`, as lowered for the
+    /// target before) or a later `...`. `None` where the expression gives one value.
+    fn later_value(
+        &mut self,
+        ctx: AssignCtx<'a, '_>,
+        expressions: &[Expression<'a>],
+        index: usize,
+        cached_multi_ret_call: Option<ExprId>,
+    ) -> Option<ExprId> {
+        let AssignCtx { scope_idx, func_id, .. } = ctx;
+        let ret_index = (index + 1).checked_sub(expressions.len()).filter(|&i| i > 0)?;
+        match expressions.last()? {
+            // Reuses the cached call's args instead of re-lowering them.
+            Expression::FunctionCall(_) => cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index)),
+            // WoW passes (addonName, addonTable) at file scope
+            Expression::VarArgs(_) if func_id.is_none() && ret_index == 1 => {
+                let table_idx = self.ir.push_addon_ns_view();
+                Some(self.ir.push_expr(Expr::TableConstructor(table_idx)))
+            }
+            Expression::VarArgs(_) => {
+                let eid = self.ir.push_expr(Expr::VarArgs(ret_index, func_id.is_none()));
+                self.ir.varargs_scope.insert(eid, scope_idx);
+                Some(eid)
+            }
+            _ => None,
+        }
+    }
+
+    /// Build a field write past the assignment's last expression (`t.a, t.b = f()`),
+    /// typed by the target's position in a `---@type T1, T2` list. Returns the type
+    /// that gives the write, where it resolves.
+    fn build_field_later_value(
         &mut self,
         ctx: AssignCtx<'a, '_>,
         target: AssignTarget<'a, '_>,
-        cached_multi_ret_call: &mut Option<ExprId>,
+        cached_multi_ret_call: Option<ExprId>,
         narrow_rhs_expr_id: &mut Option<ExprId>,
-    ) {
-        let AssignCtx { scope_idx, annotations, trailing_types, .. } = ctx;
-        let AssignTarget { ident, index, expressions, names, .. } = target;
-        let root_name = &names[0];
-        let field_name = &names[names.len() - 1];
-        // Multi-return field assignment (e.g. self._h, self._s, self._l = func())
-        // Create a FunctionCall expr with the appropriate ret_index and
-        // update the field type so it reflects the function's @return types.
-        let mut slot = None;
-        if let Some(Expression::FunctionCall(_)) = expressions.last() {
-            let ret_index = index - (expressions.len() - 1);
-            slot = cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index));
-            if let Some(expr_id) = slot
-                && let Some(table_idx) = self.ir.find_table_for_symbol(root_name, scope_idx)
-                    && names.len() <= 2 {
-                            let raw = trailing_types.get(index).or_else(|| annotations.var_type_at(index)).cloned();
-                            let annotation = raw.as_ref().and_then(|at| self.resolve_declared_annotation_gen(at, &[]));
-                            // Like `build_field_value`, keep the text only for a resolved annotation.
-                            let text = raw.as_ref().filter(|_| annotation.is_some())
-                                .map(crate::annotations::format_annotation_type);
-                            let lateinit = matches!(raw, Some(AnnotationType::NonNil(_)));
-                            if !table_idx.is_external() {
-                                if let Some(field_info) = self.ir.tables[table_idx.val()].fields.get_mut(field_name) {
-                                    field_info.extra_exprs.push(expr_id);
-                                    Self::annotate_written_field(field_info, annotation, text, raw, lateinit);
-                                } else {
-                                    let vis = if root_name == "self" {
-                                        crate::annotations::default_visibility_for_name(field_name, self.implicit_protected_prefix)
-                                    } else {
-                                        Visibility::Public
-                                    };
-                                    let assign_range = ident.syntax().text_range();
-                                    self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), FieldInfo {
-                                        expr: expr_id,
-                                        extra_exprs: Vec::new(),
-                                        visibility: vis,
-                                        annotation,
-                                        annotation_text: text,
-                                        annotation_type_raw: raw,
-                                        lateinit,
-                                        def_range: Some((u32::from(assign_range.start()), u32::from(assign_range.end()))),
-                                        flavor_guard: 0,
-                                        description: None,
-                                        from_scan: false,
-                                    });
-                                }
-                            } else if let Some(overlay_fi) = self.ir.get_overlay_field_mut(table_idx, field_name) {
-                                overlay_fi.extra_exprs.push(expr_id);
-                                Self::annotate_written_field(overlay_fi, annotation, text, raw, lateinit);
-                            }
-                        }
-        }
-        // What the write's narrowing reads: the slot, else a nil or a vararg's value.
-        *narrow_rhs_expr_id = Some(slot.unwrap_or_else(|| self.ir.push_expr(Expr::Unknown)));
+    ) -> Option<ValueType> {
+        let AssignCtx { annotations, trailing_types, .. } = ctx;
+        let AssignTarget { index, expressions, .. } = target;
+        let value = self.later_value(ctx, expressions, index, cached_multi_ret_call);
+        // What the write's narrowing reads: the value, else a nil.
+        *narrow_rhs_expr_id = Some(value.unwrap_or_else(|| self.ir.push_expr(Expr::Unknown)));
+        let inline_type = trailing_types.get(index).or_else(|| annotations.var_type_at(index)).cloned();
+        self.record_field_write(ctx, target, expressions.last()?, value?, inline_type, None)
     }
-
-    /// Give a field its write's `---@type` when it declares none yet.
-    fn annotate_written_field(
-        field_info: &mut FieldInfo,
-        annotation: Option<ValueType>,
-        text: Option<String>,
-        raw: Option<AnnotationType>,
-        lateinit: bool,
-    ) {
-        if field_info.annotation.is_none() {
-            if annotation.is_some() {
-                field_info.annotation = annotation;
-            }
-            if text.is_some() {
-                field_info.annotation_text = text;
-            }
-            if field_info.annotation_type_raw.is_none() {
-                field_info.annotation_type_raw = raw;
-            }
-        }
-        field_info.lateinit |= lateinit;
-    }
-
 
     /// Handle a bracket-indexed assignment on a single-name variable
     /// (`tbl[1] = expr`): lowers the RHS for side effects and records bracket
@@ -3113,31 +3100,8 @@ impl<'a> Analysis<'a> {
                             *cached_multi_ret_call = Some(expr_id);
                         }
                 lowered
-            } else if let Some(Expression::FunctionCall(_)) = expressions.last() {
-                if index >= expressions.len() {
-                    let ret_index = index - (expressions.len() - 1);
-                    // Reuse the cached call's args instead of re-lowering
-                    cached_multi_ret_call.and_then(|id| self.call_return_slot(id, ret_index))
-                } else {
-                    None
-                }
-            } else if matches!(expressions.last(), Some(Expression::VarArgs(_))) {
-                if index >= expressions.len() {
-                    let ret_index = index - (expressions.len() - 1);
-                    if func_id.is_none() && ret_index == 1 {
-                        // WoW passes (addonName, addonTable) at file scope
-                        let table_idx = self.ir.push_addon_ns_view();
-                        Some(self.ir.push_expr(Expr::TableConstructor(table_idx)))
-                    } else {
-                        let eid = self.ir.push_expr(Expr::VarArgs(ret_index, func_id.is_none()));
-                        self.ir.varargs_scope.insert(eid, scope_idx);
-                        Some(eid)
-                    }
-                } else {
-                    None
-                }
             } else {
-                None
+                self.later_value(ctx, expressions, index, *cached_multi_ret_call)
             };
             let symbol_idx = self.ir.insert_or_version_global(SymbolIdentifier::Name(root_name.clone()), scope_idx, node, func_id.is_some());
             let current_guard = self.ir.symbols[symbol_idx.val()].flavor_guard;

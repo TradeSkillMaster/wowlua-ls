@@ -854,6 +854,20 @@ impl ValueType {
         }
     }
 
+    /// Whether every value of the type is plain — `nil`, a boolean, a number, a string,
+    /// a member of an enum — so none can hold more than the type says. A table, a
+    /// function or an unknown type can: a value's own type may say more of it.
+    pub fn is_plain_value(&self, enum_kind_of: &dyn Fn(TableIndex) -> EnumKind) -> bool {
+        match self {
+            ValueType::Nil | ValueType::Boolean(_) | ValueType::Number | ValueType::NumberLiteral(_)
+            | ValueType::String(_) | ValueType::KeyOf(_) => true,
+            ValueType::Table(Some(idx)) => enum_kind_of(*idx).is_enum(),
+            ValueType::Union(types) => types.iter().all(|t| t.is_plain_value(enum_kind_of)),
+            ValueType::OpaqueAlias(_, inner) | ValueType::Secret(inner) | ValueType::CaseInsensitive(inner) => inner.is_plain_value(enum_kind_of),
+            _ => false,
+        }
+    }
+
     /// Check if `self` (actual type) is assignable to `expected` (parameter type).
     /// Table subclass checks require Analysis context and are handled separately.
     pub fn is_assignable_to(&self, expected: &ValueType) -> bool {

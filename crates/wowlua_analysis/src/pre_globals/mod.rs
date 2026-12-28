@@ -2599,6 +2599,12 @@ impl BuildContext {
         settle_instance_tables(&mut self.tables, &self.exprs, &self.declared_class_fields, &mut self.field_locations, 0);
     }
 
+    fn drop_scanned_fields_typed_by_ancestors(&mut self, classes: &[ClassDecl]) {
+        shared::drop_scanned_fields_typed_by_ancestors(
+            classes, &self.classes, &mut self.tables, &self.declared_class_fields, None, &mut self.field_locations,
+        );
+    }
+
     fn shadows_instance_member(&self, table_idx: TableIndex, field: &str) -> bool {
         shadows_instance_member(&self.tables, &self.declared_class_fields, table_idx, field)
     }
@@ -3505,8 +3511,9 @@ impl BuildContext {
                     if let Some(vt) = self.resolve_write_annotation(&g.returns[0]) {
                         let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                         self.exprs.push(Expr::Literal(vt.clone()));
-                        self.tables[local_idx].fields.insert(field_name.clone(),
-                            shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, false, g.visibility));
+                        let mut field = shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, false, g.visibility);
+                        field.annotation_text = shared::declared_type_text(g);
+                        self.tables[local_idx].fields.insert(field_name.clone(), field);
                         self.ctor_entries.remove(&ctor_entry);
                         self.existence_fields.remove(&ctor_entry);
                         record_field_location(&mut self.field_locations, table_idx, field_name, g);
@@ -4434,13 +4441,12 @@ impl PreResolvedGlobals {
         ctx.build_methods_and_table_fields(globals, external_classes, &mut class_field_paths);
         ctx.resolve_inheritance(external_classes);
         apply_mixin_parent_inheritance(&mut ctx.tables, &ctx.classes, &ctx.non_class_tables, globals);
-        shared::drop_untyped_ctor_entries_typed_by_ancestors(
-            external_classes, &ctx.classes, &mut ctx.tables, &ctx.declared_class_fields, &mut ctx.field_locations,
-        );
+        ctx.drop_scanned_fields_typed_by_ancestors(external_classes);
         mark_scripted_frames_open(&mut ctx.tables, &ctx.classes, external_classes);
         ctx.settle_instance_tables();
         ctx.propagate_override_overloads();
         ctx.build_global_entries(globals, &class_field_paths);
+        ctx.drop_scanned_fields_typed_by_ancestors(external_classes);
         // Every callee is registered by now (global functions land in
         // `build_global_entries`).
         ctx.resolve_nested_ctor_calls();

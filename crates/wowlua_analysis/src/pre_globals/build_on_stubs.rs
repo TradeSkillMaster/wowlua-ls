@@ -1478,8 +1478,9 @@ impl<'a> BuildOnStubsContext<'a> {
                     if let Some(vt) = self.resolve_write_annotation(&g.returns[0]) {
                         let expr_idx = ExprId(EXT_BASE + self.exprs.len());
                         self.exprs.push(Expr::Literal(vt.clone()));
-                        self.tables[local_idx].fields.insert(field_name.clone(),
-                            super::shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, self.implicit_protected_prefix, g.visibility));
+                        let mut field = super::shared::scan_literal_field(expr_idx, field_name, Some(vt), 0, self.implicit_protected_prefix, g.visibility);
+                        field.annotation_text = super::shared::declared_type_text(g);
+                        self.tables[local_idx].fields.insert(field_name.clone(), field);
                         self.ctor_entries.remove(&ctor_entry);
                         self.existence_fields.remove(&ctor_entry);
                         record_field_location(&mut self.field_locations, table_idx, field_name, g);
@@ -2079,13 +2080,12 @@ impl PreResolvedGlobals {
         ctx.build_methods_and_table_fields(ws_globals, ws_classes, &mut class_field_paths);
         ctx.resolve_inheritance(ws_classes);
         apply_mixin_parent_inheritance(&mut ctx.tables, &ctx.classes, &ctx.non_class_tables, ws_globals);
-        super::shared::drop_untyped_ctor_entries_typed_by_ancestors(
-            ws_classes, &ctx.classes, &mut ctx.tables, &ctx.declared_class_fields, &mut ctx.field_locations,
-        );
+        ctx.drop_scanned_fields_typed_by_ancestors(ws_classes);
         mark_scripted_frames_open(&mut ctx.tables, &ctx.classes, ws_classes);
         ctx.settle_instance_tables();
         ctx.mark_callable_classes(callable_classes);
         ctx.build_global_entries(ws_globals, &class_field_paths);
+        ctx.drop_scanned_fields_typed_by_ancestors(ws_classes);
         ctx.settle_instance_tables();
         // Take the stub-override list out before `finish` consumes the context; its
         // alternate go-to-definition sites are recorded onto `pg` below.
@@ -2178,6 +2178,13 @@ impl BuildOnStubsContext<'_> {
     fn settle_instance_tables(&mut self) {
         let first = self.stubs_base.tables.len();
         settle_instance_tables(&mut self.tables, &self.exprs, &self.declared_class_fields, &mut self.field_locations, first);
+    }
+
+    fn drop_scanned_fields_typed_by_ancestors(&mut self, ws_classes: &[ClassDecl]) {
+        super::shared::drop_scanned_fields_typed_by_ancestors(
+            ws_classes, &self.classes, &mut self.tables, &self.declared_class_fields,
+            Some(&self.stubs_base.declared_class_fields), &mut self.field_locations,
+        );
     }
 
     fn shadows_instance_member(&self, table_idx: TableIndex, field: &str) -> bool {

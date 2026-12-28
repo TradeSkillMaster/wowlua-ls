@@ -1700,6 +1700,32 @@ fn generics_projections_e2e() {
 }
 
 #[test]
+fn later_value_fields() {
+    // Fields written past an assignment's last expression (`t.a, t.b = f()`), in the
+    // file writing them and in another.
+    for lua_file in ["defs.lua", "user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file: &format!("tests/later-value-fields/{lua_file}"),
+            with_stubs: true,
+            scan_dir: Some("tests/later-value-fields"),
+        });
+    }
+}
+
+#[test]
+fn inherited_field_write() {
+    // A write through a class to a field its parent class declares keeps the declared
+    // type, in the classes' file and in another.
+    for lua_file in ["defs.lua", "user.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file: &format!("tests/inherited-field-write/{lua_file}"),
+            with_stubs: true,
+            scan_dir: Some("tests/inherited-field-write"),
+        });
+    }
+}
+
+#[test]
 fn projected_calls() {
     run_annotation_tests(&TestConfig {
         lua_file: "tests/projected-calls.lua",
