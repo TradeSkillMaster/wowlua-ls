@@ -4065,6 +4065,17 @@ fn built_type_arg() {
 }
 
 #[test]
+fn type_arg_fields() {
+    for lua_file in ["tests/type-arg-fields/user.lua", "tests/type-arg-fields/local.lua"] {
+        run_annotation_tests(&TestConfig {
+            lua_file,
+            with_stubs: false,
+            scan_dir: Some("tests/type-arg-fields"),
+        });
+    }
+}
+
+#[test]
 fn built_type_crossfile() {
     for lua_file in ["tests/built-type-crossfile/defs.lua", "tests/built-type-crossfile/user.lua"] {
         run_annotation_tests(&TestConfig {

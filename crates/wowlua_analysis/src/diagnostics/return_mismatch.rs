@@ -10,7 +10,7 @@ pub struct ReturnMismatch;
 
 impl DiagnosticPass for ReturnMismatch {
     fn run_inject(&self, analysis: &AnalysisResult, tree: &SyntaxTree, excess_inject: &mut Vec<InjectFieldCheck>, diags: &mut Vec<WowDiagnostic>) {
-        for (_func_idx, func) in analysis.local_functions() {
+        for (func_idx, func) in analysis.local_functions() {
             // Related info points to the function definition where @return is declared.
             // def_node is always valid for local functions (func_idx < EXT_BASE).
             let func_related = if func.def_node.node_id.is_some() {
@@ -63,17 +63,26 @@ impl DiagnosticPass for ReturnMismatch {
                     let actual = if actual.contains_nil() && func.return_overload_may_nil(ret_index) {
                         actual.strip_nil()
                     } else { actual };
-                    if actual.is_assignable_to(&expected) {
-                        continue;
-                    }
-                    if analysis.is_table_subtype(&actual, &expected) {
-                        analysis.check_excess_structural_fields(excess_inject, &actual, &expected, start as usize, end as usize);
-                        continue;
-                    }
-                    let expected_str = analysis.format_value_type_depth(&expected, 1);
-                    let actual_str = analysis.format_value_type_depth(&actual, 1);
-                    let mut message = format!("expected return type `{}`, got `{}`", expected_str, actual_str);
-                    super::append_structural_mismatch_suffix(&mut message, analysis, &actual, &expected);
+                    let assignable = actual.is_assignable_to(&expected);
+                    let message = if assignable || analysis.is_table_subtype(&actual, &expected) {
+                        if !assignable {
+                            analysis.check_excess_structural_fields(excess_inject, &actual, &expected, start as usize, end as usize);
+                        }
+                        // The class is right, its type args may not be.
+                        let Some(declared) = analysis.ir.returned_class_args.get(&(func_idx, ret_index)) else { continue };
+                        let actual_args = analysis.get_type_args_for_expr(rhs_expr);
+                        let Some(mismatch) = analysis.type_args_mismatch(&actual, &actual_args, declared) else { continue };
+                        let (expected_str, actual_str) = super::type_args_texts(analysis, &mismatch, &actual, &actual_args);
+                        let mut message = format!("expected return type `{}`, got `{}`", expected_str, actual_str);
+                        super::append_type_arg_details_suffix(&mut message, analysis, &mismatch);
+                        message
+                    } else {
+                        let expected_str = analysis.format_value_type_depth(&expected, 1);
+                        let actual_str = analysis.format_value_type_depth(&actual, 1);
+                        let mut message = format!("expected return type `{}`, got `{}`", expected_str, actual_str);
+                        super::append_structural_mismatch_suffix(&mut message, analysis, &actual, &expected);
+                        message
+                    };
                     super::RETURN_MISMATCH.emit_with_related(
                         diags,
                         message,

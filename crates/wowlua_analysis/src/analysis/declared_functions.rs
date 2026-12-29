@@ -101,7 +101,7 @@ impl Analysis<'_> {
                 && !matches!(self.ir.expr(arg.arg_expr), Expr::FunctionDef(_))
                 && self.may_hold_function_literal(arg.arg_expr)
             {
-                let type_args = match arg.expected_parameterized.as_slice() {
+                let type_args = match arg.expected_parameterized.classes.as_slice() {
                     [(_, args)] => args.clone(),
                     _ => Vec::new(),
                 };

@@ -18,6 +18,7 @@ pub mod upvalues;
 pub mod overrides;
 pub mod declared_functions;
 pub mod field_writes;
+pub mod type_arguments;
 
 #[cfg(test)]
 mod proptests;
@@ -1044,6 +1045,9 @@ pub struct Ir {
     /// the query side (`get_type_args_for_expr`). Only for display: the fixpoint
     /// recomputes them, since the receiver's args may still refine.
     pub bound_field_type_args: HashMap<ExprId, Vec<ValueType>>,
+    /// The generic classes each return slot of the file's functions declares with type
+    /// args (`---@return Query<Row>`), with the args resolved.
+    pub returned_class_args: HashMap<(FunctionIndex, usize), DeclaredClassArgs>,
     /// Calls whose object a `@narrows-arg` call changes in place (`local f =
     /// CreateFrame(...)` + `Mixin(f, M)`, or `t.f = CreateFrame(...)` +
     /// `Mixin(t.f, M)`), by the call's start: the last such call, whose type is
@@ -6329,6 +6333,7 @@ impl<'a> Analysis<'a> {
                 instance_calls: HashMap::default(),
                 bound_field_reads: HashMap::default(),
                 bound_field_type_args: HashMap::default(),
+                returned_class_args: HashMap::default(),
                 narrowed_calls: HashMap::default(),
                 narrowing_calls: HashMap::default(),
                 narrowing_candidates: HashSet::default(),

@@ -642,7 +642,7 @@ impl<'a> Analysis<'a> {
             args, arg_ranges, func_idx, &func_args, &param_annotations, self_offset,
             matching_overload, overload_self_offset, &ambiguous_overload_ret_type,
             projected_f_idx, &generic_subs, &generic_arg_indices, &substitutable_generic_names,
-            &array_bound_generics,
+            &array_bound_generics, &class_type_param_subs,
         );
 
         // Build per-call generic bindings with arg source ranges
@@ -1327,6 +1327,7 @@ impl<'a> Analysis<'a> {
         generic_arg_indices: &HashMap<String, usize>,
         substitutable_generic_names: &HashSet<String>,
         array_bound_generics: &HashSet<String>,
+        class_type_param_subs: &HashMap<String, ValueType>,
     ) -> Vec<ResolvedCallArg> {
         let mut resolved_call_args: Vec<ResolvedCallArg> = Vec::new();
         for (i, arg_expr_id) in args.iter().enumerate() {
@@ -1492,13 +1493,15 @@ impl<'a> Analysis<'a> {
             if let Some(&(start, end)) = arg_ranges.get(i) {
                 let actual_type_args = self.get_expr_type_args(*arg_expr_id);
                 // A table literal has none of its own; what it holds is typed by these.
-                let expected_parameterized = if actual_type_args.is_empty() && !matches!(self.expr(*arg_expr_id), Expr::TableConstructor(_)) {
-                    Vec::new()
+                // `param_annotations` aren't those of an overload the call matches.
+                let compared = if actual_type_args.is_empty() {
+                    matches!(self.expr(*arg_expr_id), Expr::TableConstructor(_))
                 } else {
-                    param_annotations.get(i + self_offset)
-                        .map(|ann| self.param_parameterized_constraints(ann, generic_subs))
-                        .unwrap_or_default()
+                    matching_overload.is_none()
                 };
+                let expected_parameterized = param_annotations.get(i + self_offset).filter(|_| compared)
+                    .map(|ann| self.param_class_args(ann, func_idx, class_type_param_subs))
+                    .unwrap_or_default();
                 // A trailing call/`...` argument that is followed by another *named*
                 // parameter may fan its (possibly multiple) values out across those
                 // later params, leaving them conspicuously unhinted — so a lone `a:`
@@ -4943,17 +4946,37 @@ impl<'a> Analysis<'a> {
         subs
     }
 
-    /// Extract parameterized class constraints from a raw parameter annotation.
-    /// For each `Class<...>` form (directly, as a union member, or as either's
-    /// `Class<...>!`), resolve the
-    /// class name to its table index and resolve+substitute its type arguments.
-    /// Builtin parameterized forms (`table<K,V>`, `expression<C,R>`, etc.) and
-    /// non-class names are skipped. Used for generic type-argument variance checks.
-    fn param_parameterized_constraints(
+    /// The generic classes a parameter of `func_idx` declares (`declared_class_args`), for
+    /// a call through a receiver binding `class_subs`. An arg naming a generic the call
+    /// binds from its arguments is `any`: what one argument binds says little about
+    /// what another may be.
+    fn param_class_args(
         &mut self,
         ann: &crate::annotations::AnnotationType,
-        generic_subs: &HashMap<String, ValueType>,
-    ) -> Vec<(TableIndex, Vec<ValueType>)> {
+        func_idx: FunctionIndex,
+        class_subs: &HashMap<String, ValueType>,
+    ) -> DeclaredClassArgs {
+        let generics = self.func(func_idx).generic_constraints_raw.clone();
+        let mut declared = self.declared_class_args(ann, &generics);
+        for arg in declared.classes.iter_mut().flat_map(|(_, args)| args) {
+            if !class_subs.is_empty() {
+                *arg = self.substitute_generics_deep(arg, class_subs);
+            }
+            if self.ir.names_type_variable(arg, &|_| true) {
+                *arg = ValueType::Any;
+            }
+        }
+        declared
+    }
+
+    /// The generic classes an annotation declares with type args (directly, as a union
+    /// member, or as either's `Class<...>!`), each with its args resolved, and the other
+    /// members of the union. What a value's own type args are checked against.
+    pub(super) fn declared_class_args(
+        &mut self,
+        ann: &crate::annotations::AnnotationType,
+        generics: &[(String, Option<String>)],
+    ) -> DeclaredClassArgs {
         use crate::annotations::AnnotationType;
         fn non_nil(ann: &AnnotationType) -> &AnnotationType {
             match ann {
@@ -4965,22 +4988,26 @@ impl<'a> Analysis<'a> {
             AnnotationType::Union(m) => m.iter().map(non_nil).collect(),
             other => vec![other],
         };
-        let mut out = Vec::new();
-        for m in members {
-            if let AnnotationType::Parameterized(name, args) = m {
-                let Some(&table_idx) = self.ir.classes.get(name)
-                    .or_else(|| self.ir.ext.classes.get(name)) else { continue };
-                let resolved: Vec<ValueType> = args.iter()
-                    .map(|a| {
-                        let vt = self.resolve_annotation_type(a).unwrap_or(ValueType::Any);
-                        if generic_subs.is_empty() { vt }
-                        else { self.substitute_generics_deep(&vt, generic_subs) }
-                    })
+        let mut declared = DeclaredClassArgs::default();
+        let mut others = Vec::new();
+        for member in members {
+            if let AnnotationType::Parameterized(name, args) = member
+                && let Some(&table_idx) = self.ir.classes.get(name).or_else(|| self.ir.ext.classes.get(name))
+            {
+                let args = args.iter()
+                    .map(|a| self.resolve_annotation_type_mut_gen(a, generics).unwrap_or(ValueType::Any))
                     .collect();
-                out.push((table_idx, resolved));
+                declared.classes.push((table_idx, args));
+            } else {
+                others.push(member);
             }
         }
-        out
+        if !declared.classes.is_empty() {
+            declared.others = others.into_iter()
+                .map(|a| self.resolve_annotation_type_mut_gen(a, generics).unwrap_or(ValueType::Any))
+                .collect();
+        }
+        declared
     }
 
     pub(super) fn get_expr_type_args(&mut self, expr_id: ExprId) -> Vec<ValueType> {

@@ -104,11 +104,12 @@ local n = names:Get()   -- n: string
 names.items             -- string[]
 ```
 
-### Type argument checking at call sites
+### Type argument checking
 
 When an argument and parameter are the same parameterized class (or the argument is
-a subclass that forwards the type parameter, e.g. `Child<T> : Parent<T>`), the type
-arguments are compared too, not just the class itself:
+a subclass that gives it type arguments, e.g. `Child<T> : Parent<T>`), the type
+arguments are compared too, not just the class itself. The same goes for a returned
+value and its `@return`:
 
 ```lua
 ---@param c Container<boolean>
@@ -122,6 +123,36 @@ wantBool(nums)   -- type-mismatch: expected Container<boolean>, got Container<nu
 Every non-nil member of a union type argument must be compatible:
 `Container<boolean?>` passes as a `Container<boolean>`, but
 `Container<boolean | number>` warns.
+
+A class or table shape used as a type argument is compared by its fields. It matches
+if it has every field of the declared one, with a compatible type, whatever the
+class is called. Extra fields are fine, and so is leaving out an optional one. The
+warning names the fields that differ:
+
+```lua
+---@class ItemRow
+---@field item string
+
+---@class BagRow : ItemRow
+---@field bags number
+
+---@param rows Container<BagRow>
+local function show(rows) end
+
+---@type Container<ItemRow & {bags: number, note: string}>
+local withBags
+show(withBags)
+
+---@type Container<ItemRow>
+local items
+show(items)      -- type-mismatch: ...; missing field: 'bags'
+```
+
+With a builder method that [adds to a row type](/guide/builder-pattern#adding-to-a-row-type),
+a function can declare the fields it needs and accept any query that has them.
+
+Type arguments aren't compared when the class is declared through an `@alias`
+(`---@alias BagRows Container<BagRow>`), or when the call matches an `@overload`.
 
 ### Inferring from a type argument
 

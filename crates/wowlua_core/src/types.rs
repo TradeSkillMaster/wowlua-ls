@@ -2386,6 +2386,16 @@ impl CallResolution {
     }
 }
 
+/// The generic classes an annotation declares with type args (`Query<Row>|table`), which
+/// their `ValueType` doesn't hold.
+#[derive(Debug, Clone, Default)]
+pub struct DeclaredClassArgs {
+    /// Each class with its args resolved.
+    pub classes: Vec<(TableIndex, Vec<ValueType>)>,
+    /// The annotation's other union members, where it has a class above.
+    pub others: Vec<ValueType>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedCallArg {
     pub expected_type: Option<ValueType>,
@@ -2399,10 +2409,9 @@ pub struct ResolvedCallArg {
     /// (e.g. the `[boolean]` in `Schema<boolean>`). Empty when the argument has
     /// no tracked type arguments. Used for generic-argument variance checking.
     pub actual_type_args: Vec<ValueType>,
-    /// Parameterized class constraints from the raw parameter annotation: each
-    /// `(class_table_idx, resolved_type_args)` for a `Class<...>` annotation
-    /// (directly or as a union member). Empty for non-parameterized params.
-    pub expected_parameterized: Vec<(TableIndex, Vec<ValueType>)>,
+    /// The generic classes the parameter's annotation declares with type args. Empty
+    /// for non-parameterized params.
+    pub expected_parameterized: DeclaredClassArgs,
     /// Skip the parameter-name inlay hint for this argument. Set for a trailing
     /// call/`...` argument that is followed by at least one more *named* parameter:
     /// its (possibly multiple) return values may fan out across those later params,

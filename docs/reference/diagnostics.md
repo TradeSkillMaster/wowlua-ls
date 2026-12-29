@@ -15,8 +15,8 @@ Complete reference of every diagnostic code. For an introduction to how diagnost
 |---|---|
 | `deprecated` | Call to a function marked `@deprecated` (flavor-aware: suppressed when the API is still live in a flavor the addon targets; see [Flavor Filtering](/guide/flavor-filtering#flavor-aware-deprecation)) |
 | `discard-returns` | Ignoring `@nodiscard` return values |
-| `type-mismatch` | Argument type vs `@param` mismatch (including generic type arguments, e.g. `Container<number>` vs `Container<boolean>`, and literal unions, e.g. `"x"` against `"A"\|"B"\|"C"` or `4` against `1\|2\|3`) |
-| `return-mismatch` | Return type vs `@return` mismatch |
+| `type-mismatch` | Argument type vs `@param` mismatch (including [generic type arguments](/guide/generics#type-argument-checking), e.g. `Container<number>` vs `Container<boolean>`, and literal unions, e.g. `"x"` against `"A"\|"B"\|"C"` or `4` against `1\|2\|3`) |
+| `return-mismatch` | Return type vs `@return` mismatch (including [generic type arguments](/guide/generics#type-argument-checking)) |
 | `field-type-mismatch` | Field assignment vs `@field` type mismatch, or a key or value written into a table vs its `table<K, V>` or `T[]` type |
 | `assign-type-mismatch` | Reassignment vs `@type` mismatch |
 | `generic-constraint-mismatch` | Generic argument doesn't satisfy a class, alias, or `keyof` constraint |

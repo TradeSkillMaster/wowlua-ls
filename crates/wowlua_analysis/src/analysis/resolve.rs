@@ -594,6 +594,7 @@ impl<'a> Analysis<'a> {
         self.ir.refresh_class_field_copies();
         self.finalize_enum_kinds();
         self.populate_deferred_overlay();
+        self.resolve_returned_class_args();
         self.ir.stand_ins_settled = true;
     }
 
