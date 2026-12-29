@@ -2297,7 +2297,8 @@ pub(super) fn try_batch_analyze(
         super::scan::mark_meta_globals(&mut new_globals, scan.has_meta);
         let would_rebuild = file_path.as_ref().is_some_and(|fp| {
             let globals_changed = ws.ws_file_globals.get(fp)
-                .is_none_or(|old| !globals_match(old, &new_globals));
+                .is_none_or(|old| !globals_match(old, &new_globals)
+                    || !element_stores_changed(old, &new_globals, &ws.pre_globals).is_empty());
             let classes_changed = ws.ws_file_classes.get(fp)
                 .is_none_or(|old| !classes_match(old, &scan.classes));
             let aliases_changed = ws.ws_file_aliases.get(fp)

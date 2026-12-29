@@ -62,6 +62,22 @@ local function reads(view)
 	_ = view.inherited[2]:Get("label")
 	_ = view.extended[2]:Get("label")
 	_ = view.records[2].query:Get("label")
+	-- Another file adds to these.
+	_ = view.shared[2]:Get("label")
+	local shared = view.shared[1]
+	--    ^ hover: (local) shared: NtaQuery
+	_ = view.sharedMap[NtaKey()]:Get("label")
+	_ = view.scoped[2]:Get("label")
+	_ = view.assigned[2]:Get("label")
+	_ = view.pushed[2]:Get("label")
+	local unshared = view.unshared[1]:Get("name")
+	--    ^ hover: (local) unshared: string
+	-- An unrelated class adds to its own field of this name, the others to the view's.
+	local namesake = view.namesake[1]:Get("name")
+	--    ^ hover: (local) namesake: string
+	_ = view.inBase[2]:Get("label")
+	_ = view.inDerived[2]:Get("label")
+	_ = view.inMixin[2]:Get("label")
 end
 
 ---@param byName NtaRowsByName

@@ -42,7 +42,7 @@ impl ScannedStubs {
         // FrameXML-internal and should not leak into user addon namespaces — and the
         // fields its function bodies write on other files' tables, which aren't the
         // stubs' to declare.
-        globals.retain(|g| g.name != crate::annotations::ADDON_NS_NAME && !is_foreign_field(g));
+        globals.retain(|g| g.name != crate::annotations::ADDON_NS_NAME && !is_workspace_only(g));
 
         // Register event type aliases (e.g. FrameEvent → string) before building
         // PreResolvedGlobals so that aliases referencing event types (e.g. WowEvent →
@@ -1112,7 +1112,8 @@ pub fn regenerate_stubs() {
     log::info!("Done!");
 }
 
-/// A field write through another file's table global (`ExternalGlobalKind::ForeignField`).
-fn is_foreign_field(g: &crate::annotations::ExternalGlobal) -> bool {
-    matches!(g.kind, crate::annotations::ExternalGlobalKind::ForeignField(..))
+/// A write that only says another file's table is written into
+/// (`ExternalGlobalKind::ForeignField`, `ElementStore`).
+fn is_workspace_only(g: &crate::annotations::ExternalGlobal) -> bool {
+    matches!(g.kind, crate::annotations::ExternalGlobalKind::ForeignField(..) | crate::annotations::ExternalGlobalKind::ElementStore { .. })
 }

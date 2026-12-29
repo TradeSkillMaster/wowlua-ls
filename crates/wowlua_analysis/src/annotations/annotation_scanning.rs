@@ -290,6 +290,13 @@ pub enum ExternalGlobalKind {
     /// writing it write there (`PreResolvedGlobals::deferred_slot_fields`). Dropped
     /// from the stub scan's output (stub_gen): the stubs declare no such fields.
     ForeignField(Vec<String>, String),
+    /// A value stored as an element of the table a field of this name holds: `t.f[k] =
+    /// v` (no callee), or `f(t.f, v)`, the name chain of `f`; `owner` is the class whose
+    /// method stores into its own field (`self.f`), if known. Registers only that the
+    /// file stores something there, for `PreResolvedGlobals::element_stores`; `name` is
+    /// empty, since it declares nothing. Dropped from the stub scan's output, like
+    /// `ForeignField`.
+    ElementStore { field: String, callee: Vec<String>, owner: Option<String> },
 }
 
 /// Parsed `@creates-global N` annotation. Marks a function whose calls
@@ -970,13 +977,13 @@ pub fn extract_trailing_types(stmt: SyntaxNode<'_>) -> Vec<AnnotationType> {
 /// per-file engine does: a same-line trailing `---@type T1, T2` list types the
 /// targets positionally, a single trailing type belongs to the expression it
 /// follows, and otherwise a preceding `---@type` (list) types them positionally.
-pub(super) struct AssignTargetTypes {
+pub(crate) struct AssignTargetTypes {
     preceding: Vec<AnnotationType>,
     trailing: Vec<AnnotationType>,
 }
 
 impl AssignTargetTypes {
-    pub(super) fn new(assign: SyntaxNode<'_>) -> Self {
+    pub(crate) fn new(assign: SyntaxNode<'_>) -> Self {
         let mut trailing = extract_trailing_types(assign);
         if trailing.len() < 2 { trailing.clear(); }
         Self { preceding: extract_type_annotations_for_assign(assign), trailing }
@@ -984,7 +991,7 @@ impl AssignTargetTypes {
 
     /// The type of target `index`, whose value is `expr` (`None` past the last
     /// expression of a multi-return assignment).
-    pub(super) fn get(&self, index: usize, expr: Option<&Expression<'_>>) -> Option<AnnotationType> {
+    pub(crate) fn get(&self, index: usize, expr: Option<&Expression<'_>>) -> Option<AnnotationType> {
         if self.trailing.is_empty() {
             expr.and_then(|e| extract_inline_type_from_node(e.syntax()))
         } else {

@@ -37,6 +37,17 @@ pub struct Inherited {
     pub generics: Vec<(String, Option<String>)>,
 }
 
+/// The method a function is written as: `name` of `class`.
+#[derive(Clone, Copy)]
+pub struct MethodOf<'n> {
+    pub class: TableIndex,
+    pub name: &'n str,
+    /// Whether it is written on a value of the class (`box.OnItem = function(self, item)
+    /// end`) rather than on the class. There the class's type params are bound, and a type
+    /// naming one isn't inherited.
+    pub on_value: bool,
+}
+
 /// A method overriding goes through: `func`, as `class` has it.
 #[derive(Clone, Copy)]
 struct Overridden {
@@ -237,10 +248,10 @@ impl Analysis<'_> {
         Some(self.ir.canonical_class(table))
     }
 
-    /// Add to `annotations`, what is written on the method `name` of `class`
-    /// (`func_idx`), a `@param` for each parameter it leaves out that the method it
+    /// Add to `annotations`, what is written on `method` (`func_idx`), a `@param` for each parameter it leaves out that the method it
     /// overrides declares ([`Self::inherited_param`]), with the `@generic`s they name.
-    pub(super) fn inherit_param_annotations(&mut self, func_idx: FunctionIndex, class: TableIndex, name: &str, annotations: &mut AnnotationBlock) {
+    pub(super) fn inherit_param_annotations(&mut self, func_idx: FunctionIndex, method: MethodOf<'_>, annotations: &mut AnnotationBlock) {
+        let MethodOf { class, name, on_value } = method;
         let func = &self.ir.functions[func_idx.val()];
         let params: Vec<(usize, String)> = (0..func.args.len() + 1)
             .filter(|&pos| func.param_version(pos) == 0)
@@ -259,10 +270,13 @@ impl Analysis<'_> {
             .chain(overridden.iter().copied())
             .collect();
         let own_generics = annotations.generics.len();
+        let class_params = if on_value { self.table(class).class_type_params.clone() } else { Vec::new() };
         let mut inherited = Inherited::default();
         for (pos, param) in &params {
             if written(param) { continue; }
-            if let Some(found) = self.inherited_param(class, &overridden, *pos, param, &mut annotations.generics) {
+            if let Some(found) = self.inherited_param(class, &overridden, *pos, param, &mut annotations.generics)
+                && !annotation_type_references_type_params(&found.annotation, &class_params)
+            {
                 inherited.params.push(found);
             }
         }

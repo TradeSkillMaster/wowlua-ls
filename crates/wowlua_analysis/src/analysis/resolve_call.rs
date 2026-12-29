@@ -1491,7 +1491,8 @@ impl<'a> Analysis<'a> {
             };
             if let Some(&(start, end)) = arg_ranges.get(i) {
                 let actual_type_args = self.get_expr_type_args(*arg_expr_id);
-                let expected_parameterized = if actual_type_args.is_empty() {
+                // A table literal has none of its own; what it holds is typed by these.
+                let expected_parameterized = if actual_type_args.is_empty() && !matches!(self.expr(*arg_expr_id), Expr::TableConstructor(_)) {
                     Vec::new()
                 } else {
                     param_annotations.get(i + self_offset)
@@ -2262,6 +2263,13 @@ impl<'a> Analysis<'a> {
         } else {
             self.func(func_idx).return_projections.get(&ret_index).cloned()
         };
+        if matching_overload.is_none()
+            && matches!(proj, Some(crate::types::ProjectionKind::Return(..)))
+            && let Some(ty) = self.passed_on_vararg_type(func_idx, args, self_offset)
+        {
+            self.ir.declared_vararg_reads.insert(expr_id);
+            return Some(Some(ty));
+        }
         // Skip the projection when a concrete overload matched — the overload's
         // return type is more specific.  E.g. select("#", ...) matches the
         // `fun(index: "#", ...): integer` overload; without this guard the
@@ -3170,6 +3178,14 @@ impl<'a> Analysis<'a> {
             ) {
                 // Annotation is directly a fun() type or alias — propagate params
                 for (j, param_info) in sig.params.iter().enumerate() {
+                    if param_info.name == "..."
+                        && self.ir.func(inline_func_idx).args.len() >= j
+                        && let Some(vt) = self.resolve_annotation_with_class_generics(
+                            &param_info.typ, class_gen_context, class_type_param_subs,
+                        )
+                    {
+                        self.type_varargs(inline_func_idx, vt);
+                    }
                     if !self.param_untyped(inline_func_idx, j) { continue; }
                     if annotation_type_references_type_params(&param_info.typ, &keyof_generics) { continue; }
                     if let Some(vt) = self.resolve_annotation_with_class_generics(
@@ -4043,6 +4059,7 @@ impl<'a> Analysis<'a> {
                 {
                     self.ir.functions[inline_func_idx.val()].vararg_annotation = Some(ann);
                 }
+                self.type_varargs_as_declared(inline_func_idx, expected_fn_idx);
             }
         }
     }
@@ -6496,11 +6513,11 @@ impl<'a> Analysis<'a> {
         out
     }
 
-    /// Infer parameter types for inline functions defined inside table constructors
-    /// whose expected type is a known class. E.g. `---@type X / local x = { field1 = function(self, arg) end }`
-    /// or `RegisterX({ field1 = function(self, arg) end })` where the param is `@param x X`.
-    pub(super) fn infer_table_constructor_field_params(&mut self) -> bool {
-        // Phase 1: Collect (class_table_idx, constructor_table_idx) pairs
+    /// Note the classes table constructors are expected to be (`Ir::tc_expected_class`),
+    /// for completion and `missing-fields`. E.g. `---@type X / local x = { field1 = 1 }`
+    /// or `RegisterX({ field1 = 1 })` where the param is `@param x X`.
+    pub(super) fn note_expected_constructor_classes(&mut self) {
+        // Collect (class_table_idx, constructor_table_idx) pairs
         let mut tc_pairs: Vec<(TableIndex, TableIndex)> = Vec::new();
         let mut intersection_ctors: Vec<TableIndex> = Vec::new();
 
@@ -6691,53 +6708,6 @@ impl<'a> Analysis<'a> {
             classes.sort_unstable();
             classes.dedup();
         }
-
-        if tc_pairs.is_empty() { return false; }
-
-        // Phase 2: Collect param type updates (inline function, param position, type)
-        let mut param_updates: Vec<(FunctionIndex, usize, ValueType)> = Vec::new();
-
-        for (class_idx, ctor_idx) in tc_pairs {
-            let ctor_fields: Vec<(String, ExprId)> = self.ir.tables[ctor_idx.val()]
-                .fields.iter()
-                .map(|(n, fi)| (n.clone(), fi.expr))
-                .collect();
-
-            for (field_name, field_expr) in ctor_fields {
-                if field_expr.is_external() { continue; }
-                let Expr::FunctionDef(inline_func_idx) = *self.ir.expr(field_expr) else { continue };
-
-                // Look up the class field's annotation and extract the function type.
-                // Uses get_field (walks parent classes + metatables) so inherited
-                // fields are also matched.
-                let field_annotation = self.ir.get_field(class_idx, &field_name)
-                    .and_then(|fi| fi.annotation.clone());
-                let Some(expected_func_idx) = extract_function_idx_from_type(field_annotation.as_ref()) else { continue };
-
-                // Collect expected param types from the annotation function
-                for i in 0..self.ir.func(inline_func_idx).args.len() {
-                    // Skip if already resolved
-                    if !self.param_untyped(inline_func_idx, i) { continue; }
-
-                    let expected_type = self.ir.param_decl_type(self.ir.func(expected_func_idx), i).cloned();
-                    let Some(expected_type) = expected_type else { continue };
-                    if matches!(expected_type, ValueType::Any | ValueType::Nil) { continue; }
-
-                    param_updates.push((inline_func_idx, i, expected_type));
-                }
-            }
-        }
-
-        // Phase 3: Apply updates
-        let mut progress = false;
-        for (func_idx, pos, expected_type) in param_updates {
-            if self.ir.param_decl_version_mut(func_idx, pos).is_some_and(|v| v.resolved_type.is_none()) {
-                self.ir.set_param_decl_type(func_idx, pos, expected_type);
-                progress = true;
-            }
-        }
-
-        progress
     }
 
     /// Walk a FieldAccess chain to find the terminal field's annotation type.
@@ -7215,16 +7185,6 @@ fn expects_intersection(vt: &ValueType) -> bool {
             matches!((non_nil.next(), non_nil.next()), (Some(ValueType::Intersection(_)), None))
         }
         _ => false,
-    }
-}
-
-fn extract_function_idx_from_type(vt: Option<&ValueType>) -> Option<FunctionIndex> {
-    match vt? {
-        ValueType::Function(Some(idx)) => Some(*idx),
-        ValueType::Union(parts) => parts.iter().find_map(|p| {
-            if let ValueType::Function(Some(idx)) = p { Some(*idx) } else { None }
-        }),
-        _ => None,
     }
 }
 

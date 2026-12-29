@@ -216,12 +216,12 @@ end
 local Module = {}
 ---Fires the thing.
 function Module:OnFire(n) end
---              ^ hover: (method) function OffModule:OnFire(n)
+--              ^ hover: (method) function OffModule:OnFire(n: number)
 function Module:Run()
     if self.OnFire then
         self:OnFire(1)
-        --   ^ hover: (method) function OffModule:OnFire(n)  def: local
-        --          ^ sig: fun(n)
+        --   ^ hover: (method) function OffModule:OnFire(n: number)  def: local
+        --          ^ sig: fun(n: number)
     end
 end
 Module:OnFire(2)

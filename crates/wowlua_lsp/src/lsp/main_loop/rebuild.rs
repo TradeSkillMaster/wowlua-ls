@@ -76,8 +76,31 @@ pub(super) fn global_semantic_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool
         && x.is_meta == y.is_meta
 }
 
+/// Not of element stores, which every call given a field looks like
+/// ([`element_stores_changed`]).
 pub(super) fn globals_match(a: &[ExternalGlobal], b: &[ExternalGlobal]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| global_semantic_eq(x, y))
+    let (a, b) = (declaring_globals(a), declaring_globals(b));
+    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| global_semantic_eq(x, y))
+}
+
+/// The entries that declare something: all but the element stores.
+fn declaring_globals(globals: &[ExternalGlobal]) -> Vec<&ExternalGlobal> {
+    globals.iter().filter(|g| !matches!(g.kind, ExternalGlobalKind::ElementStore { .. })).collect()
+}
+
+/// The names of the fields a file started or stopped storing elements into, by
+/// assignment or through a function known to store (`PreResolvedGlobals::stores_elements`).
+/// An edit to any other call given a field (`Update(self.label, text)`) changes nothing.
+pub(super) fn element_stores_changed(old: &[ExternalGlobal], new: &[ExternalGlobal], known: &PreResolvedGlobals) -> HashSet<String> {
+    fn stored<'g>(globals: &'g [ExternalGlobal], known: &PreResolvedGlobals) -> HashSet<(&'g String, &'g Option<String>)> {
+        globals.iter()
+            .filter_map(|g| match &g.kind {
+                ExternalGlobalKind::ElementStore { field, callee, owner } if known.stores_elements(callee) => Some((field, owner)),
+                _ => None,
+            })
+            .collect()
+    }
+    stored(old, known).symmetric_difference(&stored(new, known)).map(|(field, _)| (*field).clone()).collect()
 }
 
 /// A `@param` apart from its description, which only hover and signature help show.
@@ -107,7 +130,8 @@ pub(super) fn global_display_eq(x: &ExternalGlobal, y: &ExternalGlobal) -> bool 
 }
 
 pub(super) fn globals_display_match(a: &[ExternalGlobal], b: &[ExternalGlobal]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| global_display_eq(x, y))
+    let (a, b) = (declaring_globals(a), declaring_globals(b));
+    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| global_display_eq(x, y))
 }
 
 /// Compare two class declarations on the fields that affect analysis results,
@@ -224,7 +248,7 @@ where
 }
 
 pub(super) fn globals_changed_names(old: &[ExternalGlobal], new: &[ExternalGlobal]) -> HashSet<String> {
-    diff_changed_names(old, new, |g| g.name.as_str(), global_semantic_eq)
+    diff_changed_names(&declaring_globals(old), &declaring_globals(new), |g| g.name.as_str(), |x, y| global_semantic_eq(x, y))
 }
 
 pub(super) fn classes_changed_names(old: &[ClassDecl], new: &[ClassDecl]) -> HashSet<String> {
@@ -383,7 +407,10 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
         }
     }
 
-    let globals_changed = ws.ws_file_globals.get(&file_path)
+    let stores_changed = ws.ws_file_globals.get(&file_path)
+        .map(|old| element_stores_changed(old, &new_globals, &ws.pre_globals))
+        .unwrap_or_default();
+    let globals_changed = !stores_changed.is_empty() || ws.ws_file_globals.get(&file_path)
         .is_none_or(|old| !globals_match(old, &new_globals));
     let classes_changed = ws.ws_file_classes.get(&file_path)
         .is_none_or(|old| !classes_match(old, &scan.classes));
@@ -411,11 +438,15 @@ pub(super) fn update_file_scan(uri: &lsp_types::Uri, root: crate::syntax::Syntax
     // new values. These drive *which files* are re-analyzed, not *whether* we
     // rebuild — that is still decided by the `*_changed` booleans above.
     let changed_decl_names: HashSet<String> = {
-        let mut names = HashSet::default();
+        // A store changes what the files naming the field read.
+        let mut names = stores_changed;
         if globals_changed {
             match ws.ws_file_globals.get(&file_path) {
                 Some(old) => names.extend(globals_changed_names(old, &new_globals)),
-                None => names.extend(new_globals.iter().map(|g| g.name.clone())),
+                None => names.extend(new_globals.iter().map(|g| match &g.kind {
+                    ExternalGlobalKind::ElementStore { field, .. } => field.clone(),
+                    _ => g.name.clone(),
+                })),
             }
         }
         if classes_changed {

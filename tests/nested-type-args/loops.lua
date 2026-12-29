@@ -29,4 +29,7 @@ local function loops(view)
 	for _, record in ipairs(view.records) do
 		_ = record.query:Get("label")
 	end
+	for _, query in ipairs(view.sharedInserts) do
+		_ = query:Get("label")
+	end
 end

@@ -3895,6 +3895,31 @@ mod tests {
         assert!(ws.ws_file_self_fields.contains_key(&file_path), "an edit of a file holding too-deep code keeps its instance fields");
     }
 
+    /// A file starting to store into a field's table changes what the files reading the
+    /// field get, so it must name the field; any other call given a field, which the scan
+    /// records alike, must not rebuild anything.
+    #[test]
+    fn element_store_edits_name_the_field() {
+        let mut ws = WorkspaceState::for_test(Some(PathBuf::from("/project")));
+        let uri: lsp_types::Uri = "file:///project/test.lua".parse().unwrap();
+        let mut rebuild = |body: &str| {
+            let src = format!("---@generic T\n---@param list T[]\n---@param value T\n---@stores-into 1\nfunction Push(list, value) end\nfunction Fill(view, value)\n{body}\nend\n");
+            let tree = crate::syntax::parser::parse(&src);
+            maybe_rebuild_workspace(&uri, crate::syntax::SyntaxNode::new_root(&tree), &mut ws)
+        };
+        let names = |scope: RebuildScope| match scope {
+            RebuildScope::Incremental(names) => { let mut names: Vec<String> = names.into_iter().collect(); names.sort(); names }
+            RebuildScope::Full => panic!("expected Incremental scope, got Full"),
+            RebuildScope::None => Vec::new(),
+        };
+        let _ = rebuild("");
+        assert_eq!(names(rebuild("Update(view.label, value)")), Vec::<String>::new());
+        assert_eq!(names(rebuild("Refresh(view.title, value)")), Vec::<String>::new());
+        assert_eq!(names(rebuild("view.items[2] = value")), ["items"]);
+        assert_eq!(names(rebuild("Push(view.rows, value)")), ["items", "rows"]);
+        assert_eq!(names(rebuild("")), ["rows"]);
+    }
+
     #[test]
     fn secret_annotation_edits_trigger_rebuild() {
         // A `@secret-*` edit changes other files' analysis (guard narrowing,

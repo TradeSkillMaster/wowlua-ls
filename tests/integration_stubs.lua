@@ -552,7 +552,7 @@ local _, ns2 = ...
 ---@param ... any
 local function _nsVarargScope(...)
     local nsInFunc = select(2, ...)
-    --    ^ hover: (local) nsInFunc: ?
+    --    ^ hover: (local) nsInFunc: any
     return nsInFunc
 end
 _nsVarargScope()

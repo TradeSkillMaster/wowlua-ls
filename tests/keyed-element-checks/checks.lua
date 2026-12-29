@@ -276,3 +276,19 @@ local function findOwnerAgain()
     end
     return name, size
 end
+
+-- Nor is one on a value of a typed `...`, which the caller may leave out.
+---@param ... CheckedRecord
+local function checkVarargs(...)
+    local first, second = ...
+    --           ^ hover: (local) second: CheckedRecord
+    if not second then return end
+    local third = select(3, ...)
+    if third then takeString(third.name) end
+    local fourth = select(4, ...) or first
+    if (...) then takeString(fourth.name) end
+    local hasThird = third and true or false
+    --    ^ hover: (local) hasThird: boolean
+    if hasThird then takeNumber(1) end
+    while first do first = nil end
+end

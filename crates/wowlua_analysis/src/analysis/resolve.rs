@@ -123,6 +123,7 @@ impl<'a> Analysis<'a> {
         self.resolving_exprs.resize(self.ir.exprs.len(), false);
         self.type_overlay_element_fields();
         let field_maps = self.collect_deferred_element_writes();
+        self.foreign_filled_tables = self.ir.foreign_filled_tables();
         self.collect_table_call_args(&field_maps);
 
         // Warm the per-file symbol overlay for any call-typed globals
@@ -399,10 +400,10 @@ impl<'a> Analysis<'a> {
                                     }
                     }
                 }
-                // Propagate param types from class field annotations to
-                // inline functions in table constructors (e.g. `---@type X`
-                // above `local x = { handler = function(self, arg) end }`).
-                if self.infer_table_constructor_field_params() {
+                // Type the params of functions written where a type declares one
+                // (`---@type X` above `local x = { handler = function(self, arg) end }`).
+                self.note_expected_constructor_classes();
+                if self.type_declared_function_params() {
                     new_resolution = true;
                 }
                 // Before giving up, try backward param-type inference
@@ -1305,9 +1306,13 @@ impl<'a> Analysis<'a> {
     /// `ty`, what the elements of `table` read as from some of the writes into it, with
     /// its classes' type args only where every write has them: a list a constructor
     /// starts (`{ NewPool("Frame") }`) is read by its elements, whatever is added later.
+    /// Without them where other files write into the table too.
     pub(super) fn with_agreed_type_args(&mut self, table: TableIndex, ty: ValueType) -> ValueType {
         if table.is_external() || !self.ir.holds_instance(&ty) {
             return ty;
+        }
+        if self.foreign_filled_tables.contains(&table) {
+            return self.ir.split_instance(ty).0;
         }
         let mut writes = self.ir.tables[table.val()].array_fields.clone();
         writes.extend(self.ir.bracket_key_fields.get(&table).into_iter().flatten().map(|&(_, value)| value));
@@ -5272,7 +5277,14 @@ impl<'a> Analysis<'a> {
             }
             _ => {}
         }
-        let Expr::BracketIndex { table, literal_key, .. } = self.expr(element).clone() else { return false };
+        let (table, literal_key) = match self.expr(element) {
+            Expr::BracketIndex { table, literal_key, .. } => (*table, literal_key.clone()),
+            Expr::VarArgs(..) | Expr::FunctionCall { .. } => {
+                self.resolve_expr(element);
+                return self.ir.declared_vararg_reads.contains(&element);
+            }
+            _ => return false,
+        };
         match self.resolve_expr(table).map(|ty| ty.strip_nil().into_strip_opaque()) {
             Some(ValueType::Table(Some(idx))) => {
                 self.table(idx).value_type.is_some() && literal_key.is_none_or(|key| !self.ir.has_field(idx, &key))
@@ -6096,7 +6108,9 @@ impl<'a> Analysis<'a> {
         self.ir.explicit_map_value_type(&table_indices)
     }
 
-    /// Resolve `Expr::VarArgs`: file-level `...` (addonName/addonTable) or event-payload vararg types.
+    /// Resolve `Expr::VarArgs`: file-level `...` (addonName/addonTable), an event's payload,
+    /// or the type the function declares for its `...`. As an element read off a list, a
+    /// value the call may not have passed takes the declared type.
     fn resolve_varargs(&mut self, expr_id: ExprId, ret_index: usize, file_level: bool) -> Option<ValueType> {
         if file_level {
             // WoW passes (addonName: string, addonTable: table) at file scope
@@ -6114,12 +6128,13 @@ impl<'a> Analysis<'a> {
                 _ => Some(ValueType::Nil),
             }
         } else {
-            if let Some(&scope_idx) = self.ir.varargs_scope.get(&expr_id)
-                && let Some(vt) = self.find_event_vararg_type(scope_idx, ret_index)
-            {
+            let scope_idx = *self.ir.varargs_scope.get(&expr_id)?;
+            if let Some(vt) = self.find_event_vararg_type(scope_idx, ret_index) {
                 return Some(vt);
             }
-            None
+            let declared = self.declared_vararg_type(scope_idx)?;
+            self.ir.declared_vararg_reads.insert(expr_id);
+            Some(declared)
         }
     }
 
@@ -6533,7 +6548,12 @@ impl<'a> Analysis<'a> {
         };
         if let Some(table_arg) = table_arg_expr
             && let Some(arg_type) = self.resolve_expr(table_arg) {
-                let table_indices = super::table_indices_from_type(&arg_type);
+                let mut table_indices = super::table_indices_from_type(&arg_type);
+                // An addon's own iterator over a table of values most likely walks it, but
+                // one given an object (`Parents(frame)`) walks something else.
+                if state_eid.is_none() && !self.returns_generic_iterator(iter_call) {
+                    table_indices.retain(|&ti| !self.is_object_class(ti));
+                }
                 if !table_indices.is_empty() {
                     let list_only = self.iterates_list(iter_call);
                     match var_idx {
@@ -6561,6 +6581,29 @@ impl<'a> Analysis<'a> {
                 }
             }
         None
+    }
+
+    /// Whether `idx` is of a class whose values are objects rather than a table of values
+    /// that has a class (an `@enum`, a `---@class` constructor of constants, a map): it
+    /// has a parent, a declared field or a method.
+    fn is_object_class(&self, idx: TableIndex) -> bool {
+        let table = self.table(idx);
+        let Some(class) = &table.class_name else { return false };
+        table.value_type.is_none() && table.enum_kind == EnumKind::NotEnum
+            && (!table.parent_classes.is_empty()
+                || self.ir.ext.declared_class_fields.get(class).is_some_and(|fields| !fields.is_empty())
+                || table.fields.values().any(|fi| {
+                    fi.annotation_text.is_some()
+                        || matches!(fi.annotation, Some(ValueType::Function(_)))
+                        || matches!(self.expr(fi.expr), Expr::FunctionDef(_) | Expr::Literal(ValueType::Function(_)))
+                }))
+    }
+
+    /// Whether a loop's iterator call returns a function typed by its own type variables
+    /// (`pairs(t)`'s `fun(...): K, V`).
+    fn returns_generic_iterator(&mut self, iter_call: ExprId) -> bool {
+        matches!(self.resolve_expr(iter_call), Some(ValueType::Function(Some(func)))
+            if self.func(func).return_annotations.iter().any(ValueType::contains_type_variable))
     }
 
     /// Whether a loop's iterator call takes a list (`ipairs(t)`), meeting none of its
@@ -6681,6 +6724,22 @@ impl<'a> Analysis<'a> {
             }
         }
         None
+    }
+
+    /// The type the function around `scope_idx` declares for its `...`.
+    fn declared_vararg_type(&self, scope_idx: ScopeIndex) -> Option<ValueType> {
+        let function = self.ir.ancestor_scopes(scope_idx).find(|s| self.function_starts.contains_key(s))?;
+        self.vararg_types.get(&function).cloned()
+    }
+
+    /// The type of any value a call returns of the `...` it is given for a `---@param ...
+    /// returns<F>` (`select(i, ...)`): the one declared for the `...` it passes on.
+    pub(super) fn passed_on_vararg_type(&self, func_idx: FunctionIndex, args: &[ExprId], self_offset: usize) -> Option<ValueType> {
+        let func = self.func(func_idx);
+        if !matches!(func.vararg_projection, Some(ProjectionKind::Return(..))) { return None; }
+        let [passed] = args.get(func.args.len().checked_sub(self_offset)?..)? else { return None };
+        if !matches!(self.ir.expr(*passed), Expr::VarArgs(_, false)) { return None; }
+        self.declared_vararg_type(*self.ir.varargs_scope.get(passed)?)
     }
 
     fn find_event_vararg_type(&self, scope_idx: ScopeIndex, ret_index: usize) -> Option<ValueType> {

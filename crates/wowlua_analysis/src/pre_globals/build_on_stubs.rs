@@ -2035,6 +2035,8 @@ impl<'a> BuildOnStubsContext<'a> {
             built_types: ws_classes.iter().filter(|class| class.built).map(|class| class.name.clone()).collect(),
             inferred_ctor_entries,
             deferred_table_fields,
+            element_stores: HashMap::default(),
+            storing_functions: HashSet::default(),
             deferred_slot_fields,
             deferred_slot_globals,
             call_global_instances,
@@ -2048,6 +2050,48 @@ impl<'a> BuildOnStubsContext<'a> {
 }
 
 impl PreResolvedGlobals {
+    /// [`Self::element_stores`] of a workspace: its stores by a `@stores-into` callee, or
+    /// by none.
+    fn element_stores_of(&self, ws_globals: &[crate::annotations::ExternalGlobal]) -> HashMap<String, Vec<super::ElementStore>> {
+        let mut stores: HashMap<String, Vec<super::ElementStore>> = HashMap::default();
+        for g in ws_globals {
+            let crate::annotations::ExternalGlobalKind::ElementStore { field, callee, owner } = &g.kind else { continue };
+            if let Some(path) = &g.source_path
+                && self.stores_elements(callee)
+            {
+                let store = super::ElementStore { file: path.clone(), owner: owner.clone() };
+                let stores = stores.entry(field.clone()).or_default();
+                if !stores.contains(&store) {
+                    stores.push(store);
+                }
+            }
+        }
+        stores
+    }
+
+    /// Whether an `ExternalGlobalKind::ElementStore` through `callee` stores anything: it
+    /// is an assignment (no callee), or names a global function storing into an argument
+    /// (`tinsert`, `table.insert`; `Function::stores_into`), or has the name of such a
+    /// function of the workspace, whose namespace each file may call otherwise.
+    pub fn stores_elements(&self, callee: &[String]) -> bool {
+        let [root, path @ ..] = callee else { return true };
+        if callee.last().is_some_and(|name| self.storing_functions.contains(name)) { return true; }
+        let Some(sym) = self.scope0_symbols.get(&SymbolIdentifier::Name(root.clone())) else { return false };
+        let Some(version) = self.symbols[sym.ext_offset()].versions.last() else { return false };
+        let value_of = |ty: Option<&ValueType>, expr: Option<ExprId>| match (ty, expr.map(|e| &self.exprs[e.ext_offset()])) {
+            (Some(ty), _) | (None, Some(Expr::Literal(ty))) => Some(ty.clone()),
+            (None, Some(Expr::FunctionDef(func))) => Some(ValueType::Function(Some(*func))),
+            _ => None,
+        };
+        let mut value = value_of(version.resolved_type.as_ref(), version.type_source);
+        for name in path {
+            let Some(ValueType::Table(Some(table))) = value else { return false };
+            let Some(field) = self.tables[table.ext_offset()].fields.get(name) else { return false };
+            value = value_of(field.annotation.as_ref(), Some(field.expr));
+        }
+        matches!(value, Some(ValueType::Function(Some(func))) if self.functions[func.ext_offset()].stores_into.is_some())
+    }
+
     pub fn build_on_stubs(
         stubs_base: &PreResolvedGlobals,
         ws_globals: &[crate::annotations::ExternalGlobal],
@@ -2092,6 +2136,14 @@ impl PreResolvedGlobals {
         let method_stub_overrides = std::mem::take(&mut ctx.method_stub_overrides);
         let mut pg = ctx.finish(ws_classes, ws_globals);
         pg.returns_enum_paths = returns_enum_paths;
+        pg.storing_functions = ws_globals.iter()
+            .filter(|g| g.stores_into.is_some())
+            .map(|g| match &g.kind {
+                crate::annotations::ExternalGlobalKind::Method(_, name, _) => name.clone(),
+                _ => g.name.clone(),
+            })
+            .collect();
+        pg.element_stores = pg.element_stores_of(ws_globals);
         // Record every workspace definition site per global/alias name (independent
         // of the name-dedup that registration applies) so go-to-definition can
         // offer all of them when a name is defined in more than one file.

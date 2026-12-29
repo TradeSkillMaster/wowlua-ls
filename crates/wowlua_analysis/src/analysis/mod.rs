@@ -16,6 +16,7 @@ pub mod element_writes;
 pub mod layered_map;
 pub mod upvalues;
 pub mod overrides;
+pub mod declared_functions;
 
 #[cfg(test)]
 mod proptests;
@@ -1117,6 +1118,10 @@ pub struct Ir {
     pub write_keyed_tables: HashSet<TableIndex>,
     /// Scope in which each VarArgs expression was created (for event-param narrowing).
     pub varargs_scope: HashMap<ExprId, ScopeIndex>,
+    /// The reads of a function's `...`, and the calls passing it on (`select(i, ...)`),
+    /// typed by what it is declared to hold: nil all the same where the caller passes
+    /// fewer values, like an element past a list's end.
+    pub declared_vararg_reads: HashSet<ExprId>,
     /// Display alias for event type parameters. When a symbol's type is `String(None)`
     /// but originated from an event type alias (e.g. `FrameEvent`, `WowEvent`),
     /// this stores the alias name so hover shows `WowEvent` instead of `string`.
@@ -2638,6 +2643,44 @@ impl Ir {
             };
         }
         None
+    }
+
+    /// Whether an object of the class named `owner` may be the one `holder` describes: a
+    /// class the other inherits from, or a `holder` that isn't a class.
+    fn may_share_fields(&self, holder: TableIndex, owner: &str) -> bool {
+        let Some(&owner) = self.classes.get(owner).or_else(|| self.ext.classes.get(owner)) else { return true };
+        self.table(holder).class_name.is_none() || self.is_subclass_of(holder, owner) || self.is_subclass_of(owner, holder)
+    }
+
+    /// The tables of this file held in a field other files store elements into
+    /// (`PreResolvedGlobals::element_stores`).
+    pub(super) fn foreign_filled_tables(&self) -> HashSet<TableIndex> {
+        let mut filled = HashSet::default();
+        if self.ext.element_stores.is_empty() {
+            return filled;
+        }
+        let own = self.tables.iter().enumerate().map(|(i, table)| (TableIndex(i), &table.fields));
+        let overlaid = self.overlay_fields.iter().map(|(&table, fields)| (table, fields));
+        for (holder, name, fi) in own.chain(overlaid).flat_map(|(table, fields)| fields.iter().map(move |(name, fi)| (table, name, fi))) {
+            let Some(stores) = self.ext.element_stores.get(name) else { continue };
+            let foreign = |store: &crate::pre_globals::ElementStore| {
+                Some(store.file.as_path()) != self.file_path.as_deref()
+                    && store.owner.as_ref().is_none_or(|owner| self.may_share_fields(holder, owner))
+            };
+            if !stores.iter().any(foreign) {
+                continue;
+            }
+            for &write in std::iter::once(&fi.expr).chain(&fi.extra_exprs) {
+                let mut values = vec![write];
+                while let Some(value) = values.pop() {
+                    match self.expr(self.ungrouped(value)) {
+                        Expr::BinaryOp { op: crate::ast::Operator::Or, lhs, rhs } => values.extend([*lhs, *rhs]),
+                        _ => filled.extend(self.find_table_index(value).filter(|table| !table.is_external())),
+                    }
+                }
+            }
+        }
+        filled
     }
 
     /// Whether `expr` reads a field of another file's list: one the workspace scan
@@ -5886,6 +5929,15 @@ pub struct Analysis<'a> {
     /// them. Only the type args of an element are checked against it
     /// (`with_agreed_type_args`).
     added_elements: HashMap<TableIndex, AddedElements>,
+    /// The functions written to fields (`view.onClick = function(row) end`).
+    function_writes: Vec<declared_functions::FunctionWrite>,
+    /// The type a function's `...` is declared to hold, by the function's scope.
+    vararg_types: HashMap<ScopeIndex, ValueType>,
+    /// The declaration of a field a function this file defines on it took the place of
+    /// (`define_function_field`): its expression and its type.
+    replaced_declarations: HashMap<(TableIndex, String), (ExprId, ValueType)>,
+    /// [`Ir::foreign_filled_tables`], as the fixpoint starts.
+    foreign_filled_tables: HashSet<TableIndex>,
     /// The (call, argument position) of each argument indexed in `table_call_args`.
     table_arg_calls: HashMap<ExprId, (ExprId, usize)>,
     /// The calls passing each table of `table_call_args` as an argument, which may fill
@@ -6260,6 +6312,7 @@ impl<'a> Analysis<'a> {
                 local_redeclarations: HashSet::default(),
                 write_keyed_tables: HashSet::default(),
                 varargs_scope: HashMap::default(),
+                declared_vararg_reads: HashSet::default(),
                 event_type_display: HashMap::default(),
                 addon_table_override,
                 addon_ns_views: HashSet::default(),
@@ -6338,6 +6391,10 @@ impl<'a> Analysis<'a> {
             passthrough_candidates: None,
             table_call_args: HashMap::default(),
             added_elements: HashMap::default(),
+            function_writes: Vec::new(),
+            vararg_types: HashMap::default(),
+            replaced_declarations: HashMap::default(),
+            foreign_filled_tables: HashSet::default(),
             table_arg_calls: HashMap::default(),
             table_fill_calls: HashMap::default(),
             call_element_write_memo: HashMap::default(),

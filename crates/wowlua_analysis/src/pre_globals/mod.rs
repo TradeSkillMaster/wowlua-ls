@@ -234,6 +234,14 @@ pub struct CallbackEventSet {
     pub complete: bool,
 }
 
+/// Elements a file stores into the table a field holds (`PreResolvedGlobals::element_stores`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementStore {
+    pub file: PathBuf,
+    /// The class whose method stores into its own field, if known.
+    pub owner: Option<String>,
+}
+
 // ── Pre-resolved External Globals ─────────────────────────────────────────────
 //
 // Built once at startup from workspace scan results. Contains pre-built
@@ -563,6 +571,17 @@ pub struct PreResolvedGlobals {
     /// (`build_per_addon_tables`). Runtime only — `#[serde(skip)]`.
     #[serde(skip)]
     pub deferred_table_fields: HashMap<ExprId, Vec<PathBuf>>,
+    /// The names of the fields whose tables files store elements into (`t.f[k] = v`,
+    /// `tinsert(t.f, v)`; `ExternalGlobalKind::ElementStore`) → the files doing so. What
+    /// a file stores into a table another one builds isn't part of its type, so the type
+    /// args of its elements, which may differ there, aren't known
+    /// (`Analysis::with_agreed_type_args`). Runtime only — `#[serde(skip)]`.
+    #[serde(skip)]
+    pub element_stores: HashMap<String, Vec<ElementStore>>,
+    /// The names of the workspace's functions storing into an argument
+    /// (`---@stores-into`), without what they are defined on.
+    #[serde(skip)]
+    pub storing_functions: HashSet<String>,
     /// Fields of the addon namespace and of workspace global tables, at any depth,
     /// keyed by the field's coarse expr like `deferred_table_fields`: the files
     /// writing each. A read in another file takes the union of the values those
@@ -3791,6 +3810,8 @@ impl BuildContext {
             built_types: HashSet::default(),
             inferred_ctor_entries: HashMap::default(),
             deferred_table_fields: HashMap::default(),
+            element_stores: HashMap::default(),
+            storing_functions: HashSet::default(),
             deferred_slot_fields: HashMap::default(),
             deferred_slot_globals: HashMap::default(),
             call_global_instances: HashMap::default(),
@@ -4356,6 +4377,8 @@ impl PreResolvedGlobals {
             built_types: HashSet::default(),
             inferred_ctor_entries: HashMap::default(),
             deferred_table_fields: HashMap::default(),
+            element_stores: HashMap::default(),
+            storing_functions: HashSet::default(),
             deferred_slot_fields: HashMap::default(),
             deferred_slot_globals: HashMap::default(),
             call_global_instances: HashMap::default(),

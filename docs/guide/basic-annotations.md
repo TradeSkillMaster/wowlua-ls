@@ -83,6 +83,39 @@ function forEach(handler) end
 function configure(opts) end
 ```
 
+### Variadic parameters
+
+`@param ...` types every value the function receives in `...`. The arguments passed there are checked, and values read from `...` have that type:
+
+```lua
+---@param ... string
+local function join(...)
+    local first, second = ...   -- both string
+    local third = select(3, ...) -- string
+    for _, part in ipairs({ ... }) do
+        -- part: string
+    end
+end
+```
+
+### Functions assigned to a typed field
+
+When a field, variable or return value is declared as a function, the function you write there doesn't need its own `@param`s:
+
+```lua
+---@class RowView
+---@field onClick fun(row: Row, button: string)
+
+---@param view RowView
+local function setup(view)
+    view.onClick = function(row, button)
+        -- row: Row, button: string
+    end
+end
+```
+
+This also works for functions inside a table whose type is declared, and for lists and maps of functions. A `@param` you do write wins.
+
 ## `@return`: Return types
 
 Declare what a function returns:

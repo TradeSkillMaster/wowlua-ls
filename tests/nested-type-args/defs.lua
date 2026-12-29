@@ -34,10 +34,12 @@ function NtaInherited() end
 
 ---@return NtaQuery<NtaRow>
 function NtaRows() end
+---@return string
+function NtaKey() end
 ---@return NtaQuery<NtaOther>
 function NtaOthers() end
 
----@class NtaView
+---@class NtaView: NtaViewBase
 ---@field list NtaQuery<NtaRow>[]
 ---@field map table<string, NtaQuery<NtaRow>>
 ---@field shape {q: NtaQuery<NtaRow>, maybe?: NtaQuery<NtaRow>}
@@ -58,6 +60,20 @@ function NtaView:Init()
 	self.inherited = { NtaRows(), NtaInherited() }
 	self.extended = { NtaRows() }
 	self.extended[2] = NtaOthers()
+	self.shared = { NtaRows() }
+	self.sharedMap = {}
+	self.sharedMap[NtaKey()] = NtaRows()
+	self.sharedInserts = {}
+	self.sharedInserts[1] = NtaRows()
+	_ = self.shared[2]:Get("label")
+	self.scoped = { NtaRows() }
+	self.unshared = { NtaRows() }
+	self.assigned = { NtaRows() }
+	self.pushed = { NtaRows() }
+	self.namesake = { NtaRows() }
+	self.inBase = { NtaRows() }
+	self.inDerived = { NtaRows() }
+	self.inMixin = { NtaRows() }
 	self.records = { { query = NtaRows(), id = 1 }, { query = NtaOthers(), id = 2 } }
 end
 ---@param func fun(query: NtaQuery<NtaRow>)

@@ -8,6 +8,7 @@ use crate::types::*;
 use super::Analysis;
 use super::{NarrowMap, NarrowTarget};
 use super::{ConditionKind, ExitElse};
+use super::overrides::MethodOf;
 use crate::syntax::stack::ensure_sufficient_stack;
 
 // ── IR Building (Phase 1) ──────────────────────────────────────────────────────
@@ -365,6 +366,7 @@ impl<'a> Analysis<'a> {
                 let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
                 let func_idx = FunctionIndex(self.ir.functions.len() - 1);
                 self.apply_annotations(func_idx, scope_idx, assign.syntax());
+                self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
                 let expr_id = self.ir.push_expr(Expr::FunctionDef(func_idx));
                 self.ir.set_type_source(symbol_idx, expr_id);
                 if let Some(inner_block) = func.block() {
@@ -1314,7 +1316,7 @@ impl<'a> Analysis<'a> {
                 } else {
                     None
                 };
-                let method = self.method_class(&names, scope_idx).map(|class| (class, field_name.as_str()));
+                let method = self.method_class(&names, scope_idx).map(|class| MethodOf { class, name: field_name.as_str(), on_value: false });
                 self.apply_annotations_with_owner(func_idx, scope_idx, func.syntax(), owner_class_owned.as_deref(), method);
                 let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
                 // The definition is a write of the field, as the workspace sees it
@@ -1426,7 +1428,7 @@ impl<'a> Analysis<'a> {
                         };
                         // Defined in a function, it may be on an object whose class is only
                         // known later (`local self = setmetatable({}, Class)`).
-                        if self.define_function_field(table_idx, &names, scope_idx, fi) || func_id.is_some() {
+                        if self.define_function_field(table_idx, &names, scope_idx, fi, false) || func_id.is_some() {
                             self.record_function_write(&names, scope_idx, func_def_expr);
                         }
                         let func_r = func.syntax().text_range();
@@ -2128,6 +2130,17 @@ impl<'a> Analysis<'a> {
         self.ir.bracket_index_sites.iter().rev().find(|&&(_, s, e)| (s, e) == range).map(|&(key, _, _)| key)
     }
 
+    /// Record `value`, a function or what may hold one, assigned to the field `ident`
+    /// names, whose table may declare its type (`type_declared_function_params`).
+    fn record_declared_function_write(&mut self, ident: Identifier<'a>, value: ExprId, scope_idx: ScopeIndex) {
+        if ident.has_prefix_expr_base() || ident.calls_anything() { return; }
+        let names = ident.names();
+        if let Some(table) = ident.syntax().children().next().and_then(|base| self.field_chain_expr(base, scope_idx)) {
+            let field = if ident.has_non_string_bracket_tail() { None } else { names.last().cloned() };
+            self.function_writes.push(super::declared_functions::FunctionWrite { table, field, value });
+        }
+    }
+
     /// The read of a write target's `a.b.c` or `a.b[k]` chain, built without recording a
     /// field access site.
     fn field_chain_expr(&mut self, node: SyntaxNode<'a>, scope_idx: ScopeIndex) -> Option<ExprId> {
@@ -2255,16 +2268,22 @@ impl<'a> Analysis<'a> {
         narrow_rhs_expr_id: &mut Option<ExprId>,
     ) {
         let AssignCtx { assign, scope_idx, func_id, constructor_of, stmt_index, .. } = ctx;
-        let AssignTarget { ident, names, .. } = target;
+        let AssignTarget { ident, names, index, expression, .. } = target;
         let root_name = &names[0];
         let field_name = &names[names.len() - 1];
         let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
         let func_idx = FunctionIndex(self.ir.functions.len() - 1);
         let method = (!ident.is_indexed_expression()).then(|| self.method_class(names, scope_idx)).flatten()
-            .map(|class| (class, field_name.as_str()));
+            .map(|class| MethodOf {
+                class,
+                name: field_name.as_str(),
+                on_value: !self.names_class_table(&names[..names.len() - 1], scope_idx),
+            });
         self.apply_annotations_with_owner(func_idx, scope_idx, assign.syntax(), None, method);
+        self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
         let func_def_expr = self.ir.push_expr(Expr::FunctionDef(func_idx));
         *narrow_rhs_expr_id = Some(func_def_expr);
+        self.record_declared_function_write(ident, func_def_expr, scope_idx);
         self.record_sub_field_write(ident, names, func_def_expr, scope_idx);
         if let Some(table_idx) = self.ir.find_method_receiver_table(root_name, scope_idx) {
             if names.len() > 2 {
@@ -2297,7 +2316,7 @@ impl<'a> Analysis<'a> {
                     description: None,
                     from_scan: false,
                 };
-                self.define_function_field(table_idx, names, scope_idx, fi);
+                self.define_function_field(table_idx, names, scope_idx, fi, true);
                 let ident_r = ident.syntax().text_range();
                 let func_r = func.syntax().text_range();
                 let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
@@ -2420,9 +2439,21 @@ impl<'a> Analysis<'a> {
     /// its hover, signature and definition show. Defined on the class's own table, which every
     /// instance reads it from, the function does replace the type, but a table literal
     /// still may leave it out (`Ir::omittable_functions`).
+    /// The parameters of a function `assigned` there, a value given for the declaration,
+    /// are typed by it; a method defined there is what it describes, and stays as written
+    /// (as `inherit_param_annotations` leaves it).
     /// Returns whether the declaration was kept.
-    fn define_function_field(&mut self, table_idx: TableIndex, names: &[String], scope_idx: ScopeIndex, mut fi: FieldInfo) -> bool {
+    fn define_function_field(&mut self, table_idx: TableIndex, names: &[String], scope_idx: ScopeIndex, mut fi: FieldInfo, assigned: bool) -> bool {
         let field_name = &names[names.len() - 1];
+        if let Some((expr, declared)) = self.ir.get_field(table_idx, field_name)
+            .filter(|f| !f.scan_inferred())
+            .and_then(|f| Some((f.expr, f.annotation.clone()?)))
+        {
+            if assigned && let Expr::FunctionDef(func) = *self.ir.expr(fi.expr) {
+                self.type_params_as_declared(func, &declared, Some(&ValueType::Table(Some(table_idx))));
+            }
+            self.replaced_declarations.entry((table_idx, field_name.clone())).or_insert((expr, declared));
+        }
         let declared = self.ir.get_field(table_idx, field_name)
             .filter(|f| !f.scan_inferred()
                 && f.annotation.as_ref().is_some_and(|ann| f.lateinit || ann.contains_nil()))
@@ -2550,6 +2581,11 @@ impl<'a> Analysis<'a> {
         // falls back to the expression type, creating a misleading display.
         let inline_annotation_text = if inline_annotation.is_some() { inline_annotation_text } else { None };
         let declared = inline_annotation.clone().or(declared_class);
+        if matches!(expr, Expression::TableConstructor(_) | Expression::BinaryExpression(_))
+            && expr.syntax().descendants().any(|node| node.kind() == SyntaxKind::FunctionDefinition)
+        {
+            self.record_declared_function_write(ident, expr_id, scope_idx);
+        }
         self.record_sub_field_write(ident, names, expr_id, scope_idx);
         if names.len() > 2 {
             self.record_named_element_write(&ctx, &target, expr_id);
@@ -3134,6 +3170,7 @@ impl<'a> Analysis<'a> {
             let new_scope_idx = self.insert_function_definition(func, scope_idx, false);
             let func_idx = FunctionIndex(self.ir.functions.len() - 1);
             self.apply_annotations(func_idx, scope_idx, assign.syntax());
+            self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
             let expr_id = self.ir.push_expr(Expr::FunctionDef(func_idx));
             self.ir.set_type_source(symbol_idx, expr_id);
             self.record_target_value(ident, expr_id, Self::write_is_annotated(&ctx, &target), None);
@@ -4142,15 +4179,15 @@ impl<'a> Analysis<'a> {
     }
 
     /// Give the function `func_idx` the annotations written on it. `method` is the
-    /// class it is a method of and its name there, whose parents' method it overrides
+    /// one of a class it defines, whose parents' method it overrides
     /// (`inherit_param_annotations`).
-    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>, method: Option<(TableIndex, &str)>) {
+    pub(super) fn apply_annotations_with_owner(&mut self, func_idx: FunctionIndex, _scope_idx: ScopeIndex, node: SyntaxNode<'_>, owner_class_name: Option<&str>, method: Option<MethodOf<'_>>) {
         if let Some(name) = owner_class_name {
             self.function_owner_class.insert(func_idx, name.to_string());
         }
         let mut annotations = extract_annotations(node);
-        if let Some((class, name)) = method {
-            self.inherit_param_annotations(func_idx, class, name, &mut annotations);
+        if let Some(method) = method {
+            self.inherit_param_annotations(func_idx, method, &mut annotations);
         }
         let generics = &annotations.generics;
 
@@ -4210,6 +4247,14 @@ impl<'a> Analysis<'a> {
                 self.ir.functions[func_idx.val()].vararg_description = p.description.clone();
                 if !self.ir.param_is_inherited(func_idx, func_args.len()) {
                     self.vararg_user_annotated_fns.insert(func_idx);
+                }
+                // `params<E>` is `any` here: what it gives depends on the event.
+                let says_any = matches!(&p.typ, AnnotationType::Simple(name) if name == "any");
+                if let Some(vt) = self.resolve_nested_annotation(&p.typ, generics)
+                    && (says_any || !matches!(vt, ValueType::Any))
+                {
+                    let vt = if p.optional { ValueType::union(vt, ValueType::Nil) } else { vt };
+                    self.vararg_types.insert(self.ir.functions[func_idx.val()].scope, vt);
                 }
                 continue;
             }
@@ -5085,6 +5130,15 @@ impl<'a> Analysis<'a> {
         let Some(ident) = call.identifier() else { return false };
         let names = ident.names();
         names.len() == 1 && names[0] == "CreateFromMixins"
+    }
+
+    /// Type the undeclared parameters of `func`, target `index`'s value `value` in `assign`,
+    /// by a `---@type fun(...)` on it.
+    fn type_params_by_written_type(&mut self, func: FunctionIndex, assign: SyntaxNode<'_>, index: usize, value: Option<&Expression<'_>>) {
+        let types = crate::annotations::annotation_scanning::AssignTargetTypes::new(assign);
+        if let Some(declared) = types.get(index, value).and_then(|at| self.resolve_declared_annotation_gen(&at, &[])) {
+            self.type_params_as_declared(func, &declared, None);
+        }
     }
 
     /// Apply a preceding `---@type` annotation to a `local` name.

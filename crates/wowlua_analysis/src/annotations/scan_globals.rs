@@ -3460,10 +3460,123 @@ pub fn scan_file_globals_with_synth(
         }
     }
 
+    globals.extend(scan_element_stores(root, owned_path.as_deref(), &class_vars));
+
     let addon_ns_class = addon_ns_var.as_ref()
         .and_then(|var| class_vars.get(var))
         .cloned();
     (globals, addon_ns_class)
+}
+
+/// What a local holds where it may be a field's table or a function: the name chains it
+/// is given, within the code that sees it.
+struct LocalChains {
+    visible: std::ops::Range<u32>,
+    chains: Vec<Vec<String>>,
+}
+
+/// The names of the fields whose tables the file stores elements into, once per callee
+/// (`ExternalGlobalKind::ElementStore`), also through a local bound to the field or the
+/// callee. By name alone: whose field it is, and what is stored, isn't looked at beyond
+/// skipping values that can't be an object, save for a method's own (`self.items[1] = v`),
+/// whose class `class_vars` may give.
+fn scan_element_stores(root: SyntaxNode<'_>, source_path: Option<&Path>, class_vars: &HashMap<String, String>) -> Vec<ExternalGlobal> {
+    let chain = |expr: &Expression<'_>| match expr {
+        Expression::Identifier(ident) if ident.is_name_chain() && !ident.has_non_string_bracket_tail() => Some(ident.names()),
+        _ => None,
+    };
+    let is_object = |value: &Expression<'_>| !matches!(value, Expression::Literal(_) | Expression::Function(_) | Expression::TableConstructor(_));
+    let mut locals: HashMap<String, Vec<LocalChains>> = HashMap::default();
+    // `s = view.items`, of a local declared before.
+    let mut assigned: Vec<(String, u32, Vec<String>)> = Vec::new();
+    let mut stores: Vec<(SyntaxNode<'_>, Vec<String>, Vec<String>)> = Vec::new();
+    for node in root.descendants() {
+        let start = u32::from(node.text_range().start());
+        if let Some(assign) = LocalAssign::cast(node) {
+            let Some(names) = assign.name_list() else { continue };
+            let values = assign.expression_list().map(|values| values.expressions()).unwrap_or_default();
+            // It is seen from the end of its statement to the end of the block.
+            let block_end = node.parent().map_or(u32::MAX, |block| u32::from(block.text_range().end()));
+            for (i, name) in names.names().into_iter().enumerate() {
+                locals.entry(name).or_default().push(LocalChains {
+                    visible: u32::from(node.text_range().end())..block_end,
+                    chains: values.get(i).and_then(chain).into_iter().collect(),
+                });
+            }
+        } else if let Some(assign) = Assign::cast(node) {
+            let (Some(targets), Some(values)) = (assign.variable_list(), assign.expression_list()) else { continue };
+            let values = values.expressions();
+            for (i, target) in targets.identifiers().iter().enumerate() {
+                if !target.is_name_chain() { continue; }
+                if target.has_non_string_bracket_tail() {
+                    if values.get(i).or(values.last()).is_some_and(is_object) {
+                        stores.push((node, target.names(), Vec::new()));
+                    }
+                } else if let [local] = target.names().as_slice()
+                    && let Some(chain) = values.get(i).and_then(chain)
+                {
+                    assigned.push((local.clone(), start, chain));
+                }
+            }
+        } else if let Some(call) = FunctionCall::cast(node)
+            && node.kind() != SyntaxKind::MethodCall
+            && let Some(args) = call.arguments().map(|args| args.expressions())
+            && let [table, .., value] = args.as_slice()
+            && is_object(value)
+            && let Some(table) = chain(table)
+            && let Some(callee) = call.identifier().filter(|callee| callee.is_name_chain())
+        {
+            stores.push((node, table, callee.names()));
+        }
+    }
+    // The binding of `name` at `at`: the last to start of those seen there.
+    let binding = |locals: &HashMap<String, Vec<LocalChains>>, name: &str, at: u32| {
+        locals.get(name)?.iter().enumerate()
+            .filter(|(_, local)| local.visible.contains(&at))
+            .max_by_key(|(_, local)| local.visible.start)
+            .map(|(i, _)| i)
+    };
+    for (name, at, chain) in assigned {
+        if let Some(i) = binding(&locals, &name, at) {
+            locals.get_mut(&name).expect("a bound local")[i].chains.push(chain);
+        }
+    }
+    let through_local = |names: Vec<String>, at: u32| match names.as_slice() {
+        [local] => match binding(&locals, local, at) {
+            Some(i) if !locals[local][i].chains.is_empty() => locals[local][i].chains.clone(),
+            _ => vec![names],
+        },
+        _ => vec![names],
+    };
+    // The class whose method `node` is in: its `self` is an object of it.
+    let own_class = |node: SyntaxNode<'_>| {
+        let method = node.ancestors().filter_map(FunctionDefinition::cast)
+            .find_map(|func| {
+                let names = func.identifier().filter(|name| name.is_call_to_self()).map(|name| name.names());
+                let takes_self = names.is_some() || func.params().is_some_and(|params| params.parameters().iter().any(|p| p == "self"));
+                takes_self.then_some(names)
+            })??;
+        let [receiver, _] = method.as_slice() else { return None };
+        class_vars.get(receiver).cloned()
+    };
+    let mut found: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
+    for (node, table, callee) in stores {
+        let at = u32::from(node.text_range().start());
+        let callees = through_local(callee, at);
+        for mut table in through_local(table, at) {
+            let Some(field) = table.pop().filter(|_| !table.is_empty()) else { continue };
+            let owner = if table == ["self"] { own_class(node) } else { None };
+            found.extend(callees.iter().map(|callee| (field.clone(), callee.clone(), owner.clone())));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found.into_iter()
+        .map(|(field, callee, owner)| ExternalGlobal {
+            source_path: source_path.map(Path::to_path_buf),
+            ..ExternalGlobal::bare(String::new(), ExternalGlobalKind::ElementStore { field, callee, owner })
+        })
+        .collect()
 }
 
 /// Walk a function call chain to find the outermost colon-call with a string literal first argument.

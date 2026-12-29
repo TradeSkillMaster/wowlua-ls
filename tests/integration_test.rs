@@ -2175,6 +2175,21 @@ fn written_type_args_crossfile() {
     }
 }
 
+// Functions written where a type declares one: its parameters type theirs.
+#[test]
+fn declared_functions() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-functions/test.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/declared-functions"),
+    });
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/declared-functions/varargs.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/declared-functions"),
+    });
+}
+
 // The type args of a generic class inside another type (`Query<Row>[]`,
 // `fun(q: Query<Row>)`, a list another file fills).
 #[test]

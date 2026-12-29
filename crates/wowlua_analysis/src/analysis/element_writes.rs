@@ -469,7 +469,13 @@ impl Analysis<'_> {
         if tables.len() > 1 && tables.into_iter().any(|table| table != idx && self.awaits_elements(table)) {
             return false;
         }
-        let Some((key, value, by_key)) = self.element_types(idx, writes) else { return false };
+        let Some((key, mut value, mut by_key)) = self.element_types(idx, writes) else { return false };
+        if self.foreign_filled_tables.contains(&idx) {
+            value = self.ir.split_instance(value).0;
+            for (_, ty) in by_key.iter_mut().flat_map(|elements| &mut elements.0) {
+                *ty = self.ir.split_instance(ty.clone()).0;
+            }
+        }
         let by_key = by_key.map(Box::new);
         let t = &self.ir.tables[idx.val()];
         if t.key_type.as_ref() == Some(&key) && t.value_type.as_ref() == Some(&value) && t.elements_by_key == by_key {

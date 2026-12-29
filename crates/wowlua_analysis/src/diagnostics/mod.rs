@@ -823,6 +823,8 @@ pub fn unwrap_to_inner_expr(ir: &crate::analysis::Ir, mut id: ExprId) -> ExprId 
 ///   missing keys / out-of-bounds indices at runtime.
 /// - **list element reads through a call** (`tremove(list)`): nil for an
 ///   empty list, like an out-of-bounds index.
+/// - **values of a typed `...`** (`local a, b = ...`, `select(2, ...)`): nil where the
+///   caller passes fewer.
 /// - **unannotated parameters**: backward inference may resolve to a non-nil
 ///   type, or the overridden method declare one, but the parameter is intended to be
 ///   optional.
@@ -866,7 +868,7 @@ impl TruthinessUncertainty {
         || self.logical_chain_with_uncertain_term(analysis, expr_id)
     }
 
-    /// A table's element, nil for a missing key, or what `and`/`or` give of one, through
+    /// A table's element, nil for a missing key, a value of a typed `...`, or what `and`/`or` give of one, through
     /// the locals holding them (`local name = t[k] and t[k].name`): falsy where an
     /// `and`'s either side is, or both an `or`'s.
     fn may_miss_element(&mut self, analysis: &AnalysisResult, expr_id: ExprId, locals: usize) -> bool {
@@ -878,7 +880,8 @@ impl TruthinessUncertainty {
                 let source = analysis.sym(*sym).versions.get(*ver).and_then(|v| v.type_source);
                 return source.is_some_and(|source| ensure_sufficient_stack(|| self.may_miss_element(analysis, source, locals + 1)));
             }
-            _ => return is_dynamic_bracket_index(analysis, id) || calls_element_getter(analysis, id, 0),
+            _ => return is_dynamic_bracket_index(analysis, id) || calls_element_getter(analysis, id, 0)
+                || analysis.ir.declared_vararg_reads.contains(&id),
         };
         if let Some(&missing) = self.missing.get(&id) {
             return missing;
