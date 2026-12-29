@@ -342,3 +342,70 @@ schema:AddNumber(COLUMN)
 schema:Commit():GetMany("cost")
 --                      ^ diag: generic-constraint-mismatch
 PlainSchema:AddString(COLUMN):AddString("key"):Commit():GetMany("cost")
+
+-- ── Types another file's functions build, without a `@return` ───────
+
+local withExtra = QueryWithExtra()
+--    ^ hover: (local) withExtra: RowQuery<SHARED_ROW & { extra: string }>
+local weExtra, weAmount = withExtra:First("extra", "amount")
+--    ^ hover: (local) weExtra: string
+--             ^ hover: (local) weAmount: number
+withExtra:First("typo")
+--              ^ diag: generic-constraint-mismatch
+withExtra:First("")
+--               ^ comp: amount, extra, label
+-- ^ diag: generic-constraint-mismatch
+withExtra:OrderBy("extra")
+--                 ^ hover: (field) extra: string
+withExtra:OrderBy("label")
+--                 ^ hover: (field) label: string  def: external
+withExtra:OrderBy("typo")
+--                ^ diag: type-mismatch
+QueryWithTwoExtras():First("extra", "second", "label", "typo")
+--                                                     ^ diag: generic-constraint-mismatch
+-- Added to here.
+withExtra:WithField("more", "number"):First("extra", "more", "label", "typo")
+--                                                                    ^ diag: generic-constraint-mismatch
+-- A name not written out: any key goes.
+QueryWithNamed("x"):First("known", "whatever")
+
+-- A row type that is a generic class.
+BoxQueryWithExtra():First("extra", "content", "typo")
+--                                            ^ diag: generic-constraint-mismatch
+
+-- A value another file built may have any key.
+ReadKey(MakeRecord("x"), "x")
+ReadKey(MakeObject(), "Inherited")
+ReadKey(MakeMixedList(), "name")
+QueryOfRecord():First("width", "x")
+QueryOfRecord():WithField("extra", "string"):First("extra", "x")
+
+---@param cond boolean
+---@param name string
+local function writesToValues(cond, name)
+    local record = MakeRecord("x")
+    record.added = 1
+    record.sub.nested = 1
+    ReadKey(record, "added")
+    ReadKey(record.sub, "nested")
+    local filled = MakeRecord("x")
+    filled[name] = 1
+    ReadKey(filled, "anything")
+    local either = cond and MakeRecord("x")
+    if either then
+        either.guarded = 1
+        ReadKey(either, "guarded")
+    end
+    -- Rows of a type a builder built are values too.
+    local builtRows = ReadBuiltRows()
+    for i = 1, #builtRows do
+        local row = builtRows[i]
+        row.computed = row.key .. "!"
+    end
+    SortRows(builtRows, "computed")
+    local builtRow = FindBuiltRow()
+    if builtRow then
+        builtRow.label = "a"
+        ReadKey(builtRow, "label")
+    end
+end

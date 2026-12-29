@@ -1413,9 +1413,9 @@ impl AnalysisResult {
                     .and_then(|(_, c)| c.as_ref())
                     .and_then(|c| crate::annotations::parse_keyof_constraint(c).map(|s| s.to_string()));
                 if let Some(ref_name) = keyof_target
-                    && let Some(tables) = call_res.resolve_keyof_target(&ref_name)
+                    && let Some(sources) = call_res.resolve_keyof_target(&ref_name)
                 {
-                    let types = self.ir.keyof_key_names(&tables).into_iter()
+                    let types = self.ir.keyof_key_names(&sources).into_iter()
                         .map(|s| ValueType::String(Some(s))).collect();
                     return Some(ValueType::Union(types));
                 }

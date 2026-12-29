@@ -488,6 +488,10 @@ pub struct TableShape {
     /// run-time keys — read so in other files too. Runtime-only, like `value_type`.
     #[serde(skip)]
     pub closed: bool,
+    /// The type a builder's calls built (`@builds-field`): as a class's type argument,
+    /// its fields are all the keys of `keyof` it. Runtime-only, like `value_type`.
+    #[serde(skip)]
+    pub built: bool,
     /// The container's elements are typed by what its file writes there under various
     /// keys, not by an author. Runtime-only, like `value_type`.
     #[serde(skip)]
@@ -528,7 +532,7 @@ impl TableShape {
     ) -> Self {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         field_defs.sort_by(|a, b| a.0.cmp(&b.0));
-        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, filled: false, elements_by_key: None, instance_of: None }
+        TableShape { fields, field_defs, value_type: None, key_type: None, closed: false, built: false, filled: false, elements_by_key: None, instance_of: None }
     }
 
     /// The shape standing for `class<type_args>`.
@@ -1185,18 +1189,23 @@ impl ValueType {
         }
     }
 
-    /// The tables whose fields are the keys of `keyof` this type: a table, or each
-    /// member of an intersection of tables. `None` where a member isn't one, whose
-    /// keys aren't known.
-    pub fn keyof_tables(&self) -> Option<Vec<TableIndex>> {
+    /// What gives the keys of `keyof` this type: a table, or each member of an
+    /// intersection of tables. `None` where the keys of a member aren't known: one that
+    /// isn't a table, or a value another file built, which code fills in ways the shape
+    /// it is carried as doesn't show (a helper it is passed to, a metatable). Not a value
+    /// is a [`TableShape::built`] shape in a `type_arg` of the call's receiver
+    /// (`Query<Row & built>`); one an argument binds is a row (`built[]`).
+    pub fn keyof_sources(&self, type_arg: bool) -> Option<Vec<KeyofSource>> {
         match self {
-            ValueType::Table(Some(idx)) => Some(vec![*idx]),
-            ValueType::Intersection(members) => members.iter()
-                .map(|member| match member {
-                    ValueType::Table(Some(idx)) => Some(*idx),
-                    _ => None,
-                })
-                .collect(),
+            ValueType::Table(Some(idx)) => Some(vec![KeyofSource::Table(*idx)]),
+            ValueType::TableShape(shape) => match &shape.instance_of {
+                Some(instance) => Some(vec![KeyofSource::Table(instance.class)]),
+                None => (type_arg && shape.built).then(|| vec![KeyofSource::Shape(shape.clone())]),
+            },
+            ValueType::Intersection(members) => {
+                let sources: Option<Vec<_>> = members.iter().map(|m| m.keyof_sources(type_arg)).collect();
+                Some(sources?.into_iter().flatten().collect())
+            }
             _ => None,
         }
     }
@@ -2345,10 +2354,27 @@ pub struct CallResolution {
     /// those callers before repurposing this field.
     pub receiver_table_idx: Option<TableIndex>,
     /// For arguments whose parameter type is (or contains) `keyof X`, the resolved
-    /// target tables keyed by 0-based argument index (excluding `self`). Populated in
+    /// targets keyed by 0-based argument index (excluding `self`). Populated in
     /// `record_call_resolution` when the keyof is flattened to its key union, so
     /// go-to-definition and hover on the string literal can jump to the named field.
-    pub keyof_arg_targets: crate::collections::HashMap<usize, Vec<TableIndex>>,
+    pub keyof_arg_targets: crate::collections::HashMap<usize, Vec<KeyofSource>>,
+}
+
+/// A table `keyof X` reads keys from: `X`, or a member of an intersection `X` is.
+#[derive(Debug, Clone)]
+pub enum KeyofSource {
+    Table(TableIndex),
+    /// A type another file's builder built (`TableShape::built`).
+    Shape(Box<TableShape>),
+}
+
+impl KeyofSource {
+    pub fn table(&self) -> Option<TableIndex> {
+        match self {
+            KeyofSource::Table(idx) => Some(*idx),
+            KeyofSource::Shape(_) => None,
+        }
+    }
 }
 
 impl CallResolution {
@@ -2370,18 +2396,18 @@ impl CallResolution {
     /// generic constraint at this call site:
     /// - `keyof self` returns `receiver_table_idx` (populated for method calls only)
     /// - `keyof T` looks up T's binding in `generic_subs`
-    ///   (`ValueType::keyof_tables`)
+    ///   (`ValueType::keyof_sources`)
     ///
     /// Returns `None` when the target isn't bound to tables — which the
     /// keyof check sites (validation, completion, references) treat as
     /// "no constraint to enforce" (graceful no-op).
-    pub fn resolve_keyof_target(&self, ref_name: &str) -> Option<Vec<TableIndex>> {
+    pub fn resolve_keyof_target(&self, ref_name: &str) -> Option<Vec<KeyofSource>> {
         if ref_name == crate::annotations::KEYOF_SELF_TARGET {
-            self.receiver_table_idx.map(|idx| vec![idx])
+            self.receiver_table_idx.map(|idx| vec![KeyofSource::Table(idx)])
         } else {
             self.generic_subs.iter()
                 .find(|(n, _, _)| n == ref_name)
-                .and_then(|(_, vt, _)| vt.keyof_tables())
+                .and_then(|(_, vt, _)| vt.keyof_sources(self.receiver_param_subs.get(ref_name) == Some(vt)))
         }
     }
 }

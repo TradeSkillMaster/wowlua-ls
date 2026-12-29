@@ -114,6 +114,12 @@ function PlainSchema:AddString(name) end
 ---@return RowTable<built>
 function PlainSchema:Commit() end
 
+---@return built[]
+function PlainSchema:ReadRows() end
+
+---@return built?
+function PlainSchema:FindRow() end
+
 -- Another file names this class.
 RowSchema.New("SHARED_ROW"):AddString("label"):AddNumber("amount")
 
@@ -159,3 +165,70 @@ local direct = Builder:Add("name"):Commit()
 --    ^ hover: (local) direct: RowTable<{name: string}>
 direct:GetMany("nope")
 --             ^ diag: generic-constraint-mismatch
+
+-- Functions without a `@return`: what other files know of the types built here is what
+-- these return.
+---@return RowQuery<SHARED_ROW>
+function NewSharedQuery() end
+
+function QueryWithExtra()
+    return NewSharedQuery():WithField("extra", "string")
+end
+function QueryWithTwoExtras()
+    return QueryWithExtra():WithField("second", "number")
+end
+function QueryWithNamed(name)
+    return NewSharedQuery():WithField("known", "string"):WithField(name, "number")
+end
+QueryWithExtra():First("typo")
+--                     ^ diag: generic-constraint-mismatch
+
+---@class RowBox<T>
+---@field content T
+
+---@return RowQuery<RowBox<number>>
+function NewBoxQuery() end
+function BoxQueryWithExtra()
+    return NewBoxQuery():WithField("extra", "string")
+end
+
+---@generic T
+---@param row T
+---@param key keyof T
+function ReadKey(row, key) end
+
+---@generic T
+---@param rows T[]
+---@param key keyof T
+function SortRows(rows, key) end
+
+---@generic T
+---@param row T
+---@return RowQuery<T>
+function QueryOf(row) end
+
+-- Values, which code fills in ways their type doesn't show.
+local Base = {}
+function Base.Inherited() end
+local function fill(row, key) row[key] = 1 end
+function MakeRecord(key)
+    local record = { width = 1, sub = { a = 1 } }
+    fill(record, key)
+    return record
+end
+function MakeObject()
+    ---@diagnostic disable-next-line: undefined-global
+    return setmetatable({ own = 1 }, { __index = Base })
+end
+function MakeMixedList()
+    return { "a", "b", name = "z" }
+end
+function ReadBuiltRows()
+    return PlainSchema:AddString("key"):ReadRows()
+end
+function FindBuiltRow()
+    return PlainSchema:AddString("key"):FindRow()
+end
+function QueryOfRecord()
+    return QueryOf(MakeRecord("x"))
+end

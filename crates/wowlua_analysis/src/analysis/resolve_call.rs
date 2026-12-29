@@ -1536,47 +1536,52 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Resolve a `keyof X` target name to its tables: `KEYOF_SELF_TARGET` via
-    /// `receiver`, a generic name via `generic_subs`, else a bare class name via the
+    /// Resolve a `keyof X` target name to what gives its keys: `KEYOF_SELF_TARGET` via
+    /// `receiver`, a generic name via `generic_subs` (of which the receiver's type args
+    /// bind `receiver_subs`), else a bare class name via the
     /// local/external class tables. The shared head of `flatten_keyof` and
-    /// `keyof_target_tables`.
-    fn resolve_keyof_target_tables(
+    /// `keyof_targets`.
+    fn resolve_keyof_target(
         &self,
         target: &str,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-    ) -> Option<Vec<TableIndex>> {
+        receiver_subs: &HashMap<String, ValueType>,
+    ) -> Option<Vec<KeyofSource>> {
         if target == crate::annotations::KEYOF_SELF_TARGET {
-            receiver.map(|idx| vec![idx])
-        } else if let Some(tables) = generic_subs.get(target).and_then(ValueType::keyof_tables) {
-            Some(tables)
+            receiver.map(|idx| vec![KeyofSource::Table(idx)])
+        } else if let Some(sources) = generic_subs.get(target)
+            .and_then(|bound| bound.keyof_sources(receiver_subs.get(target) == Some(bound)))
+        {
+            Some(sources)
         } else {
-            self.ir.classes.get(target).or_else(|| self.ir.ext.classes.get(target)).map(|&idx| vec![idx])
+            self.ir.classes.get(target).or_else(|| self.ir.ext.classes.get(target)).map(|&idx| vec![KeyofSource::Table(idx)])
         }
     }
 
-    /// The tables a `keyof X` type (possibly nested in a `Union`/`Intersection`)
+    /// What a `keyof X` type (possibly nested in a `Union`/`Intersection`)
     /// resolves to — the go-to-definition target, *without* building the
     /// key-string union that `flatten_keyof` produces. Returns the first resolvable
     /// `keyof` target found.
-    fn keyof_target_tables(
+    fn keyof_targets(
         &self,
         vt: &ValueType,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-    ) -> Option<Vec<TableIndex>> {
+        receiver_subs: &HashMap<String, ValueType>,
+    ) -> Option<Vec<KeyofSource>> {
         match vt {
-            ValueType::KeyOf(target) => self.resolve_keyof_target_tables(target, receiver, generic_subs),
+            ValueType::KeyOf(target) => self.resolve_keyof_target(target, receiver, generic_subs, receiver_subs),
             ValueType::Intersection(members) | ValueType::Union(members) => members
                 .iter()
-                .find_map(|m| self.keyof_target_tables(m, receiver, generic_subs)),
+                .find_map(|m| self.keyof_targets(m, receiver, generic_subs, receiver_subs)),
             _ => None,
         }
     }
 
     /// Replace every `keyof X` in `vt` with a union of `X`'s key string-literals,
     /// resolving `self` via `receiver` and generic names via `generic_subs` (and a
-    /// bare class name via the class tables). Records the resolved target tables in
+    /// bare class name via the class tables). Records the resolved targets in
     /// `target_out` for the go-to-definition / hover path. An unresolvable target
     /// degrades to plain `string` so no false type-mismatch is reported.
     fn flatten_keyof(
@@ -1584,27 +1589,28 @@ impl<'a> Analysis<'a> {
         vt: ValueType,
         receiver: Option<TableIndex>,
         generic_subs: &HashMap<String, ValueType>,
-        target_out: &mut Option<Vec<TableIndex>>,
+        receiver_subs: &HashMap<String, ValueType>,
+        target_out: &mut Option<Vec<KeyofSource>>,
     ) -> ValueType {
         match vt {
             ValueType::KeyOf(target) => {
-                match self.resolve_keyof_target_tables(&target, receiver, generic_subs) {
-                    Some(tables) => {
-                        let keys = self.ir.keyof_key_names(&tables).into_iter()
+                match self.resolve_keyof_target(&target, receiver, generic_subs, receiver_subs) {
+                    Some(sources) => {
+                        let keys = self.ir.keyof_key_names(&sources).into_iter()
                             .map(|name| ValueType::String(Some(name)))
-                            .chain(self.ir.keyof_index_types(&tables))
+                            .chain(self.ir.keyof_index_types(&sources))
                             .collect();
-                        *target_out = Some(tables);
+                        *target_out = Some(sources);
                         ValueType::Union(keys)
                     }
                     None => ValueType::String(None),
                 }
             }
             ValueType::Intersection(members) => ValueType::Intersection(
-                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, target_out)).collect(),
+                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, receiver_subs, target_out)).collect(),
             ),
             ValueType::Union(members) => ValueType::Union(
-                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, target_out)).collect(),
+                members.into_iter().map(|m| self.flatten_keyof(m, receiver, generic_subs, receiver_subs, target_out)).collect(),
             ),
             other => other,
         }
@@ -1682,13 +1688,13 @@ impl<'a> Analysis<'a> {
         // machinery, and each keyof arg's resolved target table is remembered for
         // go-to-definition / hover on the string literal.
         let mut resolved_call_args = resolved_call_args;
-        let mut keyof_arg_targets: HashMap<usize, Vec<TableIndex>> = HashMap::default();
+        let mut keyof_arg_targets: HashMap<usize, Vec<KeyofSource>> = HashMap::default();
         for (i, arg) in resolved_call_args.iter_mut().enumerate() {
             if arg.expected_type.as_ref().is_some_and(Self::type_contains_keyof)
                 && let Some(et) = arg.expected_type.take()
             {
                 let mut target = None;
-                let flat = self.flatten_keyof(et, receiver_table_idx, &*generic_subs, &mut target);
+                let flat = self.flatten_keyof(et, receiver_table_idx, &*generic_subs, class_type_param_subs, &mut target);
                 if let Some(t) = target { keyof_arg_targets.insert(i, t); }
                 arg.expected_type = Some(flat);
             }
@@ -2129,14 +2135,14 @@ impl<'a> Analysis<'a> {
 
     /// The copy of `built`, named after its builder class, without the name.
     fn nameless_built_type(&mut self, built: TableIndex) -> TableIndex {
-        if let Some(&nameless) = self.nameless_built.get(&built) {
+        if let Some(&nameless) = self.ir.nameless_built.get(&built) {
             return nameless;
         }
         let table = self.table(built);
         let (fields, parent_classes) = (table.fields.clone(), table.parent_classes.clone());
         let nameless = TableIndex(self.ir.tables.len());
         self.ir.tables.push(TableInfo { fields, parent_classes, ..Default::default() });
-        self.nameless_built.insert(built, nameless);
+        self.ir.nameless_built.insert(built, nameless);
         if let Some(from) = self.built_from.get(&built).cloned() {
             self.built_from.insert(nameless, from);
         }
@@ -3475,7 +3481,7 @@ impl<'a> Analysis<'a> {
             let off = usize::from(o.params.first().is_some_and(|p| p.name == "self"));
             if let Some(param) = o.params.get(callback_arg_idx + off)
                 && let Some(typ) = &param.typ
-                && let Some(&[target]) = self.keyof_target_tables(typ, method_receiver, generic_subs).as_deref()
+                && let Some(&[KeyofSource::Table(target)]) = self.keyof_targets(typ, method_receiver, generic_subs, &HashMap::default()).as_deref()
             {
                 return Some(target);
             }
@@ -5222,7 +5228,7 @@ impl<'a> Analysis<'a> {
         for member in &members {
             let ValueType::Table(Some(idx)) = member else { continue };
             for earlier in self.earlier_built(*idx) {
-                superseded.extend(self.nameless_built.get(&earlier));
+                superseded.extend(self.ir.nameless_built.get(&earlier));
                 superseded.insert(earlier);
             }
         }

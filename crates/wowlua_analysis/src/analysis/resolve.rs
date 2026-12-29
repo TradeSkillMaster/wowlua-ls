@@ -3576,8 +3576,8 @@ impl<'a> Analysis<'a> {
             return Vec::new();
         }
         self.ir.call_resolutions.iter()
-            .filter(|(_, cr)| cr.keyof_arg_targets.values().any(|tables| {
-                self.ir.keyof_source_tables(tables).iter().any(|src| extended.contains(src))
+            .filter(|(_, cr)| cr.keyof_arg_targets.values().any(|sources| {
+                self.ir.keyof_source_tables(sources).iter().any(|src| extended.contains(src))
             }))
             .map(|(&id, _)| id)
             .collect()

@@ -20,10 +20,10 @@ impl DiagnosticPass for GenericConstraintMismatch {
                     .and_then(|(_, c)| c.as_ref());
                 if let Some(raw_c) = raw_constraint
                     && let Some(ref_name) = crate::annotations::parse_keyof_constraint(raw_c) {
-                        if let Some(tables) = cr.resolve_keyof_target(ref_name) {
+                        if let Some(sources) = cr.resolve_keyof_target(ref_name) {
                             let valid = match bound_type {
-                                ValueType::String(Some(key)) => analysis.ir.keyof_key_names(&tables).contains(key)
-                                    || analysis.ir.keyof_index_types(&tables).iter().any(|ty| bound_type.is_assignable_to(ty)),
+                                ValueType::String(Some(key)) => analysis.ir.keyof_key_names(&sources).contains(key)
+                                    || analysis.ir.keyof_index_types(&sources).iter().any(|ty| bound_type.is_assignable_to(ty)),
                                 _ => true, // Non-literal: can't validate statically
                             };
                             if !valid {

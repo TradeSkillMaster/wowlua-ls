@@ -457,8 +457,8 @@ impl AnalysisResult {
                             .map(|(_, r)| *r) else { continue };
                         let ValueType::String(Some(key)) = bound_type else { continue };
                         if key != field_name { continue; }
-                        if let Some(ref_tables) = cr.resolve_keyof_target(ref_name)
-                            && ref_tables.iter().any(|&idx| self.resolved_table_matches_target(table_idx, idx))
+                        if let Some(ref_sources) = cr.resolve_keyof_target(ref_name)
+                            && ref_sources.iter().filter_map(KeyofSource::table).any(|idx| self.resolved_table_matches_target(table_idx, idx))
                             && let Some(&(start, end)) = arg_range.as_ref()
                         {
                             results.push(Self::string_content_range(start, end, key.len() as u32));
@@ -476,11 +476,11 @@ impl AnalysisResult {
                 for (&call_expr_id, cr) in &self.ir.call_resolutions {
                     if cr.keyof_arg_targets.is_empty() { continue; }
                     let Expr::FunctionCall { args, arg_ranges, .. } = self.ir.expr(call_expr_id) else { continue };
-                    for (&arg_idx, ref_tables) in &cr.keyof_arg_targets {
+                    for (&arg_idx, ref_sources) in &cr.keyof_arg_targets {
                         let Some(&arg_expr) = args.get(arg_idx) else { continue };
                         let Some(key) = self.ir.string_literals.get(&arg_expr) else { continue };
                         if key != field_name { continue; }
-                        if ref_tables.iter().any(|&idx| self.resolved_table_matches_target(table_idx, idx))
+                        if ref_sources.iter().filter_map(KeyofSource::table).any(|idx| self.resolved_table_matches_target(table_idx, idx))
                             && let Some(&(start, end)) = arg_ranges.get(arg_idx)
                         {
                             results.push(Self::string_content_range(start, end, key.len() as u32));

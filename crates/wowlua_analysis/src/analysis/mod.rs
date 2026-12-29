@@ -879,6 +879,9 @@ pub struct Ir {
     pub table_ranges: HashMap<(u32, u32), TableIndex>,
     /// Per-file overlay: user-added fields on external tables (indices >= EXT_BASE).
     pub overlay_fields: HashMap<TableIndex, HashMap<String, FieldInfo>>,
+    /// The nameless copy of each built table named after its builder class, which is
+    /// what `built` in a `@return` type is there (`Analysis::built_generic_type`).
+    pub nameless_built: HashMap<TableIndex, TableIndex>,
     /// Bracket-keyed field pairs `[key_expr] = value_expr` from table constructors.
     /// Stored per-table for deferred `table<K, V>` type inference in Phase 2.
     pub bracket_key_fields: HashMap<TableIndex, Vec<(ExprId, ExprId)>>,
@@ -4258,12 +4261,12 @@ impl Ir {
         names
     }
 
-    /// The tables a `keyof` key set reads fields from: the `tables` themselves, their
+    /// The tables a `keyof` key set reads fields from: those of `sources`, their
     /// ancestors (`parent_classes`, transitively) and `built_table`s, each once.
-    pub fn keyof_source_tables(&self, tables: &[TableIndex]) -> Vec<TableIndex> {
+    pub fn keyof_source_tables(&self, sources: &[KeyofSource]) -> Vec<TableIndex> {
         let mut out = Vec::new();
         let mut visited = HashSet::default();
-        let mut stack = tables.to_vec();
+        let mut stack: Vec<TableIndex> = sources.iter().filter_map(KeyofSource::table).collect();
         while let Some(t) = stack.pop() {
             if !visited.insert(t) { continue; }
             out.push(t);
@@ -4274,11 +4277,11 @@ impl Ir {
         out
     }
 
-    /// The key types of the dictionaries among the `keyof_source_tables` of `tables`
+    /// The key types of the dictionaries among the `keyof_source_tables` of `sources`
     /// (`Config & table<string, number>`): keys they have besides the named fields.
     /// `any` for one the file writes by key (`t[name] = f`) and has yet to type.
-    pub fn keyof_index_types(&self, tables: &[TableIndex]) -> Vec<ValueType> {
-        self.keyof_source_tables(tables).into_iter()
+    pub fn keyof_index_types(&self, sources: &[KeyofSource]) -> Vec<ValueType> {
+        self.keyof_source_tables(sources).into_iter()
             .filter_map(|t| {
                 let written = self.bracket_key_fields.get(&t).is_some_and(|writes| !writes.is_empty());
                 self.table(t).key_type.clone().or_else(|| written.then_some(ValueType::Any))
@@ -4286,13 +4289,18 @@ impl Ir {
             .collect()
     }
 
-    /// The key names `keyof` a type of `tables` yields, sorted: every field name of its
-    /// `keyof_source_tables`, including the fields this file adds to external ones
+    /// The key names `keyof` a type of `sources` yields, sorted: every field name of its
+    /// shapes and `keyof_source_tables`, including the fields this file adds to external ones
     /// (`function addon:Tick()` on a `NewAddon` object lands in `overlay_fields`).
     /// `__`-prefixed names are skipped, as in `collect_class_fields_impl`.
-    pub fn keyof_key_names(&self, tables: &[TableIndex]) -> Vec<String> {
-        let mut names: Vec<String> = self.keyof_source_tables(tables).into_iter()
+    pub fn keyof_key_names(&self, sources: &[KeyofSource]) -> Vec<String> {
+        let shapes = sources.iter().filter_map(|source| match source {
+            KeyofSource::Table(_) => None,
+            KeyofSource::Shape(shape) => Some(shape),
+        });
+        let mut names: Vec<String> = self.keyof_source_tables(sources).into_iter()
             .flat_map(|t| self.table_field_name_set(t))
+            .chain(shapes.flat_map(|shape| shape.fields.iter().map(|(name, _)| name.clone())))
             .filter(|n| !n.starts_with("__"))
             .collect();
         names.sort_unstable();
@@ -5901,9 +5909,6 @@ pub struct Analysis<'a> {
     /// The builder with the fields of all of several (`Analysis::merge_builders`), by
     /// their built tables.
     merged_builders: HashMap<Vec<TableIndex>, TableIndex>,
-    /// The nameless copy of each built table named after its builder class, which is
-    /// what `built` in a `@return` type is there (`Analysis::built_generic_type`).
-    nameless_built: HashMap<TableIndex, TableIndex>,
     /// Substituted type_args for generic function calls whose return annotation
     /// is `Parameterized("ClassName", [...])`. Populated during call resolution
     /// when generic inference succeeds. Consumed by `get_expr_type_args` to
@@ -6293,6 +6298,7 @@ impl<'a> Analysis<'a> {
                 boolean_literals: HashMap::default(),
                 table_ranges: HashMap::default(),
                 overlay_fields: HashMap::default(),
+                nameless_built: HashMap::default(),
                 bracket_key_fields: HashMap::default(),
                 enum_call_tables: HashMap::default(),
                 pending_enum_classes: HashMap::default(),
@@ -6419,7 +6425,6 @@ impl<'a> Analysis<'a> {
             built_from: HashMap::default(),
             partly_built: HashMap::default(),
             merged_builders: HashMap::default(),
-            nameless_built: HashMap::default(),
             call_type_args: HashMap::default(),
             untyped_generic_args: HashMap::default(),
             retyped_argument_calls: HashSet::default(),

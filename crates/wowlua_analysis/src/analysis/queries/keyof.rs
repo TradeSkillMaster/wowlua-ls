@@ -1,6 +1,6 @@
 //! Go-to-definition and hover on a `keyof X` string argument: the literal names a
 //! field/method of `X`, so it navigates to (and hovers) that member. The target
-//! table for each keyof argument is recorded on the `CallResolution` during call
+//! for each keyof argument is recorded on the `CallResolution` during call
 //! resolution (`resolve_call::record_call_resolution`). Completion and the existence
 //! check reuse the flattened key union — see `resolve_call` and
 //! `diagnostics/generic_constraint_mismatch`.
@@ -10,15 +10,20 @@ use super::hover::join_docs;
 
 impl AnalysisResult {
     /// If the String `token` is an argument whose parameter type is (or contains)
-    /// `keyof X`, return the table of `X` holding the key it names, and the name.
-    fn keyof_string_target(&self, token: &SyntaxToken) -> Option<(TableIndex, String)> {
+    /// `keyof X`, return what gives `X` the key it names, and the name.
+    fn keyof_string_target(&self, token: &SyntaxToken) -> Option<(&KeyofSource, String)> {
         let (arg_index, _param_index, call_res) = self.call_resolution_for_arg(token)?;
         let targets = call_res.keyof_arg_targets.get(&arg_index)?;
         let name = keyof_string_value(token.text())?;
         if name.is_empty() {
             return None;
         }
-        let &target = targets.iter().find(|&&idx| self.get_field(idx, &name).is_some()).or(targets.first())?;
+        let target = targets.iter()
+            .find(|source| match source {
+                KeyofSource::Table(idx) => self.get_field(*idx, &name).is_some(),
+                KeyofSource::Shape(shape) => shape.field(&name).is_some(),
+            })
+            .or(targets.first())?;
         Some((target, name))
     }
 
@@ -31,6 +36,10 @@ impl AnalysisResult {
             return None;
         }
         let (target, name) = self.keyof_string_target(&token)?;
+        let target = match target {
+            KeyofSource::Table(idx) => *idx,
+            KeyofSource::Shape(shape) => return shape.field_def(&name).cloned().map(DefinitionResult::External),
+        };
         // A local definition (with a source range) takes priority over an external stub.
         if let Some(fi) = self.get_field(target, &name)
             && let Some((start, end)) = fi.def_range
@@ -53,7 +62,16 @@ impl AnalysisResult {
             return None;
         }
         let (target, name) = self.keyof_string_target(&token)?;
-        self.member_hover(target, &name)
+        match target {
+            KeyofSource::Table(idx) => self.member_hover(*idx, &name),
+            KeyofSource::Shape(shape) => {
+                let ty = shape.field(&name)?;
+                Some(HoverResult {
+                    type_str: format!("(field) {name}: {}", self.format_type(ty)),
+                    doc: self.doc_for_type(ty),
+                })
+            }
+        }
     }
 
     /// The hover of `target`'s member `name`, named outside of an access to it (a

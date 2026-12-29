@@ -212,7 +212,7 @@ impl AnalysisResult {
     /// Whether a member of a row type has elements, under keys other than its fields.
     fn has_index_types(&self, member: &ValueType) -> bool {
         match member {
-            ValueType::Table(Some(idx)) => self.ir.keyof_source_tables(&[*idx]).into_iter()
+            ValueType::Table(Some(idx)) => self.ir.keyof_source_tables(&[KeyofSource::Table(*idx)]).into_iter()
                 .any(|t| self.table(t).key_type.is_some() || self.table(t).value_type.is_some()),
             ValueType::TableShape(shape) => shape.value_type.is_some(),
             _ => false,
@@ -222,7 +222,7 @@ impl AnalysisResult {
     fn record_has_field(&self, member: &ValueType, field: &str) -> bool {
         match member {
             ValueType::Table(Some(idx)) => self.ir.has_field(*idx, field)
-                || self.ir.keyof_source_tables(&[*idx]).into_iter().any(|t| self.ir.has_field(t, field)),
+                || self.ir.keyof_source_tables(&[KeyofSource::Table(*idx)]).into_iter().any(|t| self.ir.has_field(t, field)),
             ValueType::TableShape(shape) => shape.fields.iter().any(|(name, _)| name == field),
             _ => false,
         }

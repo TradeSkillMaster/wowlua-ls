@@ -5,7 +5,7 @@ use crate::analysis::{AnalysisResult, Ir};
 use crate::annotations::annotation_scanning::{ExternalGlobal, ExternalGlobalKind, FieldValueKind};
 use crate::config::ProjectConfigs;
 use crate::pre_globals::PreResolvedGlobals;
-use crate::types::{Expr, ExprId, FunctionIndex, ScopeIndex, SymbolIdentifier, TableIndex, TableInfo, ValueType};
+use crate::types::{Expr, ExprId, FunctionIndex, KeyofSource, ScopeIndex, SymbolIdentifier, TableIndex, TableInfo, ValueType};
 
 use super::WowDiagnostic;
 
@@ -351,10 +351,10 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
             let ValueType::String(Some(key)) = bound_type else {
                 continue;
             };
-            let Some(tables) = cr.resolve_keyof_target(ref_name) else {
+            let Some(sources) = cr.resolve_keyof_target(ref_name) else {
                 continue;
             };
-            for table_idx in tables {
+            for table_idx in sources.iter().filter_map(KeyofSource::table) {
                 record_keyof_handler_ref(&mut collector, table_idx, key);
             }
         }
@@ -374,7 +374,7 @@ pub fn collect_file_references(analysis: &AnalysisResult, own_functions: &OwnFun
         for (&arg_idx, targets) in &cr.keyof_arg_targets {
             let Some(&arg_expr) = args.get(arg_idx) else { continue };
             let Some(key) = analysis.ir.string_literals.get(&arg_expr) else { continue };
-            for &target in targets {
+            for target in targets.iter().filter_map(KeyofSource::table) {
                 record_keyof_handler_ref(&mut collector, target, key);
             }
         }
