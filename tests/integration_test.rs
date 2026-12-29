@@ -1730,6 +1730,39 @@ fn later_value_fields() {
     }
 }
 
+/// A field write means the same whether the build knows the variable's class (`---@type`)
+/// or only the fixpoint does (a call's result), so one body of writes is run as each.
+#[test]
+fn field_writes() {
+    let files = ["typed.lua", "called.lua", "typed_own.lua", "called_own.lua"].map(|f| format!("tests/field-writes/{f}"));
+    let bodies = files.each_ref().map(|f| {
+        let text = std::fs::read_to_string(f).unwrap();
+        text.split_once("-- ───").unwrap_or_else(|| panic!("{f} has no line above its writes")).1.to_string()
+    });
+    for (file, body) in files.iter().zip(&bodies) {
+        assert_eq!(body, &bodies[0], "{file} makes other writes than {}", files[0]);
+        run_annotation_tests(&TestConfig { lua_file: file, with_stubs: true, scan_dir: Some("tests/field-writes") });
+    }
+}
+
+/// A `---@type` declares the field on the table itself, and a function is one value of
+/// the field on a value of a class.
+#[test]
+fn field_write_casts_and_functions() {
+    for lua_file in ["tests/field-writes/casts.lua", "tests/field-writes/functions.lua"] {
+        run_annotation_tests(&TestConfig { lua_file, with_stubs: true, scan_dir: Some("tests/field-writes") });
+    }
+}
+
+#[test]
+fn field_write_injection() {
+    run_annotation_tests(&TestConfig {
+        lua_file: "tests/field-writes/inject.lua",
+        with_stubs: true,
+        scan_dir: Some("tests/field-writes"),
+    });
+}
+
 #[test]
 fn inherited_field_write() {
     // A write through a class to a field its parent class declares keeps the declared

@@ -19,6 +19,14 @@ fn apply_strip(base: Option<ValueType>, strip_fn: fn(&ValueType) -> ValueType) -
     }
 }
 
+/// A write the build left to the fixpoint, the variable version it goes through and the
+/// table that holds.
+struct DeferredWrite {
+    write: FieldWrite,
+    receiver: (SymbolIndex, usize),
+    table: TableIndex,
+}
+
 /// A field as `resolve_field_access` reads it, copied out of the `FieldInfo` so
 /// the borrow ends before the branches that resolve its expressions.
 struct FetchedField {
@@ -3251,19 +3259,7 @@ impl<'a> Analysis<'a> {
             } else {
                 crate::annotations::Visibility::Public
             };
-            let fi = FieldInfo {
-                expr: inj.expr_id,
-                extra_exprs: Vec::new(),
-                visibility: deep_vis,
-                annotation: None,
-                annotation_text: None,
-                annotation_type_raw: None,
-                lateinit: false,
-                def_range: None,
-                flavor_guard: 0,
-                description: None,
-                from_scan: false,
-            };
+            let fi = FieldInfo { visibility: deep_vis, ..FieldInfo::written(inj.expr_id, None) };
             if !target.is_external() {
                 self.ir.tables[target.val()].fields.insert(inj.field_name, fi);
             } else {
@@ -3450,21 +3446,24 @@ impl<'a> Analysis<'a> {
             .and_then(first_table_index_in_type)
     }
 
-    /// After the fixpoint loop, resolve field assignments on variables whose class table
+    /// After the fixpoint loop, place the field writes through variables whose class table
     /// wasn't known during Phase 1 (e.g. type comes from a function return).
     fn resolve_deferred_field_assignments(&mut self) {
-        let assignments = std::mem::take(&mut self.deferred_field_assignments);
+        // Where each lands, found before any receiver is retyped below.
+        let writes: Vec<DeferredWrite> = std::mem::take(&mut self.deferred_field_assignments).into_iter()
+            .filter_map(|write| {
+                let receiver = self.deferred_write_receiver(&write)?;
+                let table = self.deferred_write_table(receiver.0, receiver.1, &write.field_name, write.expr_id)?;
+                Some(DeferredWrite { write, receiver, table })
+            })
+            .collect();
         // Receivers whose method-style def collides with a same-named method on a
         // *different* local of the same external class (`local f1 =
         // CreateFrame("Frame"); function f1:M()` alongside `local f2 = ...;
         // function f2:M()`). Only these get split onto per-instance tables; a lone
         // instance keeps the shared overlay untouched so the cross-file
         // return-shape lift and permissive indirect access are unaffected.
-        let colliding = self.detect_colliding_instance_methods(&assignments);
-        // The writes that land on the file's view of a class through a local, for
-        // `split_shared_instance_fields` to tell apart by object: found before any
-        // receiver is retyped below.
-        self.record_object_writes(&assignments);
+        let colliding = Self::detect_colliding_instance_methods(&writes);
         // Per-receiver instance tables created for the colliding method defs,
         // keyed by (symbol, version) so every method on the same receiver reuses one.
         let mut instance_tables: HashMap<(SymbolIndex, usize), TableIndex> = HashMap::default();
@@ -3479,20 +3478,15 @@ impl<'a> Analysis<'a> {
         // Every table this pass adds a field to: `keyof` arguments the fixpoint
         // flattened against one of them (or a subclass) predate the new key.
         let mut extended_tables: HashSet<TableIndex> = HashSet::default();
-        for assign in assignments {
-            // Try to find the class table via the symbol's resolved type
-            let Some((sym_idx, ver_idx)) = self.deferred_write_receiver(&assign) else { continue };
-            let Some(mut table_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
-                continue;
-            };
+        for DeferredWrite { write, receiver, mut table } in writes {
             // A field write through a value of a workspace class this file declares
             // is one of the file's own (`Ir::class_stand_ins`).
-            if !assign.is_method_def
-                && let Some(local) = self.ir.stand_in_target(table_idx, &assign.field_name)
+            if !write.is_method_def
+                && let Some(local) = self.ir.stand_in_target(table, &write.field_name)
             {
-                table_idx = local;
+                table = local;
             }
-            if assign.bracket_key && self.ir.is_element_write(table_idx, &assign.field_name) { continue; }
+            if write.bracket_key && self.ir.is_element_write(table, &write.field_name) { continue; }
 
             // A colliding method-style def is mirrored onto the receiver's own
             // per-instance table so a *direct* hover/signature/definition on
@@ -3502,208 +3496,39 @@ impl<'a> Analysis<'a> {
             // `function f:M()` mutates the `f` table. The method is STILL attached
             // to the shared overlay below, so permissive indirect/cross-file
             // access (`t.frame = f; t.frame:M()`) keeps resolving.
-            let instance_target: Option<TableIndex> = if colliding.contains(&(sym_idx, ver_idx)) {
-                if let Some(&inst) = instance_tables.get(&(sym_idx, ver_idx)) {
-                    // A prior method already split this receiver; keep the overlay
-                    // attach pointed at the external class (the instance's metatable).
-                    if let Some(ext) = self.table(inst).metatable_index {
-                        table_idx = ext;
-                    }
-                    Some(inst)
-                } else if table_idx.is_external() {
-                    let inst = self.instance_table_for_symbol(sym_idx, ver_idx, table_idx);
-                    instance_tables.insert((sym_idx, ver_idx), inst);
-                    Some(inst)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
+            let instance = (table.is_external() && colliding.contains(&receiver)).then(|| {
+                *instance_tables.entry(receiver).or_insert_with(|| self.instance_table_for_symbol(receiver.0, receiver.1, table))
+            });
             // A method def on a plain local of an external class: the fixpoint
             // may have bound this receiver's `f:M()` calls to a stale target
             // (sibling overlay merge, or a cross-file registration on the class)
             // before this file's own def landed. Flag it for re-resolution.
-            if assign.is_method_def && (instance_target.is_some() || table_idx.is_external()) {
-                method_def_receivers.insert((sym_idx, ver_idx));
+            if write.is_method_def && table.is_external() {
+                method_def_receivers.insert(receiver);
             }
-            extended_tables.insert(table_idx);
-            extended_tables.extend(instance_target);
+            extended_tables.insert(table);
+            extended_tables.extend(instance);
 
-            let field_existed = self.class_has_field(table_idx, &assign.field_name);
-            // As at build time: a `---@type` on the write is a cast, not checked.
-            let declared = self.ir.declared_field(table_idx, &assign.field_name);
-            let is_declared = declared.is_some_and(|f| f.annotation.is_some());
-            let had_annotation = assign.inline_annotation.is_none() && is_declared;
-            let field_lateinit = declared.is_some_and(|f| f.lateinit);
-            // Another file's class takes the cast's type in this file's view of it, and
-            // a class of this file in a field of its own, over one a parent declares.
-            if assign.inline_annotation.is_some()
-                && self.ir.overlay_fields.get(&table_idx).and_then(|fields| fields.get(&assign.field_name))
-                    .is_none_or(|f| f.annotation.is_none())
-                && (table_idx.is_external()
-                    || is_declared && !self.ir.table(table_idx).fields.contains_key(&assign.field_name))
+            self.place_field_write(&write, table, Some(receiver));
+            if let Some((primary, extras)) = self.ir.file_field(table, &write.field_name)
+                .filter(|f| self.ir.is_slot_primary(f.expr))
+                .map(|f| (f.expr, f.extra_exprs.clone()))
             {
-                self.ir.cast_fields.insert((table_idx, assign.field_name.clone()));
+                self.ensure_slot_others(primary, &extras);
             }
-            self.ir.field_assignments.push(FieldAssignment {
-                table_idx, root_name: assign.root_name.clone(), root_symbol: Some(sym_idx),
-                field_name: assign.field_name.clone(),
-                actual_expr: assign.expr_id,
-                scope_idx: assign.scope_idx, block_stmt_index: assign.block_stmt_index,
-                ident_start: assign.ident_start, ident_end: assign.ident_end,
-                expr_start: assign.expr_start, expr_end: assign.expr_end,
-                field_existed_at_build: field_existed,
-                had_annotation_at_build: had_annotation,
-                lateinit: field_lateinit,
-                in_constructor: false,
-                in_function: true,
-                is_method_def: assign.is_method_def,
-            });
-
-            // Register the field on the table — ad-hoc injected fields default to Public;
-            // self._foo inside a method keeps implicit protected from _ prefix.
-            let vis = if assign.root_name == "self" {
-                crate::annotations::default_visibility_for_name(&assign.field_name, self.implicit_protected_prefix)
-            } else {
-                crate::annotations::Visibility::Public
-            };
-            if !table_idx.is_external() {
-                if let Some(fi) = self.ir.tables[table_idx.val()].fields.get_mut(&assign.field_name) {
-                    if !fi.extra_exprs.contains(&assign.expr_id) {
-                        fi.extra_exprs.push(assign.expr_id);
-                    }
-                    // Propagate inline annotation if the existing field has none
-                    if fi.annotation.is_none() {
-                        if let Some(ref ann) = assign.inline_annotation {
-                            fi.annotation = Some(ann.clone());
-                        }
-                        if assign.inline_annotation_text.is_some() {
-                            fi.annotation_text = assign.inline_annotation_text.clone();
-                        }
-                        if fi.annotation_type_raw.is_none() {
-                            fi.annotation_type_raw = assign.inline_type_raw.clone();
-                        }
-                    }
-                    if assign.inline_is_lateinit { fi.lateinit = true; }
-                } else if assign.is_method_def || assign.inline_annotation.is_some()
-                    || !self.ir.writes_inherited_field(table_idx, &assign.field_name, assign.expr_id)
-                {
-                    self.ir.tables[table_idx.val()].fields.insert(assign.field_name.clone(), FieldInfo {
-                        expr: assign.expr_id,
-                        extra_exprs: Vec::new(),
-                        visibility: vis,
-                        annotation: assign.inline_annotation.clone(),
-                        annotation_text: assign.inline_annotation_text.clone(),
-                        annotation_type_raw: assign.inline_type_raw.clone(),
-                        lateinit: assign.inline_is_lateinit,
-                        def_range: Some((assign.ident_start, assign.ident_end)),
-                        flavor_guard: 0,
-                        description: None,
-                        from_scan: false,
-                    });
-                }
-            } else if let Some(overlay_fi) = self.ir.get_overlay_field_mut(table_idx, &assign.field_name) {
-                overlay_fi.extra_exprs.push(assign.expr_id);
-                if overlay_fi.annotation.is_none() {
-                    if let Some(ref ann) = assign.inline_annotation {
-                        overlay_fi.annotation = Some(ann.clone());
-                    }
-                    if assign.inline_annotation_text.is_some() {
-                        overlay_fi.annotation_text = assign.inline_annotation_text.clone();
-                    }
-                    if overlay_fi.annotation_type_raw.is_none() {
-                        overlay_fi.annotation_type_raw = assign.inline_type_raw.clone();
-                    }
-                }
-                if assign.inline_is_lateinit { overlay_fi.lateinit = true; }
-            } else if assign.inline_annotation.is_none()
-                && let Some(fi) = self.ir.table(table_idx).fields.get(&assign.field_name)
-                    .and_then(|f| self.ir.container_overlay(f, assign.expr_id).or_else(|| {
-                        // A slot: this file's writes type it here past the scan's
-                        // value, with the other files' (`Ir::slot_union_exprs`).
-                        self.ir.writes_type_field(f).then(|| {
-                            let mut fi = f.clone();
-                            fi.extra_exprs.push(assign.expr_id);
-                            fi
-                        })
-                    }))
-            {
-                self.ensure_slot_others(fi.expr, &fi.extra_exprs);
-                self.ir.insert_overlay_field(table_idx, assign.field_name.clone(), fi);
-            } else if assign.is_method_def || assign.inline_annotation.is_some()
-                || !self.ir.writes_inherited_field(table_idx, &assign.field_name, assign.expr_id)
-            {
-                // Inherit annotations: inline `---@type` > external `@field` > none
-                let source_fi = if assign.inline_annotation.is_some() {
-                    Some((&assign.inline_annotation, &assign.inline_annotation_text,
-                          &assign.inline_type_raw, assign.inline_is_lateinit, false))
-                } else {
-                    self.ir.table(table_idx).fields.get(&assign.field_name)
-                        // Skip inherited Any, and a scanned type this write's value
-                        // supersedes — let the expression-based path resolve the
-                        // concrete type from the assignment RHS.
-                        .filter(|f| !matches!(f.annotation, Some(ValueType::Any))
-                            && !self.ir.write_supersedes_scanned_type(f, assign.expr_id, assign.in_function))
-                        .map(|f| (&f.annotation, &f.annotation_text, &f.annotation_type_raw, f.lateinit, f.from_scan))
-                };
-                let (ann, ann_text, ann_raw, lateinit, from_scan) = match source_fi {
-                    Some((a, t, r, l, scanned)) => (a.clone(), t.clone(), r.clone(), l, scanned),
-                    None => (None, None, None, false, false),
-                };
-                self.ir.insert_overlay_field(table_idx, assign.field_name.clone(), FieldInfo {
-                    expr: assign.expr_id,
-                    extra_exprs: Vec::new(),
-                    visibility: vis,
-                    annotation: ann,
-                    annotation_text: ann_text,
-                    annotation_type_raw: ann_raw,
-                    lateinit,
-                    def_range: None,
-                    flavor_guard: 0,
-                    description: None,
-                    from_scan,
-                });
-                if !assign.is_method_def && assign.inline_annotation.is_none() {
-                    self.read_workspace_class_field(table_idx, &assign.field_name, assign.expr_id);
-                }
-                // A table this file builds there is the workspace's at that path, as
-                // for a write the build places (`build_ir`, `overlay_ctor_functions`).
-                if !assign.in_function
-                    && assign.inline_annotation.is_none()
-                    && let Some(scan_table) = self.ir.ext.table(table_idx).fields.get(&assign.field_name)
-                        .and_then(|f| match (&f.annotation, self.ir.ext.expr(f.expr)) {
-                            (Some(ValueType::Table(Some(t))), _) | (None, Expr::Literal(ValueType::Table(Some(t)))) => Some(*t),
-                            _ => None,
-                        })
-                        .filter(|t| t.is_external() && self.ir.table(*t).class_name.is_none())
-                    && let Some(local) = self.ir.find_table_index(assign.expr_id).filter(|t| !t.is_external())
-                {
-                    self.ir.exported_tables.entry(local).or_insert(scan_table);
-                }
+            if !write.is_method_def && write.inline_annotation.is_none() {
+                self.read_workspace_class_field(table, &write.field_name, write.expr_id);
             }
-
             // Mirror the method onto the receiver's own instance table so a direct
             // access on the original symbol resolves this exact definition (not a
             // sibling instance's same-named method merged into the shared overlay).
             // Only this def's expr — never the overlay's merged `extra_exprs`.
-            if let Some(inst) = instance_target {
-                self.ir.tables[inst.val()].fields.insert(assign.field_name.clone(), FieldInfo {
-                    expr: assign.expr_id,
-                    extra_exprs: Vec::new(),
-                    visibility: vis,
-                    annotation: assign.inline_annotation.clone(),
-                    annotation_text: assign.inline_annotation_text.clone(),
-                    annotation_type_raw: assign.inline_type_raw.clone(),
-                    lateinit: assign.inline_is_lateinit,
-                    def_range: None,
-                    flavor_guard: 0,
-                    description: None,
-                    from_scan: false,
-                });
+            if let Some(instance) = instance {
+                let field = self.written_field(&write);
+                self.ir.insert_file_field(instance, write.field_name, field);
             }
         }
+        self.overlay_written_functions();
 
         let mut calls = self.method_def_receiver_calls(&method_def_receivers);
         calls.extend(self.keyof_calls_on(&extended_tables));
@@ -3860,7 +3685,7 @@ impl<'a> Analysis<'a> {
     /// the write (`frame = frame or CreateFrame(...)` then a branch `Mixin(frame, M)`)
     /// would otherwise misattribute the field to the post-mixin merge instead of the
     /// frame the write actually targeted.
-    pub(super) fn deferred_write_receiver(&self, write: &DeferredFieldAssignment) -> Option<(SymbolIndex, usize)> {
+    pub(super) fn deferred_write_receiver(&self, write: &FieldWrite) -> Option<(SymbolIndex, usize)> {
         let sym_idx = self.ir.get_symbol(&SymbolIdentifier::Name(write.root_name.clone()), write.scope_idx)?;
         Some((sym_idx, write.receiver_version.min(self.ir.sym(sym_idx).versions.len().saturating_sub(1))))
     }
@@ -3918,30 +3743,13 @@ impl<'a> Analysis<'a> {
     /// every such receiver. A lone instance is never returned, so its methods stay
     /// on the shared class overlay and existing single-instance behavior (the
     /// cross-file return-shape lift, indirect access) is untouched.
-    fn detect_colliding_instance_methods(
-        &self,
-        assignments: &[DeferredFieldAssignment],
-    ) -> HashSet<(SymbolIndex, usize)> {
+    fn detect_colliding_instance_methods(writes: &[DeferredWrite]) -> HashSet<(SymbolIndex, usize)> {
         // (external class, method name) -> receivers that define it.
         let mut by_field: HashMap<(TableIndex, &str), Vec<(SymbolIndex, usize)>> = HashMap::default();
-        for assign in assignments {
-            if !assign.is_method_def || assign.root_name == "self" {
-                continue;
+        for DeferredWrite { write, receiver, table } in writes {
+            if write.is_method_def && write.root_name != "self" && !receiver.0.is_external() && table.is_external() {
+                by_field.entry((*table, write.field_name.as_str())).or_default().push(*receiver);
             }
-            let Some((sym_idx, ver_idx)) = self.deferred_write_receiver(assign) else { continue };
-            if sym_idx.is_external() {
-                continue;
-            }
-            let Some(class_idx) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
-                continue;
-            };
-            if !class_idx.is_external() {
-                continue;
-            }
-            by_field
-                .entry((class_idx, assign.field_name.as_str()))
-                .or_default()
-                .push((sym_idx, ver_idx));
         }
         let mut colliding = HashSet::default();
         for receivers in by_field.into_values() {
@@ -4127,42 +3935,6 @@ impl<'a> Analysis<'a> {
         let retyped = self.ir.call_object_type(object, &ty);
         self.resolved_expr_cache[call.val()] = Some(retyped);
         Some(object)
-    }
-
-    /// Record the deferred writes that land on the file's view of an external
-    /// class through a local (`Analysis::overlay_object_writes`), with the class
-    /// each lands on.
-    fn record_object_writes(&mut self, assignments: &[DeferredFieldAssignment]) {
-        for assign in assignments {
-            if assign.is_method_def {
-                continue;
-            }
-            let Some(sym_idx) = self.ir.get_symbol(&SymbolIdentifier::Name(assign.root_name.clone()), assign.scope_idx) else {
-                continue;
-            };
-            if sym_idx.is_external() {
-                continue;
-            }
-            let ver_idx = assign
-                .receiver_version
-                .min(self.ir.sym(sym_idx).versions.len().saturating_sub(1));
-            let Some(class) = self.deferred_write_table(sym_idx, ver_idx, &assign.field_name, assign.expr_id) else {
-                continue;
-            };
-            if !class.is_external()
-                || self.ir.stand_in_target(class, &assign.field_name).is_some()
-                || (assign.bracket_key && self.ir.is_element_write(class, &assign.field_name))
-            {
-                continue;
-            }
-            self.overlay_object_writes.push(super::OverlayObjectWrite {
-                expr: assign.expr_id,
-                receiver: super::WriteReceiver::Local(sym_idx, ver_idx),
-                class,
-                field: assign.field_name.clone(),
-                ident: Some((assign.ident_start, assign.ident_end)),
-            });
-        }
     }
 
     /// Give each object of an external class its own view of a field another
@@ -4462,7 +4234,7 @@ impl<'a> Analysis<'a> {
         // through any of them.
         let mut by_field: std::collections::BTreeMap<(TableIndex, String), Vec<(TableIndex, crate::analysis::deferred::CarriedSite)>> = std::collections::BTreeMap::new();
         for (receiver, site) in sites {
-            let key = self.copy_of(receiver, &site.owner_field)
+            let key = self.ir.file_field(receiver, &site.owner_field)
                 .and_then(|fi| self.ir.class_peers.get(&fi.expr))
                 .map_or(receiver, |(class_idx, _)| *class_idx);
             by_field.entry((key, site.owner_field.clone())).or_default().push((receiver, site));
@@ -4470,7 +4242,7 @@ impl<'a> Analysis<'a> {
         let mut retyped: HashSet<(TableIndex, String)> = HashSet::default();
         for ((_, field), sites) in by_field {
             let (receiver, class) = (sites[0].0, sites[0].1.class.clone());
-            let Some(fi) = self.copy_of(receiver, &field) else { continue };
+            let Some(fi) = self.ir.file_field(receiver, &field) else { continue };
             // Of a field read off all of the class's copies, each copy reads the members;
             // of another field several files write, the others' are read already.
             let peer = self.ir.class_peers.get(&fi.expr).map(|(class_idx, _)| *class_idx);
@@ -4502,7 +4274,7 @@ impl<'a> Analysis<'a> {
             let mut targets = vec![receiver];
             if let Some(class_idx) = peer {
                 let copies: Vec<TableIndex> = self.ir.class_copies(class_idx).chain(std::iter::once(class_idx))
-                    .filter(|&t| self.copy_of(t, &field).is_some_and(|fi| self.ir.class_peers.contains_key(&fi.expr)))
+                    .filter(|&t| self.ir.file_field(t, &field).is_some_and(|fi| self.ir.class_peers.contains_key(&fi.expr)))
                     .collect();
                 for t in copies {
                     if !targets.contains(&t) {
@@ -4511,11 +4283,7 @@ impl<'a> Analysis<'a> {
                 }
             }
             for target in targets {
-                let fi = if target.is_external() {
-                    self.ir.get_overlay_field_mut(target, &field)
-                } else {
-                    self.ir.tables[target.val()].fields.get_mut(&field)
-                };
+                let fi = self.ir.file_field_mut(target, &field);
                 if let Some(fi) = fi.filter(|fi| fi.annotation_text.is_none()) {
                     fi.annotation = Some(carried.clone());
                     self.ir.carried_fields.insert((target, field.clone()));
@@ -4525,16 +4293,6 @@ impl<'a> Analysis<'a> {
         }
         if !retyped.is_empty() {
             self.invalidate_field_reads(&retyped, &HashSet::default());
-        }
-    }
-
-    /// This file's copy of the field `field` on `table`: its own, or its overlay of an
-    /// external table's.
-    fn copy_of(&self, table: TableIndex, field: &str) -> Option<&FieldInfo> {
-        if table.is_external() {
-            self.ir.overlay_fields.get(&table)?.get(field)
-        } else {
-            self.ir.tables[table.val()].fields.get(field)
         }
     }
 
@@ -5215,7 +4973,11 @@ impl<'a> Analysis<'a> {
                     is_method_call: *is_method_call,
                 })?;
                 let ty = match self.ir.call_objects.get(&expr_id) {
-                    Some(&object) => self.ir.call_object_type(object, &ty),
+                    Some(&object) => {
+                        let ty = self.ir.call_object_type(object, &ty);
+                        self.adopt_declared_field_types(object);
+                        ty
+                    }
                     None => ty,
                 };
                 // The global the call creates by name is its object: what files
@@ -5501,11 +5263,7 @@ impl<'a> Analysis<'a> {
                 continue;
             };
             self.ir.deferred_dep_files.extend(ext.deferred_class_field_paths.get(&class).into_iter().flatten().cloned());
-            let fi = if idx.is_external() {
-                self.ir.get_overlay_field_mut(idx, &field)
-            } else {
-                self.ir.tables[idx.val()].fields.get_mut(&field)
-            };
+            let fi = self.ir.file_field_mut(idx, &field);
             // An inline `---@type` on one of the file's writes types it here.
             let Some(fi) = fi.filter(|fi| fi.annotation_text.is_none()) else { continue };
             fi.annotation = None;
@@ -5539,6 +5297,9 @@ impl<'a> Analysis<'a> {
         if crate::analysis::deferred::harvesting() || self.ir.class_slots.contains_key(&primary) {
             return;
         }
+        if self.ir.file_field(table, field).is_none_or(|fi| fi.expr != primary) {
+            return;
+        }
         let Some(class) = ext.try_table(table).and_then(|t| t.class_name.clone()) else { return };
         let Some(paths) = ext.deferred_class_field_paths.get(&class) else { return };
         if self.ir.file_path.as_ref().is_none_or(|p| paths.contains(p)) || ext.addon_ns_class_own_fields.contains_key(&class) {
@@ -5550,7 +5311,7 @@ impl<'a> Analysis<'a> {
         }
         let Some(workspace) = crate::analysis::deferred::resolve_deferred_class_field_type(&ext, &class, field) else { return };
         self.ir.deferred_dep_files.extend(paths.iter().cloned());
-        let Some(fi) = self.ir.get_overlay_field_mut(table, field).filter(|fi| fi.annotation_text.is_none() && fi.expr == primary) else { return };
+        let Some(fi) = self.ir.get_overlay_field_mut(table, field).filter(|fi| fi.annotation_text.is_none()) else { return };
         fi.annotation = Some(workspace);
         fi.annotation_type_raw = None;
         // The type of the class's writes, no author's: clearing the field is no
@@ -5625,11 +5386,7 @@ impl<'a> Analysis<'a> {
             .map(|(idx, name, _)| (idx, name.clone()))
             .collect();
         for (table, name) in fields {
-            let fi = if table.is_external() {
-                self.ir.get_overlay_field_mut(table, &name)
-            } else {
-                self.ir.tables[table.val()].fields.get_mut(&name)
-            };
+            let fi = self.ir.file_field_mut(table, &name);
             if let Some(fi) = fi {
                 fi.annotation = None;
                 fi.annotation_type_raw = None;

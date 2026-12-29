@@ -36,6 +36,7 @@ made.level = "text"
 -- Not declared: a new field, not a mismatch.
 made.extra = "text"
 --   ^ diag: inject-field
+made.extra = "other"
 
 local function useFound()
 	local found = FindGauge()
@@ -126,6 +127,14 @@ local function makeSwatch()
 	swatch.count = { 1, 1, 1 }
 	return swatch
 end
+-- Nor for one held in a variable declared `---@type`.
+---@type Frame
+local header = CreateFrame("Frame")
+---@type Frame
+local footer = CreateFrame("Frame")
+---@type FontString?
+header.caption = nil
+footer.caption = "Total"
 
 -- A data object's icon is a path or a file ID.
 local broker = LibStub("LibDataBroker-1.1"):NewDataObject("Gauge", { type = "data source", text = "0" })

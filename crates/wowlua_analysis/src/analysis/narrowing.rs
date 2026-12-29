@@ -249,7 +249,9 @@ impl InferredFlavorGuards {
     /// the result of (`local isRetail = IsRetailClient()`), else 0.
     pub fn symbol_write(&mut self, sym: SymbolIndex, current: u8, annotated: u8, rhs: Option<&Expression<'_>>, called: u8) -> u8 {
         let annotated_or_called = if annotated != 0 { annotated } else { called };
-        let (guard, inferred) = guard_after_write(current, self.symbols.contains(&sym), annotated_or_called, rhs);
+        let (guard, inferred) = guard_after_write(
+            current, self.symbols.contains(&sym), assignment_flavor_guard(annotated_or_called, rhs), annotated_or_called != 0,
+        );
         // A stored call result is inferred like a comparison: a later plain
         // write may stop the variable tracking it. (A plain write keeping an
         // annotated guard stays annotated.)
@@ -258,10 +260,11 @@ impl InferredFlavorGuards {
         guard
     }
 
-    /// Flavor guard of field `table.field` after a write, given its `current` guard.
-    pub fn field_write(&mut self, table: TableIndex, field: &str, current: u8, annotated: u8, rhs: &Expression<'_>) -> u8 {
+    /// Flavor guard of field `table.field` after a write of a value with the guard
+    /// `written` (`assignment_flavor_guard`), given its `current` one.
+    pub fn field_write(&mut self, table: TableIndex, field: &str, current: u8, written: u8, annotated: bool) -> u8 {
         let was_inferred = self.fields.get(&table).is_some_and(|fields| fields.contains(field));
-        let (guard, inferred) = guard_after_write(current, was_inferred, annotated, Some(rhs));
+        let (guard, inferred) = guard_after_write(current, was_inferred, written, annotated);
         if inferred && !was_inferred {
             self.fields.entry(table).or_default().insert(field.to_string());
         } else if !inferred && was_inferred && let Some(fields) = self.fields.get_mut(&table) {
@@ -272,9 +275,8 @@ impl InferredFlavorGuards {
 }
 
 /// `(guard, is_inferred)` after a write: see [`InferredFlavorGuards`].
-fn guard_after_write(current: u8, was_inferred: bool, annotated: u8, rhs: Option<&Expression<'_>>) -> (u8, bool) {
-    let guard = assignment_flavor_guard(annotated, rhs);
-    if guard != 0 { return (guard, annotated == 0); }
+fn guard_after_write(current: u8, was_inferred: bool, written: u8, annotated: bool) -> (u8, bool) {
+    if written != 0 { return (written, !annotated); }
     (if was_inferred { 0 } else { current }, false)
 }
 

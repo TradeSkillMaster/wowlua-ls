@@ -4231,12 +4231,13 @@ impl<'a> Analysis<'a> {
             }
     }
 
-    /// Type the fields a `setmetatable` instance holds itself (`self.items = {}` on
-    /// `local self = setmetatable({}, C)`) by the fields its `__index` class declares
-    /// (an author's type, not one the workspace scan gave this very write), as a
-    /// write through the class is: the instance reads its own field, which would
-    /// otherwise shadow the declaration with its value's type.
-    fn adopt_declared_field_types(&mut self, tbl_idx: TableIndex) {
+    /// Type the fields a `setmetatable` instance or a call's object holds itself
+    /// (`self.items = {}` on `local self = setmetatable({}, C)`, `function made.f() end`
+    /// on `local made = Make()`) by the fields its class declares (an author's type, not
+    /// one the workspace scan gave this very write), as a write through the class is:
+    /// the instance reads its own field, which would otherwise shadow the declaration
+    /// with its value's type.
+    pub(super) fn adopt_declared_field_types(&mut self, tbl_idx: TableIndex) {
         let Some(index_idx) = self.ir.tables[tbl_idx.val()].metatable_index else { return };
         let declared: Vec<(String, FieldInfo)> = self.ir.tables[tbl_idx.val()].fields.iter()
             .filter(|(_, fi)| fi.annotation.is_none() && fi.annotation_type_raw.is_none())
@@ -4247,7 +4248,10 @@ impl<'a> Analysis<'a> {
             })
             .collect();
         for (name, decl) in declared {
-            if let Some(fi) = self.ir.tables[tbl_idx.val()].fields.get_mut(&name) {
+            let written = self.ir.tables[tbl_idx.val()].fields[&name].expr;
+            if matches!(self.ir.expr(written), Expr::FunctionDef(_)) {
+                self.ir.replaced_declarations.entry((tbl_idx, name)).or_insert(decl);
+            } else if let Some(fi) = self.ir.tables[tbl_idx.val()].fields.get_mut(&name) {
                 fi.annotation = decl.annotation;
                 fi.annotation_text = decl.annotation_text;
                 fi.annotation_type_raw = decl.annotation_type_raw;
@@ -6388,7 +6392,7 @@ impl<'a> Analysis<'a> {
     /// takes: none through a union of classes, any of which may take the value, nor where
     /// it is a class's type parameter.
     fn written_field_hint(&self, root: Option<SymbolIndex>, table_idx: TableIndex, field: &str) -> Option<ValueType> {
-        let expected = self.ir.get_field(table_idx, field)?.annotation.as_ref()?;
+        let expected = self.ir.declared_field(table_idx, field)?.annotation.as_ref()?;
         let through_union = root.is_some_and(|sym| self.sym(sym).versions.iter().any(|ver| {
             matches!(&ver.resolved_type, Some(ValueType::Union(members))
                 if members.iter().filter(|m| matches!(m, ValueType::Table(Some(_)))).count() > 1)

@@ -1957,6 +1957,23 @@ pub struct FieldInfo {
 }
 
 impl FieldInfo {
+    /// The public, undeclared field the write of `expr` at `def_range` gives a table.
+    pub fn written(expr: ExprId, def_range: Option<(u32, u32)>) -> Self {
+        FieldInfo {
+            expr,
+            extra_exprs: Vec::new(),
+            visibility: crate::annotations::Visibility::Public,
+            annotation: None,
+            annotation_text: None,
+            annotation_type_raw: None,
+            lateinit: false,
+            def_range,
+            flavor_guard: 0,
+            description: None,
+            from_scan: false,
+        }
+    }
+
     /// The field's annotation is the type the workspace scan inferred from its
     /// writes, not an author's (`@field`, `---@type`).
     pub fn scan_inferred(&self) -> bool {
@@ -2157,7 +2174,8 @@ pub struct FieldAssignment {
     pub had_annotation_at_build: bool,
     pub lateinit: bool,
     pub in_constructor: bool,
-    pub in_function: bool,
+    /// Written at file level on the class's own table: a static field of the class.
+    pub is_static: bool,
     pub is_method_def: bool,
 }
 
@@ -2230,11 +2248,12 @@ pub struct DeferredFieldMixin {
     pub call: ExprId,
 }
 
-/// Records a field assignment on a variable whose class table isn't known during Phase 1
-/// (e.g. `obj.field = expr` where obj's type comes from a function return). Resolved
-/// after the Phase 2 fixpoint when the symbol's type is available.
+/// A write of a field, `root.field = value` or `function root.field() end`, as the
+/// build read it. What it means is decided where it is placed on the table `root` holds
+/// (`Analysis::place_field_write`): at once where the build knows that table, after the
+/// Phase 2 fixpoint where only resolution does (`obj` a call's result).
 #[derive(Debug)]
-pub struct DeferredFieldAssignment {
+pub struct FieldWrite {
     pub root_name: String,
     pub field_name: String,
     pub expr_id: ExprId,
@@ -2242,13 +2261,23 @@ pub struct DeferredFieldAssignment {
     pub block_stmt_index: u32,
     pub ident_start: u32,
     pub ident_end: u32,
+    pub expr_start: u32,
+    pub expr_end: u32,
+    /// The type the write's `---@type` gives it, where it resolves, and its text.
     pub inline_annotation: Option<ValueType>,
     pub inline_annotation_text: Option<String>,
     pub inline_type_raw: Option<crate::annotations::AnnotationType>,
     pub inline_is_lateinit: bool,
-    pub expr_start: u32,
-    pub expr_end: u32,
+    /// The visibility written on it: `Public` when none is.
+    pub visibility: crate::annotations::Visibility,
+    /// The flavors the value stands for, and whether `@flavor-narrows` says so.
+    pub flavor_guard: u8,
+    pub flavor_annotated: bool,
+    /// A function is defined there: `function t.f() end`, `t.f = function() end`.
     pub is_method_def: bool,
+    /// Written through one of the values the variable's type may have (a call's result, a
+    /// `---@type Widget`) rather than on the table the variable names (`names_own_table`).
+    pub on_value: bool,
     /// Version of the receiver symbol current at the write site, captured at build
     /// time (when statements before the write have created their versions but
     /// later ones have not). Resolve-time `version_for_scope` instead returns the
@@ -2262,6 +2291,8 @@ pub struct DeferredFieldAssignment {
     pub bracket_key: bool,
     /// Written inside a function body rather than at file level.
     pub in_function: bool,
+    /// The class whose constructor it is written in.
+    pub constructor_of: Option<TableIndex>,
 }
 
 #[derive(Debug, Clone)]

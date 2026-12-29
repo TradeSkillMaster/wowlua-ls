@@ -669,7 +669,7 @@ do
         local r1 = b1:OnThing()
         --    ^ hover: (local) r1: number
         b1:OnThing()
-        -- ^ def: local 666:9
+        -- ^ def: local 666:18
     end
 end
 

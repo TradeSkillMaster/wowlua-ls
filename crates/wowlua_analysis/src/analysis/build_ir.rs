@@ -1372,6 +1372,7 @@ impl<'a> Analysis<'a> {
                 }
 
                 // Record as field on the table, walking intermediate names for 3+ level paths
+                let write = self.field_write(&names, ident, (func_def_expr, node_range(func.syntax())), scope_idx, func_id, stmt_index);
                 if let Some(mut table_idx) = self.ir.find_method_receiver_table(root_name, scope_idx) {
                     let mut resolved = true;
                     let mut accessor_visibility: Option<Visibility> = None;
@@ -1407,70 +1408,18 @@ impl<'a> Analysis<'a> {
                         }
                     }
                     if resolved {
-                        let final_visibility = accessor_visibility.unwrap_or(method_visibility);
-                        let method_def_range = ident.syntax().text_range();
-                        let existing_field = self.ir.get_field(table_idx, field_name);
-                        let field_existed = existing_field.is_some();
-                        let had_annotation = existing_field.is_some_and(|f| f.annotation.is_some());
-                        let field_lateinit = existing_field.is_some_and(|f| f.lateinit);
-                        let fi = FieldInfo {
-                            expr: func_def_expr,
-                            visibility: final_visibility,
-                            annotation: None,
-                            annotation_text: None,
-        annotation_type_raw: None,
-        lateinit: false,
-                            extra_exprs: Vec::new(),
-                            def_range: Some((u32::from(method_def_range.start()), u32::from(method_def_range.end()))),
-                            flavor_guard: 0,
-                            description: None,
-                            from_scan: false,
+                        let write = FieldWrite {
+                            visibility: accessor_visibility.unwrap_or(method_visibility),
+                            ..write
                         };
                         // Defined in a function, it may be on an object whose class is only
                         // known later (`local self = setmetatable({}, Class)`).
-                        if self.define_function_field(table_idx, &names, scope_idx, fi, false) || func_id.is_some() {
+                        if self.write_field(write, Some(table_idx)) || func_id.is_some() {
                             self.record_function_write(&names, scope_idx, func_def_expr);
                         }
-                        let func_r = func.syntax().text_range();
-                        let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
-                        self.ir.field_assignments.push(FieldAssignment {
-                            table_idx, root_name: root_name.clone(), root_symbol: root_sym,
-                            field_name: field_name.clone(),
-                            actual_expr: func_def_expr,
-                            scope_idx, block_stmt_index: stmt_index as u32,
-                            ident_start: u32::from(method_def_range.start()), ident_end: u32::from(method_def_range.end()),
-                            expr_start: u32::from(func_r.start()), expr_end: u32::from(func_r.end()),
-                            field_existed_at_build: field_existed,
-                            had_annotation_at_build: had_annotation,
-                            lateinit: field_lateinit,
-                            in_constructor: false,
-                            in_function: func_id.is_some(),
-                            is_method_def: true,
-                        });
                     }
                 } else if names.len() == 2 {
-                    let r = ident.syntax().text_range();
-                    let func_r = func.syntax().text_range();
-                    let receiver_version = self.deferred_receiver_version(root_name, scope_idx);
-                    self.deferred_field_assignments.push(DeferredFieldAssignment {
-                        root_name: root_name.clone(),
-                        field_name: field_name.clone(),
-                        expr_id: func_def_expr,
-                        scope_idx,
-                        block_stmt_index: stmt_index as u32,
-                        ident_start: u32::from(r.start()),
-                        ident_end: u32::from(r.end()),
-                        inline_annotation: None,
-                        inline_annotation_text: None,
-                        inline_type_raw: None,
-                        inline_is_lateinit: false,
-                        expr_start: u32::from(func_r.start()),
-                        expr_end: u32::from(func_r.end()),
-                        is_method_def: is_method,
-                        receiver_version,
-                        bracket_key: false,
-                        in_function: func_id.is_some(),
-                    });
+                    self.write_field(FieldWrite { visibility: method_visibility, ..write }, None);
                     self.record_function_write(&names, scope_idx, func_def_expr);
                 }
 
@@ -1627,10 +1576,9 @@ impl<'a> Analysis<'a> {
     /// walks statements top-down, later reassignments of the symbol (e.g. a branch
     /// `Mixin(frame, M)` after `frame.field = ...`) don't exist yet, so this
     /// captures the receiver version at the *write site* — which a resolve-time
-    /// `version_for_scope` (returning the latest in-scope version) would not. Used
-    /// by deferred field assignments. Falls back to version 0 if the symbol is
+    /// `version_for_scope` (returning the latest in-scope version) would not. Falls back to version 0 if the symbol is
     /// not yet bound.
-    fn deferred_receiver_version(&self, root_name: &str, scope_idx: ScopeIndex) -> usize {
+    fn write_receiver_version(&self, root_name: &str, scope_idx: ScopeIndex) -> usize {
         self.ir
             .get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx)
             .map(|s| self.ir.version_for_scope(s, scope_idx))
@@ -2277,7 +2225,7 @@ impl<'a> Analysis<'a> {
             .map(|class| MethodOf {
                 class,
                 name: field_name.as_str(),
-                on_value: !self.names_class_table(&names[..names.len() - 1], scope_idx),
+                on_value: !self.names_own_table(&names[..names.len() - 1], scope_idx),
             });
         self.apply_annotations_with_owner(func_idx, scope_idx, assign.syntax(), None, method);
         self.type_params_by_written_type(func_idx, assign.syntax(), index, expression);
@@ -2285,93 +2233,17 @@ impl<'a> Analysis<'a> {
         *narrow_rhs_expr_id = Some(func_def_expr);
         self.record_declared_function_write(ident, func_def_expr, scope_idx);
         self.record_sub_field_write(ident, names, func_def_expr, scope_idx);
-        if let Some(table_idx) = self.ir.find_method_receiver_table(root_name, scope_idx) {
-            if names.len() > 2 {
-                // Deep chain (e.g. self._plot.method = function ...):
-                // defer to post-fixpoint resolution
-                self.deep_field_injections.push(DeepFieldInjection {
-                    root_name: root_name.clone(),
-                    intermediates: names[1..names.len()-1].to_vec(),
-                    field_name: field_name.clone(),
-                    expr_id: func_def_expr,
-                    scope_idx,
-                    bracket_key: ident.is_indexed_expression(),
-                });
-            } else {
-                let existing_field = self.ir.get_field(table_idx, field_name);
-                let field_existed = existing_field.is_some();
-                let had_annotation = existing_field.is_some_and(|f| f.annotation.is_some());
-                let field_lateinit = existing_field.is_some_and(|f| f.lateinit);
-                let method_def_range = ident.syntax().text_range();
-                let fi = FieldInfo {
-                    expr: func_def_expr,
-                    visibility: Visibility::Public,
-                    annotation: None,
-                    annotation_text: None,
-                    annotation_type_raw: None,
-                    lateinit: false,
-                    extra_exprs: Vec::new(),
-                    def_range: Some((u32::from(method_def_range.start()), u32::from(method_def_range.end()))),
-                    flavor_guard: 0,
-                    description: None,
-                    from_scan: false,
-                };
-                self.define_function_field(table_idx, names, scope_idx, fi, true);
-                let ident_r = ident.syntax().text_range();
-                let func_r = func.syntax().text_range();
-                let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
-                self.ir.field_assignments.push(FieldAssignment {
-                    table_idx, root_name: root_name.clone(), root_symbol: root_sym,
-                    field_name: field_name.clone(),
-                    actual_expr: func_def_expr,
-                    scope_idx, block_stmt_index: stmt_index as u32,
-                    ident_start: u32::from(ident_r.start()), ident_end: u32::from(ident_r.end()),
-                    expr_start: u32::from(func_r.start()), expr_end: u32::from(func_r.end()),
-                    field_existed_at_build: field_existed,
-                    had_annotation_at_build: had_annotation,
-                    lateinit: field_lateinit,
-                    in_constructor: constructor_of == Some(table_idx),
-                    in_function: func_id.is_some(),
-                    is_method_def: true,
-                });
-            }
-        } else if names.len() > 2 {
-            // Deep chain with unresolved root (e.g. self.sub.method
-            // where self's type comes from a method parameter) —
-            // defer to post-fixpoint deep injection resolution.
-            self.deep_field_injections.push(DeepFieldInjection {
-                root_name: root_name.clone(),
-                intermediates: names[1..names.len()-1].to_vec(),
-                field_name: field_name.clone(),
-                expr_id: func_def_expr,
-                scope_idx,
-                bracket_key: ident.is_indexed_expression(),
-            });
-        } else if names.len() == 2 {
-            // Table not found during Phase 1 (e.g. type comes from
-            // function return) — defer to post-fixpoint resolution.
-            let r = ident.syntax().text_range();
-            let func_r = func.syntax().text_range();
-            let receiver_version = self.deferred_receiver_version(root_name, scope_idx);
-            self.deferred_field_assignments.push(DeferredFieldAssignment {
-                root_name: root_name.clone(),
-                field_name: field_name.clone(),
-                expr_id: func_def_expr,
-                scope_idx,
-                block_stmt_index: stmt_index as u32,
-                ident_start: u32::from(r.start()),
-                ident_end: u32::from(r.end()),
-                inline_annotation: None,
-                inline_annotation_text: None,
-                inline_type_raw: None,
-                inline_is_lateinit: false,
-                expr_start: u32::from(func_r.start()),
-                expr_end: u32::from(func_r.end()),
-                is_method_def: true,
-                receiver_version,
-                bracket_key: ident.is_indexed_expression(),
-                in_function: func_id.is_some(),
-            });
+        if names.len() > 2 {
+            // Deep chain (e.g. self._plot.method = function ...):
+            // defer to post-fixpoint resolution
+            self.defer_deep_write(ident, names, func_def_expr, scope_idx);
+        } else {
+            let write = FieldWrite {
+                constructor_of,
+                ..self.field_write(names, ident, (func_def_expr, node_range(func.syntax())), scope_idx, func_id, stmt_index)
+            };
+            let table = self.ir.find_method_receiver_table(root_name, scope_idx);
+            self.write_field(write, table);
         }
         if let Some(inner_block) = func.block() {
             stack.push(Frame {
@@ -2393,106 +2265,121 @@ impl<'a> Analysis<'a> {
         self.record_field_assignment_narrow_rhs(names, scope_idx, value);
     }
 
-    /// Whether `path` names a class's own table rather than a value of the class: the
-    /// variable a `---@class` declares, a global of another file (its class is most
-    /// often declared on it), a local bound to either, or a field holding such a table
-    /// (`ns.Widget`) and not declared to hold a value of the class (`---@field child
-    /// Widget`).
-    fn names_class_table(&self, path: &[String], scope_idx: ScopeIndex) -> bool {
+    /// Whether `path` names a table itself rather than one of the values its type may
+    /// have: a class's own table (the variable a `---@class` declares, a global of
+    /// another file, its class most often declared on it, `self` in the class's
+    /// functions), a table built there (`local t = {}`), a local bound to either
+    /// (`local Widget = ns.Widget or {}`), or a field holding one (`ns.Widget`).
+    fn names_own_table(&self, path: &[String], scope_idx: ScopeIndex) -> bool {
         let mut table = self.ir.find_method_receiver_table(&path[0], scope_idx);
-        let mut declared_field = None;
+        let mut held = None;
         for name in &path[1..] {
             let Some(idx) = table else { break };
             if self.ir.get_accessor(idx, name).is_some() {
                 continue;
             }
             let Some(field) = self.ir.get_field(idx, name) else { break };
-            declared_field = Some(field.annotation_text.is_some() || field.annotation_type_raw.is_some());
+            held = Some(self.holds_own_table(field, name));
             table = self.ir.find_written_table(field.expr);
         }
-        if let Some(declared) = declared_field {
-            return !declared;
+        if let Some(own) = held {
+            return own;
         }
-        let Some(mut sym) = self.get_symbol(&SymbolIdentifier::Name(path[0].clone()), scope_idx) else { return false };
-        for _ in 0..8 {
-            if sym.is_external() {
-                return true;
-            }
+        let Some(root) = self.get_symbol(&SymbolIdentifier::Name(path[0].clone()), scope_idx) else { return false };
+        let mut variable = (root, self.ir.version_for_scope(root, scope_idx));
+        for _ in 0..16 {
+            let (sym, version) = variable;
             let SymbolIdentifier::Name(name) = &self.ir.sym(sym).id else { return false };
+            if sym.is_external() {
+                // One this file has yet to assign may hold any value of its class.
+                return self.ir.variable_receiver_table(name, sym, version, true).is_some();
+            }
             if self.ir.variable_own_class(sym, name).is_some() {
                 return true;
             }
-            let source = self.ir.sym(sym).versions[self.ir.version_for_scope(sym, scope_idx)].type_source;
-            match source.map(|e| self.ir.expr(e)) {
-                Some(Expr::SymbolRef(bound, _)) if *bound != sym => sym = *bound,
-                _ => return false,
-            }
+            // `function Widget.OnLoad(self)`
+            let is_self = name == "self" && self.ir.param_symbols.contains(&sym);
+            let Some(mut source) = self.ir.sym(sym).versions[version].type_source else { return is_self };
+            variable = loop {
+                match self.ir.expr(source) {
+                    &Expr::SymbolRef(bound, version) => break (bound, version),
+                    Expr::Grouped(inner) | Expr::StripNil(inner) | Expr::StripFalsy(inner) | Expr::AssignNarrow { inner, .. } => source = *inner,
+                    // `Widget or {}`
+                    Expr::BinaryOp { op: Operator::Or, lhs, .. } => source = *lhs,
+                    Expr::FieldAccess { table, field, .. } => {
+                        return self.ir.find_receiver_table_index(*table, true, 0)
+                            .and_then(|holder| self.ir.get_field(holder, field))
+                            .is_some_and(|f| self.holds_own_table(f, field));
+                    }
+                    Expr::TableConstructor(_) => return true,
+                    // The class of its own a mixin is (`RowMixin = CreateFromMixins(Base)`).
+                    Expr::Literal(ValueType::Table(Some(table))) => {
+                        return is_self || self.table(*table).class_name.as_ref() == Some(name);
+                    }
+                    Expr::FunctionCall { .. } => {
+                        return self.defclass_vars.contains_key(name)
+                            || self.ir.find_written_table(source).is_some_and(|table| !self.ir.is_call_object(table));
+                    }
+                    _ => return is_self,
+                }
+            };
         }
         false
     }
 
-    /// Put `fi`, a function this file defines on a field (`function t.f() end`,
-    /// `t.f = function() end`; `names` its path), on `table_idx`. The function stands
-    /// for the type the field declares, except where that lets the field go unset
-    /// (`---@field f? fun()`, `---@field f fun()!`): one object given a function says
-    /// nothing of the others, so reads keep the declared type, the function the value
-    /// its hover, signature and definition show. Defined on the class's own table, which every
-    /// instance reads it from, the function does replace the type, but a table literal
-    /// still may leave it out (`Ir::omittable_functions`).
-    /// The parameters of a function `assigned` there, a value given for the declaration,
-    /// are typed by it; a method defined there is what it describes, and stays as written
-    /// (as `inherit_param_annotations` leaves it).
-    /// Returns whether the declaration was kept.
-    fn define_function_field(&mut self, table_idx: TableIndex, names: &[String], scope_idx: ScopeIndex, mut fi: FieldInfo, assigned: bool) -> bool {
-        let field_name = &names[names.len() - 1];
-        if let Some((expr, declared)) = self.ir.get_field(table_idx, field_name)
-            .filter(|f| !f.scan_inferred())
-            .and_then(|f| Some((f.expr, f.annotation.clone()?)))
-        {
-            if assigned && let Expr::FunctionDef(func) = *self.ir.expr(fi.expr) {
-                self.type_params_as_declared(func, &declared, Some(&ValueType::Table(Some(table_idx))));
-            }
-            self.replaced_declarations.entry((table_idx, field_name.clone())).or_insert((expr, declared));
+    /// Whether `field`, named `name`, holds a table itself (`ns.Widget = {}`) rather than
+    /// one a call made (`self.frame = CreateFrame("Frame")`) or that its declaration says
+    /// is a value of a class (`---@field child Widget`), of another name than the field.
+    fn holds_own_table(&self, field: &FieldInfo, name: &str) -> bool {
+        let declared = field.annotation_text.is_some() || field.annotation_type_raw.is_some();
+        self.ir.find_written_table(field.expr)
+            .is_some_and(|table| !declared || self.table(table).class_name.as_deref() == Some(name))
+    }
+
+    /// The write of `value`, an expression at `value_range`, to the field `names` names
+    /// (`ident`): a function's, which the caller completes for another value.
+    fn field_write(
+        &self, names: &[String], ident: Identifier<'a>, (value, value_range): (ExprId, (u32, u32)),
+        scope_idx: ScopeIndex, func_id: Option<FunctionIndex>, stmt_index: usize,
+    ) -> FieldWrite {
+        let (ident_start, ident_end) = node_range(ident.syntax());
+        FieldWrite {
+            root_name: names[0].clone(),
+            field_name: names[names.len() - 1].clone(),
+            expr_id: value,
+            scope_idx,
+            block_stmt_index: stmt_index as u32,
+            ident_start,
+            ident_end,
+            expr_start: value_range.0,
+            expr_end: value_range.1,
+            inline_annotation: None,
+            inline_annotation_text: None,
+            inline_type_raw: None,
+            inline_is_lateinit: false,
+            visibility: Visibility::Public,
+            flavor_guard: 0,
+            flavor_annotated: false,
+            is_method_def: true,
+            on_value: !self.names_own_table(&names[..names.len() - 1], scope_idx),
+            receiver_version: self.write_receiver_version(&names[0], scope_idx),
+            bracket_key: ident.is_indexed_expression(),
+            in_function: func_id.is_some(),
+            constructor_of: None,
         }
-        let declared = self.ir.get_field(table_idx, field_name)
-            .filter(|f| !f.scan_inferred()
-                && f.annotation.as_ref().is_some_and(|ann| f.lateinit || ann.contains_nil()))
-            .cloned();
-        let mut kept = false;
-        if let Some(declared) = declared {
-            if self.names_class_table(&names[..names.len() - 1], scope_idx) {
-                self.ir.omittable_functions.insert((table_idx, field_name.clone()));
-            } else {
-                kept = true;
-                // The file's other writes, where they are this table's own.
-                let own = if table_idx.is_external() {
-                    self.ir.overlay_fields.get(&table_idx).is_some_and(|fields| fields.contains_key(field_name))
-                } else {
-                    self.ir.tables[table_idx.val()].fields.contains_key(field_name)
-                };
-                if own {
-                    fi.extra_exprs = declared.extra_exprs;
-                    if matches!(self.ir.expr(declared.expr), Expr::FunctionDef(_)) {
-                        fi.extra_exprs.push(declared.expr);
-                    }
-                }
-                if fi.visibility == Visibility::Public {
-                    fi.visibility = declared.visibility;
-                }
-                fi.annotation = declared.annotation;
-                fi.annotation_text = declared.annotation_text;
-                fi.annotation_type_raw = declared.annotation_type_raw;
-                fi.lateinit = declared.lateinit;
-                fi.description = declared.description;
-                fi.from_scan = declared.from_scan;
-            }
-        }
-        if table_idx.is_external() {
-            self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
-        } else {
-            self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), fi);
-        }
-        kept
+    }
+
+    /// Leave the write of `value` to the path `names` (`a.b.c`) to
+    /// `resolve_deep_field_injections`, past the fixpoint.
+    fn defer_deep_write(&mut self, ident: Identifier<'a>, names: &[String], value: ExprId, scope_idx: ScopeIndex) {
+        self.deep_field_injections.push(DeepFieldInjection {
+            root_name: names[0].clone(),
+            intermediates: names[1..names.len() - 1].to_vec(),
+            field_name: names[names.len() - 1].clone(),
+            expr_id: value,
+            scope_idx,
+            bracket_key: ident.is_indexed_expression(),
+        });
     }
 
     /// Lower a value expression assigned to a field (`t.x = expr`): applies inline
@@ -2566,9 +2453,6 @@ impl<'a> Analysis<'a> {
             annotations: assign_annotations, flavor_guard: annotated_flavor_guard, ..
         } = ctx;
         let AssignTarget { ident, names, .. } = target;
-        // An explicit inline `@private`/`@protected` on the assignment sets the
-        // field's visibility (Copy, so it survives later moves of the block).
-        let assign_visibility = assign_annotations.visibility;
         let root_name = &names[0];
         let field_name = &names[names.len() - 1];
         let inline_is_lateinit = inline_type.as_ref().is_some_and(|at| matches!(at, AnnotationType::NonNil(_)));
@@ -2590,385 +2474,104 @@ impl<'a> Analysis<'a> {
         if names.len() > 2 {
             self.record_named_element_write(&ctx, &target, expr_id);
         }
-        if let Some(table_idx) = self.ir.find_write_receiver_table(root_name, scope_idx) {
-          if names.len() > 2 {
-            // Deep chain (e.g. ns.sub.field = expr): try to
-            // walk intermediates eagerly so the field is
-            // available for subsequent method definitions in
-            // the same file (e.g. function ns.sub.field:M()).
-            // Fall back to deferred resolution if any
-            // intermediate can't be resolved yet.
-            if let Some(cur_table) = self.walk_field_chain(table_idx, &names[1..names.len()-1]) {
-                // The field written through, when it holds one object of the
-                // external class the write lands on (`M.title = CreateFrame(...)`
-                // then `M.title.text = v`): `split_shared_instance_fields` tells its
-                // writes from other objects'.
-                let object_field = (cur_table.is_external() && self.table(cur_table).class_name.is_some())
-                    .then(|| self.walk_field_chain(table_idx, &names[1..names.len()-2]))
-                    .flatten()
-                    .map(|holder| (holder, names[names.len()-2].clone()))
-                    .filter(|(holder, field)| self.field_object_call(*holder, field).is_some());
-                let ident_r = ident.syntax().text_range();
-                let object_write = object_field.clone().map(|(holder, field)| super::OverlayObjectWrite {
-                    expr: expr_id,
-                    receiver: super::WriteReceiver::Field(holder, field),
-                    class: cur_table,
-                    field: field_name.clone(),
-                    ident: Some((u32::from(ident_r.start()), u32::from(ident_r.end()))),
-                });
-                // Insert field directly (matching the deferred
-                // resolve_deep_field_injections path). A field of the copy
-                // other files read of a table this file exports is no field of
-                // the table this write lands on.
-                if object_field.is_some()
-                    && self.member_only_written_in_file(cur_table, field_name)
-                    && let Some(shared) = self.ir.get_overlay_field_mut(cur_table, field_name)
-                {
-                    // Beside the other objects' writes of a member they share.
-                    shared.extra_exprs.push(expr_id);
-                    self.overlay_object_writes.extend(object_write);
-                } else if !self.ir.has_field_unexported(cur_table, field_name) {
-                    self.overlay_object_writes.extend(object_write);
-                    let assign_range = ident.syntax().text_range();
-                    let fi = FieldInfo {
-                        expr: expr_id,
-                        extra_exprs: Vec::new(),
-                        visibility: Visibility::Public,
-                        annotation: None,
-                        annotation_text: None,
-                        annotation_type_raw: None,
-                        lateinit: false,
-                        def_range: Some((u32::from(assign_range.start()), u32::from(assign_range.end()))),
-                        flavor_guard: 0,
-                        description: None,
-                        from_scan: false,
-                    };
-                    if !cur_table.is_external() {
-                        self.ir.tables[cur_table.val()].fields.insert(field_name.clone(), fi);
-                    } else {
-                        self.ir.insert_overlay_field(cur_table, field_name.clone(), fi);
-                    }
-                } else if !cur_table.is_external()
-                    && let Some(fi) = self.ir.tables[cur_table.val()].fields.get_mut(field_name)
-                {
-                    fi.extra_exprs.push(expr_id);
-                } else if inline_annotation.is_none()
-                    && cur_table.is_external()
-                    && self.ir.ext.table(cur_table).fields.get(field_name)
-                        .is_some_and(|f| self.ir.write_types_slot(f, expr_id) || self.ir.is_scan_any(f))
-                {
-                    // A slot other files type by what their files write: this
-                    // file's writes type it here past the scan's value
-                    // (`Ir::is_slot_primary`), as on a namespace field's copy. A
-                    // function's signature crosses files on its own. So do they a
-                    // field the build only says exists.
-                    if let Some(fi) = self.ir.get_overlay_field_mut(cur_table, field_name) {
-                        fi.extra_exprs.push(expr_id);
-                    } else {
-                        let mut fi = self.ir.ext.table(cur_table).fields[field_name.as_str()].clone();
-                        fi.extra_exprs.push(expr_id);
-                        self.ir.insert_overlay_field(cur_table, field_name.clone(), fi);
-                    }
-                } else if inline_annotation.is_none()
-                    && self.ir.get_field(cur_table, field_name)
-                        .is_some_and(|f| self.ir.write_types_shapeless_scan_field(f, cur_table, field_name, expr_id))
-                {
-                    // The table this file writes types the field over the scan's
-                    // empty copy of it (`ns.Module.items = {}`).
-                    self.ir.mark_unknown_element_tables([expr_id]);
-                    let assign_range = ident.syntax().text_range();
-                    self.ir.insert_overlay_field(cur_table, field_name.clone(), FieldInfo {
-                        expr: expr_id,
-                        extra_exprs: Vec::new(),
-                        visibility: Visibility::Public,
-                        annotation: None,
-                        annotation_text: None,
-                        annotation_type_raw: None,
-                        lateinit: false,
-                        def_range: Some((u32::from(assign_range.start()), u32::from(assign_range.end()))),
-                        flavor_guard: 0,
-                        description: None,
-                        from_scan: false,
-                    });
-                } else if inline_annotation.is_none()
-                    && func_id.is_none()
-                    && let Some(ValueType::Table(Some(scan_table))) = self.ir.get_field(cur_table, field_name)
-                        .and_then(|f| f.annotation.clone())
-                {
-                    self.overlay_ctor_functions(scan_table, expr_id, false);
-                }
-            } else {
-                self.deep_field_injections.push(DeepFieldInjection {
-                    root_name: root_name.clone(),
-                    intermediates: names[1..names.len()-1].to_vec(),
-                    field_name: field_name.clone(),
-                    expr_id,
-                    scope_idx,
-                    bracket_key: ident.is_indexed_expression(),
-                });
+        let table = self.ir.find_write_receiver_table(root_name, scope_idx);
+        if names.len() == 2 {
+            if table.is_none() {
+                self.record_named_element_write(&ctx, &target, expr_id);
             }
-          } else {
-            let existing_field = self.ir.get_field(table_idx, field_name);
-            let field_existed = existing_field.is_some();
-            // When the assignment itself has an @type annotation, it acts
-            // as a cast — don't check the RHS against the field's own
-            // annotation (which may originate from the same @type via
-            // workspace scan).
-            let had_annotation = inline_annotation.is_none()
-                && existing_field.is_some_and(|f| f.annotation.is_some());
-            let field_lateinit = existing_field.is_some_and(|f| f.lateinit);
-            if !table_idx.is_external() {
-                // An explicit inline `@private`/`@protected` on the assignment wins;
-                // otherwise keep any existing declared visibility, else fall back to
-                // the name convention (self._foo) / Public (ad-hoc injected field).
-                let existing_vis = if assign_visibility != Visibility::Public {
-                    assign_visibility
-                } else {
-                    self.ir.tables[table_idx.val()].fields.get(field_name).map(|f| f.visibility).unwrap_or_else(|| {
-                        if root_name == "self" {
-                            crate::annotations::default_visibility_for_name(field_name, self.implicit_protected_prefix)
-                        } else {
-                            Visibility::Public
-                        }
-                    })
-                };
-                // The copy prescan made of an external parent's field the class
-                // doesn't declare: the write replaces it, as a write to a field
-                // an in-file parent holds (never copied) gives the class its own.
-                if self.ir.is_inherited_copy(table_idx, field_name) {
-                    self.ir.tables[table_idx.val()].fields.remove(field_name);
-                }
-                if let Some(field_info) = self.ir.tables[table_idx.val()].fields.get_mut(field_name) {
-                    field_info.extra_exprs.push(expr_id);
-                    field_info.visibility = existing_vis;
-                    if field_info.annotation.is_none() {
-                        if let Some(ref ann) = inline_annotation {
-                            field_info.annotation = Some(ann.clone());
-                        }
-                        if inline_annotation_text.is_some() {
-                            field_info.annotation_text = inline_annotation_text.clone();
-                        }
-                        if field_info.annotation_type_raw.is_none() {
-                            field_info.annotation_type_raw = inline_type.clone();
-                        }
-                    }
-                    if inline_is_lateinit { field_info.lateinit = true; }
-                    field_info.flavor_guard = self.inferred_flavor_guards
-                        .field_write(table_idx, field_name, field_info.flavor_guard, annotated_flavor_guard, expr);
-                } else if inline_annotation.is_some()
-                    || assign_visibility != Visibility::Public
-                    || !self.ir.writes_inherited_field(table_idx, field_name, expr_id)
-                {
-                    let assign_range = ident.syntax().text_range();
-                    self.ir.tables[table_idx.val()].fields.insert(field_name.clone(), FieldInfo {
-                        expr: expr_id,
-                        extra_exprs: Vec::new(),
-                        visibility: existing_vis,
-                        annotation: inline_annotation.clone(),
-                        annotation_text: inline_annotation_text.clone(),
-                        annotation_type_raw: inline_type.clone(),
-                        lateinit: inline_is_lateinit,
-                        def_range: Some((u32::from(assign_range.start()), u32::from(assign_range.end()))),
-                        flavor_guard: self.inferred_flavor_guards
-                            .field_write(table_idx, field_name, 0, annotated_flavor_guard, expr),
-                        description: None,
-                        from_scan: false,
-                    });
-                }
-                if inline_annotation.is_none()
-                    && func_id.is_none()
-                    && let Some(ValueType::Table(Some(scan_table))) = self.ir.tables[table_idx.val()].fields.get(field_name)
-                        .filter(|f| f.from_scan)
-                        .and_then(|f| f.annotation.clone())
-                {
-                    self.overlay_ctor_functions(scan_table, expr_id, false);
-                }
-            } else {
-                if let Some(symbol) = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.clone()), scope_idx)
-                    .filter(|s| !s.is_external())
-                {
-                    let ident_r = ident.syntax().text_range();
-                    self.overlay_object_writes.push(super::OverlayObjectWrite {
-                        expr: expr_id,
-                        receiver: super::WriteReceiver::Local(symbol, self.ir.version_for_scope(symbol, scope_idx)),
-                        class: table_idx,
-                        field: field_name.clone(),
-                        ident: Some((u32::from(ident_r.start()), u32::from(ident_r.end()))),
-                    });
-                }
-                // External table: store in per-file overlay.
-                // Pre-fetch external field annotations so overlays
-                // created before deferred constructors aren't bare.
-                let ext_ann = if inline_annotation.is_none() {
-                    self.ir.table(table_idx).fields.get(field_name).and_then(|f| {
-                        // Skip inherited Any annotations, and a scanned type this
-                        // write's value supersedes — let the expression-based
-                        // path resolve the concrete type from the child's
-                        // assignment RHS.
-                        if matches!(f.annotation, Some(ValueType::Any))
-                            || self.ir.write_supersedes_scanned_type(f, expr_id, func_id.is_some())
-                        {
-                            None
-                        } else {
-                            Some((f.annotation.clone(), f.annotation_text.clone(), f.annotation_type_raw.clone(), f.lateinit, f.from_scan))
-                        }
-                    })
-                } else { None };
-
-                if let Some(overlay_fi) = self.ir.get_overlay_field_mut(table_idx, field_name) {
-                    overlay_fi.extra_exprs.push(expr_id);
-                    if assign_visibility != Visibility::Public {
-                        overlay_fi.visibility = assign_visibility;
-                    }
-                    if overlay_fi.annotation.is_none() {
-                        if let Some(ref ann) = inline_annotation {
-                            overlay_fi.annotation = Some(ann.clone());
-                            overlay_fi.from_scan = false;
-                        } else if let Some((ref ann, ref ann_text, _, li, scanned)) = ext_ann {
-                            overlay_fi.annotation.clone_from(ann);
-                            overlay_fi.annotation_text.clone_from(ann_text);
-                            overlay_fi.lateinit = overlay_fi.lateinit || li;
-                            overlay_fi.from_scan = scanned;
-                        }
-                        if inline_annotation_text.is_some() {
-                            overlay_fi.annotation_text = inline_annotation_text.clone();
-                        }
-                        if overlay_fi.annotation_type_raw.is_none() {
-                            overlay_fi.annotation_type_raw = inline_type.clone()
-                                .or_else(|| ext_ann.as_ref().and_then(|(_, _, raw, _, _)| raw.clone()));
-                        }
-                    }
-                    if inline_is_lateinit { overlay_fi.lateinit = true; }
-                    overlay_fi.flavor_guard = self.inferred_flavor_guards
-                        .field_write(table_idx, field_name, overlay_fi.flavor_guard, annotated_flavor_guard, expr);
-                } else if inline_annotation.is_none()
-                    && let Some(slot_fi) = self.ir.ext.table(table_idx).fields.get(field_name)
-                        .filter(|f| self.ir.write_types_slot(f, expr_id))
-                {
-                    // A slot other files type by what their files write: this file's
-                    // writes type it here past the scan's value, with the other files'
-                    // (`Ir::slot_union_exprs`), as through a deep path.
-                    let mut fi = slot_fi.clone();
-                    fi.extra_exprs.push(expr_id);
-                    self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
-                } else if inline_annotation.is_none()
-                    && let Some(fi) = self.ir.ext.table(table_idx).fields.get(field_name)
-                        .and_then(|f| self.ir.container_overlay(f, expr_id))
-                {
-                    // A table other files fill, written here a value saying no more
-                    // of it (`App.Settings = CopyTable(...)`): the table stands.
-                    self.ir.insert_overlay_field(table_idx, field_name.clone(), fi);
-                } else if inline_annotation.is_some()
-                    || assign_visibility != Visibility::Public
-                    || !self.ir.writes_inherited_field(table_idx, field_name, expr_id)
-                {
-                    let assign_range = ident.syntax().text_range();
-                    let overlay_vis = if assign_visibility != Visibility::Public {
-                        assign_visibility
-                    } else if root_name == "self" {
-                        crate::annotations::default_visibility_for_name(field_name, self.implicit_protected_prefix)
-                    } else {
-                        Visibility::Public
-                    };
-                    let (ann, ann_text, ann_raw, li, scanned) = if inline_annotation.is_some() {
-                        (inline_annotation.clone(), inline_annotation_text.clone(), inline_type.clone(), inline_is_lateinit, false)
-                    } else {
-                        // A field the scan only registered (its `any`, skipped above)
-                        // stays one the scan discovered: its writes here type it.
-                        let registered = self.ir.table(table_idx).fields.get(field_name)
-                            .is_some_and(|f| f.scan_inferred() && matches!(f.annotation, Some(ValueType::Any)));
-                        let (ann, ann_text, ann_raw, li, scanned) = ext_ann.unwrap_or_default();
-                        (ann, ann_text, ann_raw, li, scanned || registered)
-                    };
-                    self.ir.insert_overlay_field(table_idx, field_name.clone(), FieldInfo {
-                        expr: expr_id,
-                        extra_exprs: Vec::new(),
-                        visibility: overlay_vis,
-                        annotation: ann,
-                        annotation_text: ann_text,
-                        annotation_type_raw: ann_raw,
-                        lateinit: li || inline_is_lateinit,
-                        def_range: Some((u32::from(assign_range.start()), u32::from(assign_range.end()))),
-                        flavor_guard: self.inferred_flavor_guards
-                            .field_write(table_idx, field_name, 0, annotated_flavor_guard, expr),
-                        description: None,
-                        from_scan: scanned,
-                    });
-                }
-                // A table this file builds there is the workspace's at that path
-                // (`App.Mill = {}`, another file writing `App.Mill.Table`): the
-                // fields it lacks are that table's.
-                if inline_annotation.is_none()
-                    && func_id.is_none()
-                    && let Some(scan_table) = self.ir.ext.table(table_idx).fields.get(field_name)
-                        .and_then(|f| match (&f.annotation, self.ir.ext.expr(f.expr)) {
-                            (Some(ValueType::Table(Some(t))), _) | (None, Expr::Literal(ValueType::Table(Some(t)))) => Some(*t),
-                            _ => None,
-                        })
-                {
-                    self.overlay_ctor_functions(scan_table, expr_id, false);
-                }
-            }
-            let ident_r = ident.syntax().text_range();
-            let expr_r = expr.syntax().text_range();
-            let is_in_constructor = constructor_of == Some(table_idx);
-            if is_in_constructor && !table_idx.is_external() {
-                self.ir.tables[table_idx.val()].has_source_fields = true;
-            }
-            let root_sym = self.ir.get_symbol(&SymbolIdentifier::Name(root_name.to_string()), scope_idx);
-            self.ir.field_assignments.push(FieldAssignment {
-                table_idx, root_name: root_name.clone(), root_symbol: root_sym,
-                field_name: field_name.clone(),
-                actual_expr: expr_id,
-                scope_idx, block_stmt_index: stmt_index as u32,
-                ident_start: u32::from(ident_r.start()), ident_end: u32::from(ident_r.end()),
-                expr_start: u32::from(expr_r.start()), expr_end: trimmed_node_end(expr.syntax()),
-                field_existed_at_build: field_existed,
-                had_annotation_at_build: had_annotation,
-                lateinit: field_lateinit,
-                in_constructor: is_in_constructor,
-                in_function: func_id.is_some(),
-                is_method_def: false,
-            });
-          }
-        } else if names.len() > 2 {
-            // Deep chain with unresolved root (e.g. self.sub.field = expr
-            // where self's type comes from a method parameter) —
-            // defer to post-fixpoint deep injection resolution.
-            self.deep_field_injections.push(DeepFieldInjection {
-                root_name: root_name.clone(),
-                intermediates: names[1..names.len()-1].to_vec(),
-                field_name: field_name.clone(),
-                expr_id,
-                scope_idx,
-                bracket_key: ident.is_indexed_expression(),
-            });
-        } else if names.len() == 2 {
-            // Table not found during Phase 1 (e.g. type comes from
-            // function return) — defer to post-fixpoint resolution.
-            self.record_named_element_write(&ctx, &target, expr_id);
-            let r = ident.syntax().text_range();
-            let expr_r = expr.syntax().text_range();
-            let receiver_version = self.deferred_receiver_version(root_name, scope_idx);
-            self.deferred_field_assignments.push(DeferredFieldAssignment {
-                root_name: root_name.clone(),
-                field_name: field_name.clone(),
-                expr_id,
-                scope_idx,
-                block_stmt_index: stmt_index as u32,
-                ident_start: u32::from(r.start()),
-                ident_end: u32::from(r.end()),
-                inline_annotation: inline_annotation.clone(),
-                inline_annotation_text: inline_annotation_text.clone(),
-                inline_type_raw: inline_type.clone(),
+            let write = FieldWrite {
+                inline_annotation,
+                inline_annotation_text,
+                inline_type_raw: inline_type,
                 inline_is_lateinit,
-                expr_start: u32::from(expr_r.start()),
-                expr_end: trimmed_node_end(expr.syntax()),
+                visibility: assign_annotations.visibility,
+                flavor_guard: super::narrowing::assignment_flavor_guard(annotated_flavor_guard, Some(expr)),
+                flavor_annotated: annotated_flavor_guard != 0,
                 is_method_def: false,
-                receiver_version,
-                bracket_key: ident.is_indexed_expression(),
-                in_function: func_id.is_some(),
-            });
+                constructor_of,
+                ..self.field_write(names, ident, (expr_id, trimmed_range(expr.syntax())), scope_idx, func_id, stmt_index)
+            };
+            self.write_field(write, table);
+            return declared;
+        }
+        // Deep chain (e.g. ns.sub.field = expr): walk the intermediates eagerly so the
+        // field is available for subsequent method definitions in the same file (e.g.
+        // function ns.sub.field:M()). Left to deferred resolution if the root or an
+        // intermediate can't be resolved yet (e.g. self.sub.field = expr where self's
+        // type comes from a method parameter).
+        let Some((table_idx, cur_table)) = table
+            .and_then(|root| Some((root, self.walk_field_chain(root, &names[1..names.len()-1])?)))
+        else {
+            self.defer_deep_write(ident, names, expr_id, scope_idx);
+            return declared;
+        };
+        // The field written through, when it holds one object of the
+        // external class the write lands on (`M.title = CreateFrame(...)`
+        // then `M.title.text = v`): `split_shared_instance_fields` tells its
+        // writes from other objects'.
+        let object_field = (cur_table.is_external() && self.table(cur_table).class_name.is_some())
+            .then(|| self.walk_field_chain(table_idx, &names[1..names.len()-2]))
+            .flatten()
+            .map(|holder| (holder, names[names.len()-2].clone()))
+            .filter(|(holder, field)| self.field_object_call(*holder, field).is_some());
+        let ident_range = node_range(ident.syntax());
+        let object_write = object_field.clone().map(|(holder, field)| super::OverlayObjectWrite {
+            expr: expr_id,
+            receiver: super::WriteReceiver::Field(holder, field),
+            class: cur_table,
+            field: field_name.clone(),
+            ident: Some(ident_range),
+        });
+        let written = FieldInfo::written(expr_id, Some(ident_range));
+        // Insert field directly (matching the deferred
+        // resolve_deep_field_injections path). A field of the copy
+        // other files read of a table this file exports is no field of
+        // the table this write lands on.
+        if object_field.is_some()
+            && self.member_only_written_in_file(cur_table, field_name)
+            && let Some(shared) = self.ir.get_overlay_field_mut(cur_table, field_name)
+        {
+            // Beside the other objects' writes of a member they share.
+            shared.extra_exprs.push(expr_id);
+            self.overlay_object_writes.extend(object_write);
+        } else if !self.ir.has_field_unexported(cur_table, field_name) {
+            self.overlay_object_writes.extend(object_write);
+            self.ir.insert_file_field(cur_table, field_name.clone(), written);
+        } else if !cur_table.is_external()
+            && let Some(fi) = self.ir.tables[cur_table.val()].fields.get_mut(field_name)
+        {
+            fi.extra_exprs.push(expr_id);
+        } else if inline_annotation.is_none()
+            && cur_table.is_external()
+            && self.ir.ext.table(cur_table).fields.get(field_name)
+                .is_some_and(|f| self.ir.write_types_slot(f, expr_id) || self.ir.is_scan_any(f))
+        {
+            // A slot other files type by what their files write: this
+            // file's writes type it here past the scan's value
+            // (`Ir::is_slot_primary`), as on a namespace field's copy. A
+            // function's signature crosses files on its own. So do they a
+            // field the build only says exists.
+            if let Some(fi) = self.ir.get_overlay_field_mut(cur_table, field_name) {
+                fi.extra_exprs.push(expr_id);
+            } else {
+                let mut fi = self.ir.ext.table(cur_table).fields[field_name.as_str()].clone();
+                fi.extra_exprs.push(expr_id);
+                self.ir.insert_overlay_field(cur_table, field_name.clone(), fi);
+            }
+        } else if inline_annotation.is_none()
+            && self.ir.get_field(cur_table, field_name)
+                .is_some_and(|f| self.ir.write_types_shapeless_scan_field(f, cur_table, field_name, expr_id))
+        {
+            // The table this file writes types the field over the scan's
+            // empty copy of it (`ns.Module.items = {}`).
+            self.ir.mark_unknown_element_tables([expr_id]);
+            self.ir.insert_overlay_field(cur_table, field_name.clone(), written);
+        } else if inline_annotation.is_none()
+            && func_id.is_none()
+            && let Some(ValueType::Table(Some(scan_table))) = self.ir.get_field(cur_table, field_name)
+                .and_then(|f| f.annotation.clone())
+        {
+            self.overlay_ctor_functions(scan_table, expr_id, false);
         }
         declared
     }
@@ -3386,7 +2989,7 @@ impl<'a> Analysis<'a> {
     /// own definitions, as it does a `function ns.T.f()` it defines. `untyped` lays
     /// the entries the scan couldn't type, the copy's `any`, over it too. Recorded in
     /// `ctor_overlays` for [`Self::overlay_written_functions`].
-    fn overlay_ctor_functions(&mut self, scan_table: TableIndex, rhs: ExprId, untyped: bool) {
+    pub(super) fn overlay_ctor_functions(&mut self, scan_table: TableIndex, rhs: ExprId, untyped: bool) {
         self.ctor_overlays.push((scan_table, rhs));
         self.overlay_table_functions(scan_table, rhs, 0, true, untyped);
     }
@@ -3408,7 +3011,7 @@ impl<'a> Analysis<'a> {
     /// defined on a local table after it is exported (`ns.M = M` then
     /// `function M:f()`) is the file's own too. An entry laid at the write, or
     /// defined on the copy since (`function ns.M.f()`), stays.
-    fn overlay_written_functions(&mut self) {
+    pub(super) fn overlay_written_functions(&mut self) {
         for (scan_table, rhs) in std::mem::take(&mut self.ctor_overlays) {
             self.overlay_table_functions(scan_table, rhs, 0, false, false);
         }

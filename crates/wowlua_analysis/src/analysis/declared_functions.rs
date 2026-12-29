@@ -31,7 +31,7 @@ struct DeclaredValue {
 
 /// The one function type in `ty`, optional or not. `None` for a union of several, which
 /// don't say which one a function written there is.
-fn declared_function(ty: &ValueType) -> Option<FunctionIndex> {
+pub(super) fn declared_function(ty: &ValueType) -> Option<FunctionIndex> {
     match ty {
         ValueType::Function(Some(func)) => Some(*func),
         ValueType::Union(members) => {
@@ -109,10 +109,18 @@ impl Analysis<'_> {
             }
         }
         for fa in &self.ir.field_assignments {
-            if self.may_hold_function_literal(fa.actual_expr)
-                && let Some(fi) = self.ir.get_field(fa.table_idx, &fa.field_name)
+            if !self.may_hold_function_literal(fa.actual_expr) { continue; }
+            let held = if self.ir.is_call_object(fa.table_idx) {
+                self.ir.declared_field(fa.table_idx, &fa.field_name)
+            } else {
+                self.ir.get_field(fa.table_idx, &fa.field_name)
+            };
+            // A function defined where one is always declared is what it describes, and its
+            // parameters stay as written; one assigned there is among the writes below.
+            if let Some(fi) = held
                 && !fi.scan_inferred()
                 && let Some(declared) = &fi.annotation
+                && (!fa.is_method_def || fi.lateinit || declared.contains_nil())
             {
                 values.push(DeclaredValue {
                     value: fa.actual_expr,
@@ -230,17 +238,16 @@ impl Analysis<'_> {
     fn declared_field(&mut self, table: TableIndex, type_args: &[ValueType], name: &str) -> Option<ValueType> {
         let mut found: Option<(ExprId, ValueType, HashMap<String, ValueType>)> = None;
         for (holder, subs) in self.class_param_bindings(table, type_args) {
-            let replaced = self.replaced_declarations.get(&(holder, name.to_string()));
+            let replaced = self.ir.replaced_declarations.get(&(holder, name.to_string()));
             let Some(fi) = self.table(holder).fields.get(name) else { continue };
-            let expr = replaced.map_or(fi.expr, |(expr, _)| *expr);
+            let expr = replaced.unwrap_or(fi).expr;
             match &mut found {
                 // A class holds copies of its ancestors' fields, which name the params of
                 // the class declaring them (`field_class_param_subs`).
                 Some((first, _, bindings)) if *first == expr => *bindings = subs,
                 Some(_) => {}
                 None => {
-                    let declared = replaced.map(|(_, ty)| ty)
-                        .or(fi.annotation.as_ref().filter(|_| !fi.scan_inferred()))?;
+                    let declared = replaced.or(Some(fi).filter(|fi| !fi.scan_inferred()))?.annotation.as_ref()?;
                     found = Some((expr, declared.clone(), subs));
                 }
             }
